@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Offline self-test for the v3.5.0 Gemini lane and role/model policy."""
+"""Offline self-test for the v3.4.1 Gemini lane and role/model policy."""
 from __future__ import annotations
 
 import json

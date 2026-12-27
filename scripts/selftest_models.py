@@ -1166,7 +1166,7 @@ def team_cases(env, work, port_a, port_b):
 
 
 def plan_cases(env, work, port_a, port_b):
-    """v3.5.0 identity: DeepSeek plans and dispatches; GPT independently reviews the plan."""
+    """v3.4.1 identity: DeepSeek plans and dispatches; GPT independently reviews the plan."""
     project = os.path.join(work, "plan-project")
     os.makedirs(project)
     base_a = f"http://127.0.0.1:{port_a}/v1"

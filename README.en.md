@@ -6,11 +6,11 @@ version is allowed to take effect. The plugin lives in the DSH right sidebar, so
 model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- Version: 3.5.0 (2026-12-27)
+- Version: 3.4.1 (2026-12-27)
 - Offline self-test: 376 checks plus 59 hotpatch checks (`selftest_hotpatch.py`, mock providers, no network) and 66 Gemini/role checks; Node tests recorded in verification
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
 
-## What's new in 3.5.0 (coordination hotpatch)
+## What's new in 3.4.1 (coordination hotpatch)
 
 - Fixed role identity and ownership: DeepSeek (V4.1 Flash) execution supervisor + specialist
   development/integration engineer; Gemini (4 Hydrogen) primary production + technical research and
@@ -203,7 +203,7 @@ interception, OS sandbox or official certification is claimed.
 MIT licensed. The Python engine, references and schemas retain the project's v2.4.0 provenance;
 third-party plugins are never bundled.
 
-## v3.5.0 model positioning
+## v3.4.1 model positioning
 
 This follows the user's detailed role document:
 

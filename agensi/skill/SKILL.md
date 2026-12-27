@@ -2,7 +2,7 @@
 name: Multi-Model Coordination
 description: Run one deliverable across two or more models without losing control - let the execution supervisor own the plan and dispatch, hand work over with an envelope, require an independent reviewer from a different model family, gate on evidence instead of opinion, and keep a decision trail. Covers routing, parallel producers, independent review, plan gates, review budgets, failure handling, and safe version iteration.
 summary: Decide who produces, who reviews, and when a review actually counts - for GPT, Claude, Gemini, DeepSeek, Qwen, Kimi and local models.
-version: 3.5.0
+version: 3.4.1
 tags:
   - agents-orchestration
   - llm-ops

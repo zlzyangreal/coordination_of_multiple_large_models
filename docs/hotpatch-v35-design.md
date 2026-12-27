@@ -1,7 +1,7 @@
-# 多模型协调插件 v3.5.0 热补丁候选设计文档
+# 多模型协调插件 v3.4.1 热补丁候选设计文档
 
 > **Work Package**: WP0（技术研究与候选方案设计）  
-> **Target Workspace**: `D:\deepseek_workspace\coordination_of_multiple_large_models-candidate-v35`（`iteration/v3.5.0`，基于 `v3.4.0`）  
+> **Target Workspace**: `D:\deepseek_workspace\coordination_of_multiple_large_models-candidate-v35`（`iteration/v3.4.1`，基于 `v3.4.0`）  
 > **Author Role**: Gemini（主生产工程师 + 技术研究与方案设计工程师，`gemini-4-hydrogen-medium`）  
 > **Baseline Facts**: `_work/facts_pack.md`（v24）& `_work/governance/approvals/user-hotpatch-20261227.md`
 
@@ -9,7 +9,7 @@
 
 ## English Abstract
 
-This document presents the candidate design for the **v3.5.0 hotpatch** of `coordination_of_multiple_large_models`, addressing seven user-mandated requirements: (1) strict role separation across DeepSeek (execution supervisor & specialist/integration producer), Gemini (primary producer & researcher/designer), and GPT (independent supervisor & strategic advisor), with producer-owned remediation; (2) per-model isolated context workspaces (`_work/agents/<model>/`) and persistent session management via `scripts/agent_sessions.py`, supporting Codex `exec resume` for GPT (with closed `--new-session-reason` allowlist and ephemeral `--probe`) while honestly recording `reuse_supported: false` with context-capsule injection for local Antigravity 2.43.1 Gemini; (3) workspace-scoped persistent authorization (`-a never` + `--sandbox read-only` for GPT review while keeping GPT `produce` policy-denied, pre-execution `authority.py guard` and `workspace-write` for policy-allowed producers, and explicit reporting of Antigravity's app-owned permission boundary); (4) pre-call and post-call exact model verification against platform-reported models (uniquely bound current-turn `turn_context.model` for Codex, all nonce-bound `PLANNER_RESPONSE.model` steps for Antigravity) with fail-closed enforcement; (5) board-level rework ownership locks (`status == "rework"` or `attempt > 1`) and audited `--fallback-reason` transitions in `scripts/role_policy.py` and `scripts/orchestration.py`; (6) resolution of the Codex 0.180 alpha strict-schema rejection on `_runner_meta` in `scripts/schema_for_codex.py` without relaxing local validation; and (7) a positive/negative test matrix, explicit platform limitations, hard WP0-before-WP1–WP4 dispatch gating, and local-candidate-only delivery boundaries.
+This document presents the candidate design for the **v3.4.1 hotpatch** of `coordination_of_multiple_large_models`, addressing seven user-mandated requirements: (1) strict role separation across DeepSeek (execution supervisor & specialist/integration producer), Gemini (primary producer & researcher/designer), and GPT (independent supervisor & strategic advisor), with producer-owned remediation; (2) per-model isolated context workspaces (`_work/agents/<model>/`) and persistent session management via `scripts/agent_sessions.py`, supporting Codex `exec resume` for GPT (with closed `--new-session-reason` allowlist and ephemeral `--probe`) while honestly recording `reuse_supported: false` with context-capsule injection for local Antigravity 2.43.1 Gemini; (3) workspace-scoped persistent authorization (`-a never` + `--sandbox read-only` for GPT review while keeping GPT `produce` policy-denied, pre-execution `authority.py guard` and `workspace-write` for policy-allowed producers, and explicit reporting of Antigravity's app-owned permission boundary); (4) pre-call and post-call exact model verification against platform-reported models (uniquely bound current-turn `turn_context.model` for Codex, all nonce-bound `PLANNER_RESPONSE.model` steps for Antigravity) with fail-closed enforcement; (5) board-level rework ownership locks (`status == "rework"` or `attempt > 1`) and audited `--fallback-reason` transitions in `scripts/role_policy.py` and `scripts/orchestration.py`; (6) resolution of the Codex 0.180 alpha strict-schema rejection on `_runner_meta` in `scripts/schema_for_codex.py` without relaxing local validation; and (7) a positive/negative test matrix, explicit platform limitations, hard WP0-before-WP1–WP4 dispatch gating, and local-candidate-only delivery boundaries.
 
 ---
 
@@ -17,7 +17,7 @@ This document presents the candidate design for the **v3.5.0 hotpatch** of `coor
 
 ### 1.1 七项核心需求映射
 
-根据用户热补丁授权（`user-hotpatch-20261227.md`）与 `facts_pack.md`（v24），v3.5.0 热补丁需落地的七项核心需求如下：
+根据用户热补丁授权（`user-hotpatch-20261227.md`）与 `facts_pack.md`（v24），v3.4.1 热补丁需落地的七项核心需求如下：
 
 | 编号 | 需求主题 | 核心要求 | 目标落点 |
 |---|---|---|---|
@@ -163,7 +163,7 @@ This document presents the candidate design for the **v3.5.0 hotpatch** of `coor
    - 系统级安全限制与 OS 沙箱边界；
    - `authority.py` 的 L1/L2 重大操作审批（目标变更、硬约束修改、方向变更、发版、`push`、晋升、扩大授权范围）；
    - `plan_gate.py`、`workspace_guard` 与 `review_budget` 门禁；
-   - **本迭代硬交付边界**：只交付本地候选工作树（`coordination_of_multiple_large_models-candidate-v35`，分支 `iteration/v3.5.0`），稳定版（`v3.4.0`）保持原状；禁止 `push`、发布、晋升与桌面激活，最终验收留待用户确认。
+   - **本迭代硬交付边界**：只交付本地候选工作树（`coordination_of_multiple_large_models-candidate-v35`，分支 `iteration/v3.4.1`），稳定版（`v3.4.0`）保持原状；禁止 `push`、发布、晋升与桌面激活，最终验收留待用户确认。
 
 ### 3.2 GPT（Codex）授权与沙箱策略
 
@@ -220,7 +220,7 @@ This document presents the candidate design for the **v3.5.0 hotpatch** of `coor
 1. `rework` 节点可以被无理由改派给其他模型（违背“谁生产、谁整改”）；
 2. `codex` 通道未被在 Board 层面硬禁止指派给 `work` / `integrate` 节点（仅 `run_gpt.py` 做了拦截）。
 
-### 5.2 v3.5.0 Board 策略设计（`scripts/role_policy.py` + `scripts/orchestration.py`）
+### 5.2 v3.4.1 Board 策略设计（`scripts/role_policy.py` + `scripts/orchestration.py`）
 
 1. **禁止 GPT 成为生产/整改 Owner**：
    - 新增 `scripts/role_policy.py`，固化 `ROLE_OWNERS`、`FALLBACK_REASONS = ("unavailable", "quota_exhausted", "repeated_failure")`、`role_for_task(kind)`、`can_remediate(producer, actor)` 与 `validate_transition(...)`。
@@ -279,7 +279,7 @@ This document presents the candidate design for the **v3.5.0 hotpatch** of `coor
 1. **硬派发顺序（WP0 为 WP1–WP4 的硬前置条件）**：
    - 本 `docs/hotpatch-v35-design.md`（WP0）**必须先获得 GPT 独立评审通过**（若评审提出缺陷需返稿，由 Gemini 自行修改并重新提交 GPT 复审，直至通过），**之后才允许派发 WP1–WP4 的编码、测试修复与集成**。WP0 未评审通过前，不得以任何理由开始实现或集成生产。
 2. **本迭代交付边界**：
-   - 本迭代**仅交付本地候选工作树**（`D:\deepseek_workspace\coordination_of_multiple_large_models-candidate-v35`，分支 `iteration/v3.5.0`），稳定版（`v3.4.0`）保持原状；
+   - 本迭代**仅交付本地候选工作树**（`D:\deepseek_workspace\coordination_of_multiple_large_models-candidate-v35`，分支 `iteration/v3.4.1`），稳定版（`v3.4.0`）保持原状；
    - **禁止 `push`、发布、晋升（promotion）与桌面激活**，最终验收留待用户确认。
 
 ---

@@ -3,18 +3,18 @@
 把「2 个及以上大模型怎么协作」变成可执行、可审计的流程：谁负责哪个节点、模型按什么规则选、评审是不是真独立、结果能不能信、新版本什么时候允许生效。插件挂在 DSH 右侧栏，工作流、模型选择与版本审核都在界面里完成。
 
 - 仓库：<https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- 版本：3.5.0（2026-12-27）
+- 版本：3.4.1（2026-12-27）
 - 当前离线自测：376 项 + `selftest_hotpatch.py` 59 项（mock providers，不联网）；`selftest_gemini.py` 66 项；Node 测试见下方验证记录
 - 上一代：`多模型协作Spec.md` v2.4.1，已冻结，仅作留档
 
-## 3.5.0 热补丁更新
+## 3.4.1 热补丁更新
 
 - 按用户热补丁固定三角色职责与归属：DeepSeek（V4.1 Flash，执行主管＋专项开发与集成工程师）、Gemini（4 Hydrogen，主生产工程师＋技术研究与方案设计工程师）、GPT（6.2 Sol，独立监工＋战略顾问）。Gemini 负责技术资料/官方文档/开源调研、代码库分析、技术选型、候选方案与设计文档、主要代码/测试/调试；GPT 只独立评审与监督，不承担整改。
 - 实行“谁生产、谁整改”：Gemini 的设计、文档和代码由 Gemini 自行按 GPT 意见修改并重交复审；DeepSeek 只传递意见、安排与跟踪整改，不接管可用中的 Gemini 工作。仅 `unavailable` / `quota_exhausted` / `repeated_failure` 可按记录原因回退改派给符合角色的其他生产方，GPT 永不被分配整改/生产；看板 `assign`/`pin` 增加 `--fallback-reason` 与 `fallback_history` 审计。
 - 独立模型上下文与持久会话：`_work/agents/<model>/{workspace.json,session.json,context.md}`（不复制代码库）。GPT 复用同工作区同精确型号 thread（`codex -a never exec ... resume <id>`），可核验实际 rollout 型号；新会话仅限 `initial/model_switch/context_full/session_error/task_isolation`，probe 使用 ephemeral 且不读写会话。Gemini 持久记录 conversation/context 并注入上下文胶囊，但 Antigravity 2.43.1 公共 Connect 无续聊 RPC 且 `agentapi --as-user` 仅 sidecar，因此如实记录 `reuse_supported:false`；禁止伪造 sidecar 或私改 App 数据。
 - 调用前解析精确 Model ID/effort；调用后只认本轮唯一绑定平台实际型号（Codex rollout `turn_context.model`；Antigravity 本轮所有 nonce 绑定的 `PLANNER_RESPONSE.model`），缺失/歧义/冲突/不符一律 fail-closed、不生成有效 ok 证据，并持久记录 requested/resolved/actual model、会话 id 与任务归属。
 - 授权按工作区一次性持久 grant；GPT 的 `-a never` 仅在 sandbox 内消除重复确认，review 仍只读、produce 仍 `workspace-write` + authority guard；Antigravity 权限仍由 App 拥有并如实记录限制。修复 `schema_for_codex.py` 严格派生对 runner-only `_final_message`/`_runner_meta` 的非法 schema；本地验证强度不变。
-- 本迭代只交付本地候选 `iteration/v3.5.0`（稳定版保持 3.4.0）；不 push/发布/晋升/激活，待用户验证。WP0 设计文档先经 GPT 独立评审并由 Gemini 自行返稿通过后才进入编码。
+- 本迭代只交付本地候选 `iteration/v3.4.1`（稳定版保持 3.4.0）；不 push/发布/晋升/激活，待用户验证。WP0 设计文档先经 GPT 独立评审并由 Gemini 自行返稿通过后才进入编码。
 - 新增脚本：`scripts/agent_sessions.py`（独立上下文、持久会话与上下文胶囊）、`scripts/role_policy.py`（角色/返工归属策略）、`scripts/selftest_hotpatch.py`（59 项离线热补丁自测）。
 
 ## 3.4.0 核心更新
@@ -186,7 +186,7 @@ python scripts/agensi_publish.py sync --yes # 首次提交；之后按次版本/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
-| 3.5.0 | 2026-12-27 | 多模型协作热补丁：三角色职责/谁生产谁整改、board fallback-reason 与拒绝 GPT 整改、独立 `_work/agents` 上下文与 GPT 持久 thread/Gemini 上下文胶囊+真实限制、精确与实际型号 fail-closed 核验、工作区持久授权、`schema_for_codex.py` 严格派生修复；WP0 设计先由 Gemini 编写并经 GPT 评审返稿；候选仅本地交付；新增 `selftest_hotpatch.py` 59 项 |
+| 3.4.1 | 2026-12-27 | 多模型协作热补丁：三角色职责/谁生产谁整改、board fallback-reason 与拒绝 GPT 整改、独立 `_work/agents` 上下文与 GPT 持久 thread/Gemini 上下文胶囊+真实限制、精确与实际型号 fail-closed 核验、工作区持久授权、`schema_for_codex.py` 严格派生修复；WP0 设计先由 Gemini 编写并经 GPT 评审返稿；候选仅本地交付；新增 `selftest_hotpatch.py` 59 项 |
 | 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；按详细职责文档定位 DeepSeek 执行主管＋副生产/集成、Gemini 主生产＋测试调试、GPT 独立监工＋战略顾问、人类最终审批；DeepSeek 制定方案并由 GPT 独立审查；GPT 默认 6.2 Sol（复杂 6.3 Astra）；规则 1/9/11/17/20/21/22/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭；376 项离线自测 |
 | 3.3.0 | 2026-11-18 | 上架 Agensi：新增可移植协议层 `agensi/skill/`（SKILL.md + 信封/清单参考，中英双语）与 `scripts/agensi_publish.py`（OAuth 2.1 + PKCE 动态注册、MCP Streamable HTTP 客户端、submit/update、离线 `check`、zip 导出）；同步策略为次版本/大版本才发布（3.2.0 → 3.3.0），patch 不同步；373 项离线自测 |
 | 3.2.0 | 2026-11-17 | 多任务同页工作流面板、可输入模型选择、规则禁用与一键版本审核；373 项离线自测 |

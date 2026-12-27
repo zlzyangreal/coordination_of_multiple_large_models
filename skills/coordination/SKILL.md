@@ -2,7 +2,7 @@
 name: coordination_of_multiple_large_models
 description: Orchestrate two or more LLMs on one deliverable, across code, documents and data — capability check, model verification, quota-tiered routing, per-project multi-provider access (free/keyless, API key, custom base URL, local server, account-token import), task contract, request/result envelopes, zero-write review calls, schema-enforced review gate, plan-review gate, review-call budget, test evidence in the envelope, delivery gate, release/documentation checks, failure handling, stable-version-drives-candidate self-bootstrap with dual workspaces, baseline comparison and gated promotion/rollback, and human-governed decision authority (mandate, idea intake, L1/L2/L3 decisions, scoped grants, execution guards, decision records). It is also a DSH-native bundle with one default-OFF global switch, a host-injected forty-rule contract that must be acknowledged before any tool call, a version lock with user-verified activation, declaration-driven optional extensions (install disabled, activate separately), and local-only I0–I3 logs. Use for multi-model routing, adding or switching model providers, GPT/Codex reviews, plan-first production, subagent handoffs, adopting review findings, model outages or proxy issues, workspace migration, releases, self-bootstrap iteration, promotion or rollback, human approval/authorization boundaries, decision records, DSH plugin installation/enable/disable/configuration, global switch, rule-first contract, version lock, optional extensions, one-click install and local log triage. 触发词：多模型协作、模型分工、模型路由、模型接入、模型团队、入队审批、方案设计、架构设计、技术选型、方案评审与任务分发、模型切换、免费模型、API Key、自定义 API 地址、Ollama、本地模型、额度分档、GPT 额度利用率、GPT 评审、codex 评审、子代理协作、评审结论采纳、模型卡顿、codex 超时、代理问题、协作复盘、方案评审门、评审轮次预算、测试证据、工作区身份、发版一致性检查、自举迭代、稳定版、候选版、双工作区、版本晋升、回退演练、决策权、人类治理、授权范围、审批拦截、L1/L2/L3、任务预授权、决策记录、思路评估、DSH 插件、插件安装、插件启停、总开关、规则先行、契约确认、版本锁定、验证后激活、可选扩展、一键安装、本地日志、I0-I3。
 metadata:
-  version: 3.5.0
+  version: 3.4.1
   updated: 2026-12-27
 allowed-tools: Read, Write, Edit, Bash
 ---
@@ -160,7 +160,7 @@ paths only (rule 38).
 | `python scripts/build_envelope.py --artifact <path> --out <yaml> --ledger <ledger> --unit "id::locator::expected"` | Envelope with facts, zero-write capture, units, schema path, prior findings, optional `--test-evidence` |
 | `python scripts/reap_turns.py [--older-than 30] [--apply]` | Close turns stuck in `inProgress`; backup first |
 | `python scripts/selftest_gemini.py` | Offline proof of the Gemini lane, role policy, model mapping, hub validation and rule anchors |
-| `python scripts/selftest_hotpatch.py` | Offline proof of v3.5.0 hotpatch: session persistence/context capsules, actual model fail-closed checks, role/fallback ownership, orchestration audit and probe isolation |
+| `python scripts/selftest_hotpatch.py` | Offline proof of v3.4.1 hotpatch: session persistence/context capsules, actual model fail-closed checks, role/fallback ownership, orchestration audit and probe isolation |
 | `python scripts/selftest_models.py` | Offline proof of the model + gate layer (mock providers; no key, no network) |
 | `python scripts/families.py --model <provider/model> [--json] \| --self-test` | Resolve a model's family: project `overrides.<model>.family` > shipped `assets/families.json` rules; unknown is never independent |
 | `python scripts/eligibility.py --kind review --producer <provider/model> --routes-json '<json>' --project .` | Per-route assignability for one node: `eligible`, rule number and a one-line reason (`same_family`, `family_unknown`, `same_model`, `team_declined`); used by the panel and by `pin`/`assign` |
@@ -171,7 +171,7 @@ Contracts and templates: `assets/result.schema.json`, `assets/call.schema.json`,
 
 
 
-## Model positioning (v3.5.0)
+## Model positioning (v3.4.1)
 
 | Model | Default | Primary role | Secondary role |
 |---|---|---|---|
@@ -186,10 +186,10 @@ Contracts and templates: `assets/result.schema.json`, `assets/call.schema.json`,
 - **Human — project owner.** Retains major decisions and final approval. Human authority is not a routable model lane; it is exercised through the governance gates and final package verification/activation.
 - **Role gate:** DeepSeek formulates the plan and dispatches; GPT independently reviews the plan before production; Gemini leads technical research/design, production, tests and its own remediation, with DeepSeek for specialist development/integration and recorded fallback only. DeepSeek production is never accepted on its own initial check; GPT reviews it independently.
 - `gpt-5.6-sol` is no longer usable; defaults/examples use `gpt-6.2-sol`.
-- HTTP rows of openai/deepseek/google are always unusable for routing, calls, production, reviews or evidence in v3.5.0 (`allowProtectedFamily` unlocks nothing).
+- HTTP rows of openai/deepseek/google are always unusable for routing, calls, production, reviews or evidence in v3.4.1 (`allowProtectedFamily` unlocks nothing).
 - Gemini startup preflight (`antigravity_local.py --bootstrap` / `startup_check`): rejects CN-classified proxy egress (`location_cn`), fresh `Detected location: CN` Antigravity logs, and unverifiable egress (`egress_unverified`); switch Clash to a non-CN node (US LA verified) and restart Antigravity. Do not retry a CN-flagged node.
 
-## v3.5.0 hotpatch contract
+## v3.4.1 hotpatch contract
 
 - **Who produces, who remediates.** Gemini-owned designs, documents and code return to Gemini for revision and resubmission to GPT; DeepSeek relays findings, schedules and tracks without taking over; GPT never remediates. Only `unavailable`, `quota_exhausted` or `repeated_failure` permits reassignment to another role-compliant producer, recorded in the board `fallback_history`; any attempt to make GPT the remediation/production owner is rejected.
 - **Scoped persistent authorization.** Use one workspace-scoped `authority.py grant` (ops/paths/models/call budget/expiry) plus platform persistent authorization where available. GPT production uses sandboxed `workspace-write` with `-a never` (no repeated approval prompt inside the sandbox); reviews stay `read-only`. Never bypass security limits or major approvals. Antigravity owns its app permissions; the plugin records `app_owned:true`/`isolation:detected-not-prevented`, not an OS sandbox claim.

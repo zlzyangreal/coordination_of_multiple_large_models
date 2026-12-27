@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Offline self-test suite for v3.5.0 hotpatch (WP1 + WP2).
+"""Offline self-test suite for v3.4.1 hotpatch (WP1 + WP2).
 
 Standard-library only. Uses temporary directories only and cleans them up.
 Prints a parseable `passed/failed` summary and exits 0 iff all checks pass.

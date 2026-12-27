@@ -47,7 +47,7 @@ must match or the runner exits 2 before contacting the host. The resolved id is 
 - `isolation: detected-not-prevented`: the app owns its permissions; the plugin cannot
   hard-sandbox it like Codex. Production is checked for declared artifacts hashes and
   allowed outputs, but do not claim OS enforcement of Antigravity's own tools.
-- **Persistent session and actual-model checks (v3.5.0):** `_work/agents/gemini/` stores the
+- **Persistent session and actual-model checks (v3.4.1):** `_work/agents/gemini/` stores the
   independent workspace/context metadata and history. Antigravity 2.43.1 public Connect
   `ConversationService` exposes Create/Get/List/Update/Delete but no user-message continuation RPC;
   `agentapi send-message --as-user` is restricted to sidecars. The runner therefore creates a new
