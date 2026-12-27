@@ -31,8 +31,8 @@ python scripts/run_gpt.py --prompt-file prompt.txt --cd _work --role produce \
 
 | Rule | Detail |
 |---|---|
-| Semantic role | `plan`, `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce`. v3.4.0 policy denies GPT `produce`: production belongs to local Gemini or the DSH lead |
-| Plan gate | `plan` uses the protected supervisor lane; production gates apply to Gemini/DSH and GPT `produce` is refused before launch in v3.4.0 |
+| Semantic role | `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce`. v3.4.0 policy denies GPT `plan` and `produce`: DeepSeek is the execution supervisor/planner, and production belongs to Gemini or the DSH lead |
+| Plan gate | GPT is the strategic advisor that independently reviews DeepSeek's plan; `plan` is refused before launch in v3.4.0 |
 | Review gate | `review`/`plan-review` require `--schema`, `--envelope`, `--result-path` and `--milestone`; a third round needs `--why-unclosed` |
 | Persistent by default | no `--ephemeral`; `--probe`/`--role probe` is the only ephemeral path, text-only, never adoptable |
 | Runtime path | newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`; a `bin/<hash>/` literal is a defect |
@@ -142,4 +142,4 @@ with open(path, "w", encoding="utf-8-sig", newline="\r\n") as fh:
     fh.write(script)
 ```
 
-> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.4.0 identity:** DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production plus test/debug; GPT is independent supervisor plus strategic advisor and does not plan or produce by default; the human retains major decisions and final approval. `review` and `plan-review` are fixed to the GPT codex lane; `plan-review` excludes the planner family. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

@@ -58,13 +58,13 @@ python scripts/quota.py --note "before draft"   # append a row to _work/quota_le
 
 ## Tiers
 
-| Tier | 5 h remaining | Lead | GPT | Calls |
-|---|---|---|---|---|
-| **S** surplus | ≥65% | integrate, scripted checks, arbitrate, deliver | production + all gates + optional second pass | one per artifact |
-| **A** normal | 50–65% | deterministic parts | quality-sensitive production + every gate | one per artifact group |
-| **B** conserve | 30–50% | all production | gates only, no exploratory passes | batch units and artifacts |
-| **C** vision-only | 12–30% | all text / code / format | visual judgement only (UI, charts, renders, screenshots) | batch all images into one call |
-| **R** reserve | <12% | everything | at most the single delivery visual gate | one call, then stop |
+| Tier | 5 h remaining | DeepSeek lead | Gemini production | GPT supervisor/advisor | Calls |
+|---|---|---|---|---|---|
+| **S** surplus | ≥65% | plan, dispatch, integration, specialist/fill-in | primary production + tests | plan-review, key code reviews, acceptance, optional extra adversarial pass | one per artifact |
+| **A** normal | 50–65% | plan, dispatch, integration | primary production + tests | plan-review + every key gate, no speculative passes | one per artifact group |
+| **B** conserve | 30–50% | plan, dispatch, specialist work | primary production + tests | gates only, batched | batch units and artifacts |
+| **C** vision-only | 12–30% | plan, dispatch, specialist work | primary production + tests | final visual review only (UI, charts, renders, screenshots) | batch all images into one call |
+| **R** reserve | <12% | plan and essential production | essential production | at most the single delivery visual gate | one call, then stop |
 
 **U - unknown** is not a band: no usable reading exists (expired sample, app-server down,
 never called). Plan as **R** and take a reading before any batch. A script that would
@@ -84,8 +84,10 @@ otherwise report "surplus" must report `U` instead; pretending is worse than not
 One exception, written in the ledger: tier **R** with a gate that cannot wait → drop **one** notch
 for that call only, then restore. Any other change needs the user's explicit request.
 
-The quota levers, in order of effect: **who produces** (lead vs GPT) → **number of passes** →
-**number of calls** (batching) → **scope** (units/artifacts). Effort is not on the list.
+The quota levers, in order of effect: **number of GPT supervision passes** → **number of
+GPT calls** (batching) → **scope** (units/artifacts). Who produces is a role decision
+(DeepSeek supervisor/planner, Gemini primary producer, DeepSeek specialist/integration
+fill-in), not a GPT-quota lever. Effort is not a quota lever either.
 
 ## Adjustments, applied in this order
 
@@ -110,18 +112,21 @@ do not ship as if it passed.
 
 ## What "more GPT work" means
 
-Promote in this order when the tier allows; each item is worth more than the one below:
+Promote in this order when the tier allows; each item is worth more than the one below.
+GPT is supervisor/strategic advisor; none of these items is production:
 
-1. **Gates**: visual review, acceptance review. Always first.
-2. **Production where the quality delta is largest**: argument structure, prose, requirement
-   interpretation, spec/plan critique.
+1. **Gates**: plan review, acceptance review, visual review. Always first.
+2. **Key-node independent review**: architecture, security, critical modules, test coverage
+   and acceptance evidence.
 3. **Second, adversarial pass** on a different scope ("what would a reviewer attack"), not a
    repeat of pass 1.
 4. **Cross-artifact consistency**: numbers re-derived, terminology, figure/table numbering,
    claims vs the facts pack.
-5. **Figure-by-figure visual audit**, alternative drafts, options with trade-offs.
-6. **Mechanical work** (rename, reformat, bulk edit, file moves): never. Zero marginal
-   quality, higher error rate, and it consumes the pool the gates need.
+5. **Advisory alternatives**: trade-offs and options for the human/DeepSeek; any adopted
+   advisory material is `advisory-derived` and never counts as independent review.
+6. **Production or mechanical work** (rename, reformat, bulk edit, code authoring): never
+   for GPT. Gemini produces; DeepSeek covers specialist/integration/fill-in work. GPT
+   production would cost more and destroy review independence.
 
 Surplus rule: if tier is S or burn-window and the queue is empty, write "no valuable work
 queued" in the ledger and leave the quota. Burning quota is not a goal; using it on the
@@ -144,9 +149,9 @@ backlog is.
 
 | Phase | Elapsed | Work |
 |---|---|---|
-| Open | 0–40% | GPT production while the pool is fresh; lead builds and integrates |
-| Middle | 40–75% | reviews, iteration, fixes; re-read quota each batch |
-| Close | last 60–90 min | visual gate, delivery checks, then surplus burn if `remaining > 20` |
+| Open | 0–40% | DeepSeek plans/dispatches; GPT plan-review; Gemini primary production; DeepSeek integrates and handles specialist/fill-in work |
+| Middle | 40–75% | GPT key-node reviews, iteration and remediation; re-read quota each batch |
+| Close | last 60–90 min | GPT final acceptance/visual gate; DeepSeek summarizes; then surplus burn on extra review if `remaining > 20` |
 | Report | reset | used% at start/end, calls, waste verdict |
 
 ## Report and KPI
@@ -163,12 +168,12 @@ backlog is.
 
 | Reading | Tier | What happens |
 |---|---|---|
-| 78% left, 4 h | S | GPT does the design/authoring pass; lead builds; GPT audit; one extra consistency pass; end ≤25% |
-| 62% left, 3.5 h | A | GPT produces the quality-sensitive parts + both gates; no speculative passes |
-| 46% left, 2 h | B | Lead produces everything; one batched review; 8 pt held for the visual gate |
-| 28% left, 90 min | C | Lead produces; one batched visual pass at the end; text/code review deferred |
-| 44% left, 40 min | S (burn) | Run the queued adversarial pass now; it expires with the window |
-| 14% left, 3 h | C | Vision only; schedule text work after the reset at the printed time |
-| 62% left but weekly 20% | B (weekly) | Weekly cap wins; batch, no extra passes |
+| 78% left, 4 h | S | DeepSeek plans/dispatches; GPT plan-review; Gemini produces; DeepSeek integrates; GPT key reviews + one extra consistency pass; end ≤25% |
+| 62% left, 3.5 h | A | DeepSeek plans; GPT plan-review; Gemini primary production; GPT key reviews/acceptance; no speculative passes |
+| 46% left, 2 h | B | Gemini produces; DeepSeek dispatches/integrates and covers specialist work; one batched GPT review; 8 pt held for the visual gate |
+| 28% left, 90 min | C | Gemini primary production and DeepSeek specialist work continue; GPT final visual review only; text/code review deferred |
+| 44% left, 40 min | S (burn) | Run the queued adversarial review now; it expires with the window |
+| 14% left, 3 h | C | GPT visual review only; production can continue; schedule text/code gates after reset at the printed time |
+| 62% left but weekly 20% | B (weekly) | Weekly cap wins; batch GPT reviews, no extra passes |
 
-> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.4.0 identity:** DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production plus test/debug; GPT is independent supervisor plus strategic advisor and does not plan or produce by default; the human retains major decisions and final approval. The Codex quota governs GPT supervision calls, not Gemini/DeepSeek production. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

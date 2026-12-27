@@ -150,11 +150,12 @@ def canonical_json(value):
 def role_policy_problem(role, probe=False):
     if model_cfg is None or probe or role == "probe":
         return None
-    if role in ("plan", "review", "plan-review"):
+    if role in ("review", "plan-review"):
         return None
-    if role == "produce":
+    if role in ("plan", "produce"):
         return ("policy_denied: GPT is the independent supervisor/strategic advisor; "
-                "production belongs to Gemini or the DeepSeek host session")
+                "DeepSeek formulates the plan and supervises production, while Gemini/DeepSeek "
+                "produce. GPT reviews the plan and code; it does not plan or produce")
     return None
 
 

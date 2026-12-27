@@ -96,9 +96,10 @@ def allowed_output_path(project, request_id, role, path):
 def role_policy_problem(role, probe=False):
     if probe or role == "probe":
         return None
-    if role in ("plan", "review"):
+    if role in ("plan", "review", "plan-review"):
         return (f"policy_denied: Gemini lane is not allowed for role {role!r}; "
-                "plan/review belong to the GPT supervisor lane")
+                "DeepSeek owns planning and GPT owns independent review/plan-review. "
+                "Gemini is the primary production and test/debug engineer")
     return None
 
 

@@ -2,10 +2,11 @@
 # -*- coding: utf-8 -*-
 """Verify (or generate) the 40-rule manifest with a trusted parent anchor.
 
-v3.4.0 amends exactly rules 11, 17, 20 and 25. The trusted v3.3.0 parent snapshot is
-verified against the hardcoded full-40 digest and the preserved v2.4.0 1-38 digest;
-only those four rules may differ. Source and installed-package loaders use the same
-anchors (see lib/contract.js).
+v3.4.0 amends exactly rules 1, 9, 11, 17, 20, 21, 22 and 25 under the user's detailed
+role identity document. The trusted v3.3.0 parent snapshot is verified against the
+hardcoded full-40 digest and the preserved v2.4.0 1-38 digest; only those eight rules
+may differ. Source and installed-package loaders use the same anchors (see
+lib/contract.js).
 """
 import argparse
 import hashlib
@@ -16,7 +17,7 @@ import sys
 
 V24_BASELINE_SHA256 = "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482"
 V330_PARENT_SHA256 = "1b82385525d95f6ff858b7eb75eb992bf524d804275b1d294ebbb560bdbcff0f"
-ALLOWED_RULE_IDS = (11, 17, 20, 25)
+ALLOWED_RULE_IDS = (1, 9, 11, 17, 20, 21, 22, 25)
 RULE_RE = re.compile(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$")
 MECHANISMS = {
     1: ["prompt"], 2: ["prompt", "python"], 3: ["python"], 4: ["python"], 5: ["python"],
@@ -124,7 +125,8 @@ def load_amendments(root, errors):
         errors.append("amendments v24_baseline_sha256 does not match V24_BASELINE_SHA256")
     allowed = am.get("allowed_rule_ids")
     if allowed != list(ALLOWED_RULE_IDS):
-        errors.append("amendments allowed_rule_ids must be exactly [11, 17, 20, 25]")
+        errors.append("amendments allowed_rule_ids must be exactly "
+                      f"{list(ALLOWED_RULE_IDS)}")
     approval_path = os.path.join(root, str(am.get("approval_path") or ""))
     try:
         approval_bytes = open(approval_path, "rb").read()
@@ -206,7 +208,7 @@ def main():
             return 1
         manifest = {
             "version": "3.4.0",
-            "source": "SKILL.md v3.4.0 (rules 11/17/20/25 amended under approval; 39-40 and all other rules verbatim from v3.3.0/v2.4.0)",
+            "source": "SKILL.md v3.4.0 (rules 1/9/11/17/20/21/22/25 amended under approval; all other rules verbatim from v3.3.0/v2.4.0)",
             "parent_baseline_sha256": V330_PARENT_SHA256,
             "v24_baseline_sha256": V24_BASELINE_SHA256,
             "baseline_sha256": digest_1_38(rules),
@@ -249,7 +251,8 @@ def main():
             if amendments and manifest.get("approval_sha256") != amendments.get("approval_sha256"):
                 errors.append("manifest approval_sha256 does not match amendments")
             if manifest.get("amended_rules") != list(ALLOWED_RULE_IDS):
-                errors.append("manifest amended_rules must be exactly [11, 17, 20, 25]")
+                errors.append("manifest amended_rules must be exactly "
+                              f"{list(ALLOWED_RULE_IDS)}")
         except (OSError, ValueError, KeyError) as exc:
             errors.append(f"manifest invalid: {exc}")
     if not os.path.isfile(rules_path):

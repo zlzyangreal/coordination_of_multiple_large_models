@@ -28,7 +28,7 @@
 | Facts pack stale or unversioned | blocked | `facts_pack.py check` exits 3; `bump --reason` or re-freeze before building a review envelope |
 | Evidence ignored by the review | invalid | `test_refs` must cite the log hash and a verbatim excerpt absent from the summary; the log is a review unit |
 | Workspace identity mismatch | blocked | the pin names another root/disk (or is legacy): `session.py pin --force`; never read the other `_work` |
-| S/A delivery with no GPT production | blocked | `review_budget.py deliver` exit 5; produce a plan work package or record a stored user approval |
+| S/A delivery with a runner-produced unit lacking a matching independent GPT review | blocked | `review_budget.py deliver` exit 5; supply the matching GPT review + adoption, or record a stored user approval for a deviation. GPT is not the default producer |
 | Probe used as production | defect | `--role probe` is text-only and never adopted; rerun as `--role produce` after the plan gate |
 | Unusable model output | quality | fix facts pack / narrow scope / change model; never ship as-is |
 

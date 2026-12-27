@@ -7,7 +7,7 @@ model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
 - Version: 3.4.0 (2026-12-27)
-- Offline self-test: 376 checks (mock providers, no network) plus 55 Gemini/role checks; Node tests: 112
+- Offline self-test: 375 checks (mock providers, no network) plus 64 Gemini/role checks; Node tests: 112
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
 
 ## What it adds
@@ -24,8 +24,11 @@ model choice and the version review all happen in the UI.
 - **Protected local Gemini production**: `gemini:auto` runs through the local Google
   Antigravity app and `scripts/run_gemini.py`; startup preflight rejects CN-classified
   proxy egress, fresh CN refusal logs and unverifiable egress. There is no HTTP Gemini
-  second path. DeepSeek is supervisor + production; GPT is the independent supervisor and
-  strategic advisor.
+  second path. DeepSeek is the execution supervisor (planner/dispatcher) plus secondary
+  production engineer for specialist development and integration; Gemini is primary
+  production and test/debug engineer; GPT is the independent supervisor and strategic
+  advisor and does not plan or produce by default. The human project owner retains major
+  decisions and final approval.
 - **40-rule contract gate**, default OFF: ON injects the contract and registers a single
   `coordination` tool; until the session acknowledges it, every other tool call is denied by a
   host-level guard.
@@ -171,6 +174,38 @@ third-party plugins are never bundled.
 
 ## v3.4.0 model positioning
 
-- DeepSeek: supervisor + production — V4.1 Flash / Thinking; `lead`/`mechanical` fixed to DSH.
-- Gemini: production — local Antigravity App; `gemini:auto` (Hydrogen Low/Medium, complex upgrade Carbon High); only `run_gemini.py`, no HTTP second path.
-- GPT: independent supervisor/strategic advisor — `gpt-6.2-sol` (Low/Medium), complex upgrade `gpt-6.3-astra`; GPT does not produce by default; `plan-review` is dynamically independent. GPT-5.6 is no longer used.
+This follows the user's detailed role document:
+
+| Model | Default | Primary role | Secondary role |
+|---|---|---|---|
+| DeepSeek | V4.1 Flash (Thinking for complex tasks) | Execution supervisor | Secondary production engineer — specialist development and integration |
+| Gemini | 4 Hydrogen (Medium) | Primary production engineer | Test and debug engineer |
+| GPT | 6.2 Sol (Medium) | Independent supervisor | Strategic advisor |
+| Human | — | Project owner | Major decisions and final approval |
+
+- **DeepSeek:** requirements analysis, technical route and development plan, task
+  decomposition/dependencies, dispatch, quota/resources, progress, interfaces and
+  integration, remediation organized from GPT findings and the final execution report.
+  Secondary production covers algorithms, complex business logic, low-level logic, tool
+  scripts, relatively independent small modules, difficult bugs/dependency conflicts,
+  interface adaptation and integration; it fills in only when Gemini is backlogged, failed
+  or unavailable. Initial suggested production share: 30% (not a hard quota). `lead`,
+  `mechanical` and `plan` are fixed to `dsh:*`.
+- **Gemini:** reads the codebase/docs, implements the confirmed plan, edits/refactors/
+  iterates, writes and runs unit/functional/regression tests, debugs/fixes, performs
+  remediation and writes technical/delivery notes. Initial suggested production share:
+  70%. Default `gemini:auto` (Hydrogen Low/Medium, complex upgrade Carbon); only
+  `run_gemini.py`, no HTTP second path.
+- **GPT:** strategic advisor before development (requirements, feasibility/risk,
+  alternatives, independent review of DeepSeek's plan, architecture debt/complexity,
+  advice to the human) and independent supervisor during/after development (direction
+  against original request, key modules, code quality, architecture, security, omissions,
+  bugs, regressions, test coverage/results/acceptance evidence, delivery and remediation
+  re-checks). It does not plan or produce by default and is used at key nodes instead of
+  every edit. Default `gpt-6.2-sol` (Low/Medium), complex upgrade `gpt-6.3-astra`;
+  `review`/`plan-review` are fixed to `codex:*`, with `plan-review` excluding the actual
+  planner family. GPT-5.6 is no longer used.
+- **Human:** project owner; retains major decisions and final approval. Not a routable model
+  lane; authority is exercised through governance gates and package verification/activation.
+- DeepSeek production is subject to independent GPT review; DeepSeek's own initial check
+  never substitutes for quality acceptance.

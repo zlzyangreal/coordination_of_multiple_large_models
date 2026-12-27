@@ -1,24 +1,28 @@
 {
   "version": "3.4.0",
-  "source": "SKILL.md v3.4.0 (rules 11/17/20/25 amended under approval; 39-40 and all other rules verbatim from v3.3.0/v2.4.0)",
+  "source": "SKILL.md v3.4.0 (rules 1/9/11/17/20/21/22/25 amended under approval; all other rules verbatim from v3.3.0/v2.4.0)",
   "parent_baseline_sha256": "1b82385525d95f6ff858b7eb75eb992bf524d804275b1d294ebbb560bdbcff0f",
   "v24_baseline_sha256": "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482",
-  "baseline_sha256": "651932b9a374a4d7b79acee072ac22a06c46de21ddaaa1b48b4749a5614af377",
-  "approval_sha256": "0e5f9204927487a1a5162adfedafb857730f7a994ae1f9af6c1080dea596dede",
+  "baseline_sha256": "81790ab4a2985a9c1c81344ae97298754bd7c564679cf9ffb962bd0e7c9a154d",
+  "approval_sha256": "68be79c97d1203f5530fc67c7bd967f5d32be929a740bde6b90f7cdfba3c1e2c",
   "amended_rules": [
+    1,
+    9,
     11,
     17,
     20,
+    21,
+    22,
     25
   ],
   "rules": [
     {
       "id": 1,
-      "title": "One lead",
+      "title": "Human-owned, one lead.",
       "mechanism": [
         "prompt"
       ],
-      "text": "owns the deliverable; other models are roles, not co-commanders."
+      "text": "The human project owner retains major decisions and final approval. One lead — the DeepSeek execution supervisor — owns the deliverable; other models are roles, not co-commanders."
     },
     {
       "id": 2,
@@ -83,7 +87,7 @@
       "mechanism": [
         "python"
       ],
-      "text": "Production, review and plan calls go through `scripts/run_gpt.py`, without `--ephemeral`. An ephemeral call writes no rollout, blinds the quota reader and leaves nothing to audit; `--probe` is connectivity only."
+      "text": "GPT review/plan-review goes through `scripts/run_gpt.py`; Gemini production through `scripts/run_gemini.py`; DeepSeek planning, supervision and production stay in the DSH host session. No protected path uses an ephemeral production call. An ephemeral call leaves an incomplete audit trail; `--probe` is connectivity only."
     },
     {
       "id": 10,
@@ -101,7 +105,7 @@
         "python",
         "prompt"
       ],
-      "text": "Read the 5 h pool before choosing GPT's work; it governs GPT planning and review allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the visual gate when the artifact has one."
+      "text": "Read the 5 h pool before choosing GPT's work; it governs GPT plan-review, code-review and acceptance allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the final visual gate when the artifact has one."
     },
     {
       "id": 12,
@@ -151,7 +155,7 @@
         "python",
         "prompt"
       ],
-      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead` and `mechanical` are fixed to `dsh:*`, `plan` and `review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`; `plan-review` is dynamically independent. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute."
+      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and `plan-review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`. `plan-review` still excludes the actual planner family, so GPT cannot review a GPT-authored plan. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute."
     },
     {
       "id": 18,
@@ -180,12 +184,12 @@
     },
     {
       "id": 21,
-      "title": "Planning ≠ dispatching.",
+      "title": "DeepSeek plans and dispatches; GPT reviews the plan.",
       "mechanism": [
         "prompt",
         "python"
       ],
-      "text": "The planner owns the executable plan; the lead/dispatcher owns the task board and assignments. Pick the planner by its **Reasoning / Design / Agentic / Coding** scores (`route --role plan`, config `overrides.<model>.scores`), never by quota tier or habit. The planner must independently understand the requirement, research the repo and comparable open source, compare trade-offs, design the architecture, choose the stack, and state milestones, acceptance and risks. It does not assign work to models and never signs off its own plan; the plan passes the independent review gate (different family) before dispatch."
+      "text": "The lead (DeepSeek execution supervisor) turns requirements into the technical route and development plan, decomposes tasks and dependencies, assigns producers, and owns the board, interfaces and integration. It may produce directly for specialist development, complex logic, tooling, small independent modules and fill-in work, but prioritizes supervision. The planner/dispatcher never signs off its own plan: GPT gives the independent strategic review before production, and the plan gate applies."
     },
     {
       "id": 22,
@@ -193,7 +197,7 @@
       "mechanism": [
         "python"
       ],
-      "text": "`scripts/plan_gate.py check` binds the current plan hash/mtime, its envelope, its result and its call record, then compares the reviewer's family with the planner's (or the lead's, for a lead-authored plan). **Every** `models.py call` with no explicit role is inferred as `produce` and runs this gate on every lane before credentials or network; `run_gpt.py --role produce` runs it too. No production waiver. Exit codes: 3 no review, 4 stale/mixed evidence, 5 an open high/medium finding, 6 not independent. A plan changes only by re-review."
+      "text": "`scripts/plan_gate.py check` binds the current plan hash/mtime, its envelope, its result and its call record, then compares the reviewer's family with the planner's (or the lead's, for a lead-authored plan). Every production call on any lane requires the reviewed plan; the runners (`models.py`, `run_gpt.py`, `run_gemini.py`) enforce it before credentials or network, and DeepSeek host production is tied to the reviewed plan on the orchestration board. No production waiver. Exit codes: 3 no review, 4 stale/mixed evidence, 5 an open high/medium finding, 6 not independent. A plan changes only by re-review."
     },
     {
       "id": 23,
@@ -213,11 +217,11 @@
     },
     {
       "id": 25,
-      "title": "GPT produces at S/A.",
+      "title": "Production evidence is exact.",
       "mechanism": [
         "python"
       ],
-      "text": "Production evidence is exact. Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT is not the default producer."
+      "text": "Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT does not produce by default."
     },
     {
       "id": 26,

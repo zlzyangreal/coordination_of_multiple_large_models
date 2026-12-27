@@ -8,20 +8,22 @@
     python scripts/models.py key set deepseek           # secret -> 0600 store (stdin)
     python scripts/models.py discover deepseek          # live model listing
     python scripts/models.py list                       # catalog + availability
-    python scripts/models.py use review codex:auto      # switch a role's model
+    python scripts/models.py use review codex:gpt-6.2-sol   # switch within the allowed lane
     python scripts/models.py route --role review --producer deepseek/deepseek-v4-pro
     python scripts/models.py call --chain review --prompt-file brief.md --output out.md
     python scripts/models.py health | budget | doctor
 
-The two protected lanes are not reimplemented here, on purpose:
+The three protected lanes are not reimplemented here, on purpose:
 
     codex:<slug>  ->  delegates to scripts/run_gpt.py (the one GPT call path)
     dsh:<slug>    ->  refused: the lead session *is* the dsh model, and a second
                       caller spawned by a script would be unmanaged and unrecorded
+    gemini:<slug> ->  delegates to scripts/run_gemini.py (the local Antigravity path)
 
-Everything else is additive. With no ``_work/models/config.json`` the behaviour
-of the skill is unchanged; the default roles still point at ``codex:auto`` and
-``dsh:auto``.
+Everything else is additive. With no ``_work/models/config.json`` the defaults follow
+the v3.4.0 identity: DeepSeek plans and supervises; GPT reviews the plan and produced
+code; Gemini produces and tests; DeepSeek contributes specialist development/integration;
+the human retains final approval.
 
 Exit codes: 0 ok, 1 failure, 2 misuse or unavailable, 3 no usable candidate,
 4 request-scoped defect (do not fall back), 5 every link of the chain failed.
@@ -1921,9 +1923,11 @@ def cmd_plan(args):
              f"c={scores.get('coding')} (weighted {scores.get('weighted')})")
 
     if planner["lane"] == "dsh":
-        emit("the planner is the lead session itself; models.py cannot spawn it.")
+        emit("the planner is the DeepSeek execution supervisor (the DSH lead session); "
+             "models.py cannot spawn it.")
         emit(f"brief written: {request_path}")
-        emit("Draft the plan in the session, then run the review gate on the plan file.")
+        emit("Draft the plan in the session, then have GPT perform the independent plan "
+             "review and run the review gate on the plan file.")
         return 2
 
     if args.dry_run:
@@ -2635,10 +2639,10 @@ def build_parser():
     p.add_argument("--dry-run", dest="dry_run", action="store_true")
 
     p = add("plan", cmd_plan,
-            "planning agent: requirements -> research, architecture, stack, executable plan")
+            "DeepSeek plan brief: requirements -> research checklist for the supervisor to draft")
     p.add_argument("--requirements", help="requirements file")
     p.add_argument("--requirements-text", dest="requirements_text")
-    p.add_argument("--planner", help="pin the planning model (default: scored route)")
+    p.add_argument("--planner", help="planning lane is fixed to dsh (DeepSeek supervisor)")
     p.add_argument("--output", help="default <project>/_work/plan/plan.md")
     p.add_argument("--system")
     p.add_argument("--max-tokens", dest="max_tokens", type=int, default=8192)

@@ -4,7 +4,9 @@
 writability.
 
 The `--short-call` probe is `--ephemeral` on purpose (connectivity only, no history).
-Production and review calls go through `scripts/run_gpt.py`.
+GPT reviews use `scripts/run_gpt.py`, Gemini production uses `scripts/run_gemini.py`, and
+DeepSeek planning/supervision/production runs in the DSH host session. The probe below is
+only a Codex connectivity check; it never substitutes for one of those protected paths.
 
 Usage:
     python scripts/check_env.py [--workdir .] [--host chatgpt.com] [--short-call]
@@ -168,7 +170,9 @@ def main():
     if args.short_call and codex:
         try:
             # Probe only: --ephemeral is correct here (no rollout, no history row).
-            # Production calls must go through scripts/run_gpt.py, which persists.
+            # This is only a connectivity probe. GPT review/plan-review must go through
+            # scripts/run_gpt.py; Gemini production through run_gemini.py; DeepSeek work
+            # stays in the host session.
             r = subprocess.run([codex, "exec", "--ephemeral", "--skip-git-repo-check",
                                 "-s", "read-only", "-c", "approval_policy=never",
                                 "-C", workdir, "ok"],
@@ -191,8 +195,8 @@ def main():
     if not args.short_call:
         print("hint: add --short-call to confirm egress with a real call.")
     else:
-        print("note: this probe is --ephemeral by design; "
-              "production calls use scripts/run_gpt.py.")
+        print("note: this probe is --ephemeral by design; GPT reviews use run_gpt.py, "
+              "Gemini production uses run_gemini.py, DeepSeek stays in the host session.")
     return 1 if blockers else 0
 
 

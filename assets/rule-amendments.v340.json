@@ -47,18 +47,26 @@
     "40": "a138dc1c7ae77f317c5afae986a4996edf9b9282d91dc86db865aa3a187eab9c"
   },
   "allowed_rule_ids": [
+    1,
+    9,
     11,
     17,
     20,
+    21,
+    22,
     25
   ],
   "changed_rule_ids": [
+    1,
+    9,
     11,
     17,
     20,
+    21,
+    22,
     25
   ],
   "approval_path": "assets/rule-amendment-approval.v340.md",
-  "approval_sha256": "0e5f9204927487a1a5162adfedafb857730f7a994ae1f9af6c1080dea596dede",
-  "baseline_sha256": "651932b9a374a4d7b79acee072ac22a06c46de21ddaaa1b48b4749a5614af377"
+  "approval_sha256": "68be79c97d1203f5530fc67c7bd967f5d32be929a740bde6b90f7cdfba3c1e2c",
+  "baseline_sha256": "81790ab4a2985a9c1c81344ae97298754bd7c564679cf9ffb962bd0e7c9a154d"
 }

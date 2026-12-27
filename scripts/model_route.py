@@ -7,6 +7,7 @@ otherwise:
 
     codex:<slug>    GPT through the codex CLI, called by scripts/run_gpt.py
     dsh:<slug>      DeepSeek through the DSH host session 鈥?the lead itself
+    gemini:<slug>   Gemini through the local Google Antigravity app
     <provider>/<model>   an OpenAI-compatible / Anthropic endpoint over HTTP
 
 `auto` is a first-class id: ``codex:auto`` means "whatever
@@ -16,10 +17,16 @@ provider never changes them, and routing only leaves a protected lane when that
 lane is unavailable, out of budget, or lacks a required capability 鈥?and says so
 in ``notes`` when it does.
 
-Selection inputs, in order: an explicit pin, the role's configured model, the
-quota tier (codex lane only), capability requirements (vision, context),
-independence (a reviewer must be a different family from the producer), declared
-daily budgets, health/cooldowns, and finally the user's preference list.
+Selection inputs, in order: the fixed role lane policy, an explicit pin, the role's
+configured model, the quota tier (codex lane only), capability requirements (vision,
+context), independence (a reviewer must be a different family from the producer),
+declared daily budgets, health/cooldowns, and finally the user's preference list.
+
+The v3.4.0 identity is: DeepSeek is execution supervisor/planner plus the secondary
+specialist-development and integration engineer; Gemini is primary production plus
+testing/debugging; GPT is independent supervisor and strategic advisor (plan review);
+the human project owner retains major decisions and final approval. GPT never plans
+or produces by default.
 """
 import os
 import sys
@@ -27,14 +34,14 @@ import sys
 import model_config as cfg_mod
 import model_registry as registry
 
-PROTECTED = {"lead": "dsh", "mechanical": "dsh", "plan": "codex", "review": "codex", "produce": "gemini", "vision": "gemini", "plan-review": "gemini"}
+PROTECTED = {"lead": "dsh", "mechanical": "dsh", "plan": "dsh", "review": "codex",
+             "plan-review": "codex", "produce": "gemini", "vision": "gemini"}
 ROLE_NAMES = cfg_mod.ROLE_NAMES
 ROLE_LANES = cfg_mod.ROLE_LANES
 
-#: Planning is a different job from dispatching: the planner must understand the
-#: requirement, research the field, compare open source, design the architecture,
-#: choose a stack and produce an executable plan. These four dimensions decide who
-#: plans; the weights say what matters most when they disagree.
+#: The planner scores remain visible for diagnosis and legacy project configs. Under
+#: the v3.4.0 identity the planner is the DeepSeek execution supervisor; GPT reviews
+#: the resulting plan as strategic advisor instead of authoring it.
 PLANNING_WEIGHTS = {"reasoning": 0.35, "design": 0.30, "agentic": 0.20, "coding": 0.15}
 
 #: Conservative defaults when the project declares no scores. They are heuristics
@@ -627,7 +634,7 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
                                    _preference(cfg, entry), entry["id"]))
                 if entry["lane"] in allowed]
             if ordered:
-                notes.append("planner chosen by lane policy (codex) and scores")
+                notes.append("planner follows the fixed role lane policy and scores")
         if not ordered:
             detail = "; ".join(f"{mid}: {why}" for mid, why in excluded[:8]) or \
                 "no providers configured"

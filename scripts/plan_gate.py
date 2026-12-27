@@ -190,6 +190,10 @@ def check_plan(project=".", plan=None, result=None, envelope=None, ledger=None):
     reviewer = common.family_of(attempt.get("model"), project)
     same, message, producer_info, reviewer_info = common.independent(producer, reviewer)
     report["families"] = {"producer": producer_info, "reviewer": reviewer_info}
+    reviewer_id = str((reviewer_info or {}).get("id") or attempt.get("model") or "")
+    if not reviewer_id.startswith("codex:"):
+        return fail(6, "plan-review belongs to the GPT strategic advisor on the codex lane; "
+                       f"reviewer {reviewer_id or '<missing>'} is not a protected GPT reviewer")
     if not same:
         return fail(6, message)
     ok(f"independent families: producer {producer_info['family']} / reviewer "

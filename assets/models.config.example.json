@@ -10,19 +10,20 @@
   "roles": {
     "lead": {"model": "dsh:auto"},
     "mechanical": {"model": "dsh:auto"},
-    "plan": {"model": "codex:gpt-6.2-sol"},
+    "plan": {"model": "dsh:auto"},
     "produce": {"model": "gemini:auto"},
     "vision": {"model": "gemini:auto"},
     "review": {"model": "codex:gpt-6.2-sol"},
-    "plan-review": {"model": "gemini:auto"}
+    "plan-review": {"model": "codex:gpt-6.2-sol"}
   },
   "model_profiles": {
-    "deepseek": {"role": "supervisor+production", "model": "deepseek-v4.1-flash", "host_alias": "deepseek-flash", "effort": "Thinking", "complex": "raise host reasoning depth"},
-    "gemini": {"role": "production", "default": "gemini:auto", "effort": "low|medium", "complex": "gemini-4-carbon-high"},
-    "gpt": {"role": "supervisor", "default": "codex:gpt-6.2-sol", "effort": "low|medium", "complex": "codex:gpt-6.3-astra"}
+    "deepseek": {"role": "executive_supervisor+secondary_production_engineer", "main_role": "execution_supervisor", "secondary_role": "specialist_development_and_integration_engineer", "model": "deepseek-v4.1-flash", "host_alias": "deepseek-flash", "effort": "Thinking", "complex": "raise host reasoning depth by task", "production_share": 0.30},
+    "gemini": {"role": "primary_production_engineer+test_and_debug_engineer", "main_role": "primary_production_engineer", "secondary_role": "test_and_debug_engineer", "default": "gemini:auto", "effort": "medium", "complex": "gemini-4-carbon-high", "production_share": 0.70},
+    "gpt": {"role": "independent_supervisor+strategic_advisor", "main_role": "independent_supervisor", "secondary_role": "strategic_advisor", "default": "codex:gpt-6.2-sol", "effort": "medium", "complex": "codex:gpt-6.3-astra", "produces_by_default": false},
+    "human": {"role": "project_owner", "authority": "major_decisions_and_final_approval", "model": null}
   },
   "chains": {},
   "preference": ["gemini", "codex", "dsh"],
   "defaults": {"maxOutput": 4096, "timeoutSeconds": 180, "maxFallback": 3, "retryTransient": 1},
-  "_notes": "Roles are lane-constrained: lead/mechanical=dsh only; produce/vision=gemini or dsh; plan/review=codex only; plan-review is dynamic and excludes the actual planner family. Protected families (openai/deepseek/google) have no HTTP second path."
+  "_notes": "Roles are lane-constrained: lead/mechanical/plan=dsh only; review/plan-review=codex only (GPT excludes the actual planner family); produce/vision=gemini or dsh. DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production and test/debug; GPT is independent supervisor/strategic advisor and does not plan or produce by default; the human is project owner with final approval. Protected families (openai/deepseek/google) have no HTTP second path."
 }

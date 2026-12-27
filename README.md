@@ -4,16 +4,31 @@
 
 - 仓库：<https://github.com/zlzyangreal/coordination_of_multiple_large_models>
 - 版本：3.4.0（2026-12-27）
-- 当前离线自测：`selftest_models.py` 376 项（mock providers，不联网）；`selftest_gemini.py` 55 项；Node 测试 112 项
+- 当前离线自测：375 项（mock providers，不联网）；`selftest_gemini.py` 64 项；Node 测试 112 项
 - 上一代：`多模型协作Spec.md` v2.4.1，已冻结，仅作留档
 
 ## 3.4.0 核心更新
 
 - 新增受保护本地 Gemini 生产通道：`gemini:auto` 走 Antigravity 桌面 App + `scripts/run_gemini.py`，运行时校验 hub 进程/端口/版本，持久记录与绑定，失败关闭；禁止 HTTP Google/Gemini 第二路径。
-- 角色与模型定位：DeepSeek 主管＋生产（V4.1 Flash / Thinking）；Gemini 生产（`gemini:auto`，Low/Medium，复杂升级 Gemini 4 Carbon）；GPT 监工（默认 `gpt-6.2-sol` Low/Medium，复杂升级 `gpt-6.3-astra`，GPT 不再默认生产）。
-- `plan-review` 动态独立（排除实际 planner 家族）；规则 11/17/20/25 经父基线、批准文件与 v340 基线三绑定更新。
+- 角色与模型定位按详细职责文档对齐：DeepSeek 执行主管＋副生产工程师（专项开发与集成）；Gemini 主生产工程师＋测试调试工程师；GPT 独立监工＋战略顾问；人类项目所有者保留重大决策与最终审批。DeepSeek 制定技术方案与开发计划，GPT 独立审查方案，不默认规划或生产。
+- 固定角色：`lead`/`mechanical`/`plan`=`dsh:*`；`review`/`plan-review`=`codex:*`；`produce`/`vision`=`gemini:*` 或 `dsh:*`，永不 `codex:*`；`plan-review` 仍排除实际 planner 家族。规则 1/9/11/17/20/21/22/25 经父基线、批准文件与 v340 基线三绑定更新。
 - 迁移提示：旧 `gpt-5.6-sol` 默认全部替换为 `gpt-6.2-sol`；受保护家族 HTTP 直连不再可用。
 - Gemini 启动预检：`antigravity_local.py --bootstrap`/每次 `run_gemini` 都会检查代理出口与 Antigravity 日志；出口被判 CN 或出现 `Detected location: CN`/`User location is not supported` 时返回 `location_cn`，代理不可验证时 `egress_unverified`。已知 JP 节点出口会被判 CN，切到非 CN 节点（美国洛杉矶已验证）并重启 Antigravity。
+
+## 3.4.0 角色定位（按用户详细职责文档）
+
+| 模型 | 默认型号 | 主角色 | 副角色 |
+|---|---|---|---|
+| DeepSeek | V4.1 Flash（复杂任务提高 Thinking 深度） | 执行主管 | 专项开发与集成工程师 |
+| Gemini | 4 Hydrogen（Medium） | 主生产工程师 | 测试与调试工程师 |
+| GPT | 6.2 Sol（Medium） | 独立监工 | 战略顾问 |
+| 人类 | — | 项目所有者 | 重大决策与最终审批 |
+
+- **DeepSeek（执行主管，主导）**：理解需求、分析现状；制定技术路线与开发计划；拆解任务、明确依赖并分配生产任务；管理模型调用、额度与资源；跟踪进度、协调接口与系统集成；根据 GPT 意见组织整改；汇总成果、测试与执行报告。**副生产**：算法与复杂业务逻辑、底层逻辑与工具脚本、相对独立的小模块、疑难 Bug/依赖冲突、接口适配与联调；仅在 Gemini 积压、失败或不可用时补位，始终优先主管职责。初始生产任务建议约 30%，不是硬指标。
+- **Gemini（主生产工程师，主导）**：阅读代码库与文档；按已确认方案实现核心业务、前后端与接口；修改、重构、迭代；编写并执行单元/功能/回归测试；调试修复；按审查意见整改；编写技术文档与交付说明。初始生产任务建议约 70%。
+- **GPT（独立监工＋战略顾问）**：开发前评估需求、方向、可行性与风险，比较路线，独立审查 DeepSeek 的技术方案与开发计划，识别架构缺陷、技术债务与过度设计，为人类重大决策提供建议；开发中及开发后检查是否偏离原需求，审查关键模块、代码质量、架构、安全、遗漏、Bug、回归风险、测试覆盖/结果/验收证据、交付达标情况，提出整改并独立复核。GPT 默认不参与常规生产，也不替代人类决策；监督集中在方案确定、关键模块、重大变更与最终验收节点。
+- **人类（项目所有者）**：保留重大技术决策与最终审批。人类不是可路由的模型 lane，通过治理门禁、用户验证与晋升审批行使权力。
+- **边界**：DeepSeek 参与生产的成果同样必须独立审查，不能用 DeepSeek 自身初审替代质量验收；`plan-review` 为 GPT 战略顾问固定 lane，同时按实际 planner 家族做独立性排除。
 
 
 ## 能力一览
@@ -161,7 +176,7 @@ python scripts/agensi_publish.py sync --yes # 首次提交；之后按次版本/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
-| 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；角色定位 DeepSeek 主管+生产、Gemini 生产、GPT 监工；GPT 默认升级 6.2 Sol（复杂 6.3 Astra）；plan-review 动态独立；规则 11/17/20/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭 |
+| 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；按详细职责文档定位 DeepSeek 执行主管＋副生产/集成、Gemini 主生产＋测试调试、GPT 独立监工＋战略顾问、人类最终审批；DeepSeek 制定方案并由 GPT 独立审查；GPT 默认 6.2 Sol（复杂 6.3 Astra）；规则 1/9/11/17/20/21/22/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭；375 项离线自测 |
 | 3.3.0 | 2026-11-18 | 上架 Agensi：新增可移植协议层 `agensi/skill/`（SKILL.md + 信封/清单参考，中英双语）与 `scripts/agensi_publish.py`（OAuth 2.1 + PKCE 动态注册、MCP Streamable HTTP 客户端、submit/update、离线 `check`、zip 导出）；同步策略为次版本/大版本才发布（3.2.0 → 3.3.0），patch 不同步；373 项离线自测 |
 | 3.2.0 | 2026-11-17 | 多任务同页工作流面板、可输入模型选择、规则禁用与一键版本审核；373 项离线自测 |
 | 3.1.0 | 2026-11-17 | v3.1.0 协作工作流：`scripts/orchestration.py`（T1–T11、I1–I8、手动模型优先、独立评审、返工、交付门禁、回执链）、`lib/workflow.js` 与 `/_multimodel/workflow*`（SSE、模型目录、`subagent` 派发校验）、右侧栏工作流视图与节点模型切换、`docs/workflow.md`；78 项 Node 测试、373 项离线自测 |

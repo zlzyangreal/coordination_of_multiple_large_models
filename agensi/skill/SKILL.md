@@ -1,8 +1,8 @@
 ---
 name: Multi-Model Coordination
-description: Run one deliverable across two or more models without losing control - choose a planner by scores, hand work over with an envelope, require a reviewer from a different model family, gate on evidence instead of opinion, and keep a decision trail. Covers routing, parallel producers, independent review, plan gates, review budgets, failure handling, and safe version iteration.
+description: Run one deliverable across two or more models without losing control - let the execution supervisor own the plan and dispatch, hand work over with an envelope, require an independent reviewer from a different model family, gate on evidence instead of opinion, and keep a decision trail. Covers routing, parallel producers, independent review, plan gates, review budgets, failure handling, and safe version iteration.
 summary: Decide who produces, who reviews, and when a review actually counts - for GPT, Claude, Gemini, DeepSeek, Qwen, Kimi and local models.
-version: 3.3.0
+version: 3.4.0
 tags:
   - agents-orchestration
   - llm-ops
@@ -18,7 +18,7 @@ keywords:
   - code review
   - model fallback
 use_cases:
-  - Split a feature across a planner model, a producer model and an independent reviewer
+  - Split a feature across an execution supervisor/planner, a producer and an independent reviewer
   - Stop a model from approving its own output
   - Decide which model to use when one is rate-limited, out of quota or timing out
   - Run a plan review before any code is written
@@ -52,13 +52,14 @@ pre-flight check below.
 
 | Role | Owns | Must not |
 |---|---|---|
-| **Lead** | The deliverable, the task board, the final message to the human | Produce a unit it then reviews |
-| **Planner** | The executable plan: requirement, options, stack, milestones, acceptance, risks | Assign work to models; sign off its own plan |
+| **Human owner** | Goals, constraints, major decisions and final approval | Let a model substitute for final approval |
+| **Execution supervisor (lead)** | The deliverable, executable plan, task decomposition, dispatch, integration, final message to the human | Sign off a plan or unit it produced itself |
 | **Producer** | One work package, one artifact path | Review or approve its own artifact |
-| **Reviewer** | A verdict on a specific, hashed version of an artifact | Write files; review without an envelope |
+| **Reviewer / strategic advisor** | An independent verdict on a specific, hashed version of a plan or artifact; risks and alternatives | Write files; review without an envelope; produce by default |
 | **Dispatcher** | Routing, retries, budgets, stop lines | Quietly widen scope or budget |
 
-One lead. Other models are roles, not co-commanders. Two models "collaborating" without an owner
+The execution supervisor may also act as dispatcher; in the DSH plugin DeepSeek does both. One lead.
+Other models are roles, not co-commanders. Two models "collaborating" without an owner
 produces merged opinions and no decision.
 
 ## The contract
@@ -114,7 +115,7 @@ and the call budget. A plan that cannot be dispatched is a summary.
 
 ### Step 2 - plan review
 
-Send the plan to a model from a different family than the planner. Ask for exactly four things:
+Send the plan to a model from a different family than the plan author. Ask for exactly four things:
 contradictions, missing acceptance tests, unstated assumptions, and cheaper alternatives. A plan
 review with no findings is allowed - but it must say what it checked and what it could not see.
 
@@ -184,7 +185,8 @@ blind spots; silence there is treated as a claim of full visibility, which is al
 
 - Producer and reviewer must be different families (e.g. producer GPT, reviewer Claude; producer
   Qwen, reviewer DeepSeek). Same family = same blind spots, no matter the prompt.
-- The planner never reviews its own plan. The lead reviews a plan only if the lead did not write it.
+- The plan author never reviews its own plan; the independent reviewer must be from a different
+  family. In the DSH plugin DeepSeek writes the plan and GPT reviews it.
 - A subagent inherits the lead's constraints but not its permissions: a child cannot widen scope,
   model access or budget.
 - Record the family per model once, in a small config, and let the router enforce it. Do not rely on
@@ -232,7 +234,7 @@ your agent can follow it with its own model and subagent tools, with no install.
 
 ## 中文速览
 
-多模型协作的可移植协议层：一个 lead 负责交付；规划者与执行者分离；评审必须来自不同模型家族；
+多模型协作的可移植协议层：一个 lead 负责交付；技术方案由执行主管制定并由独立战略顾问审查；评审必须来自不同模型家族；
 没有信封不评审；没有 schema 结果不采纳；评审只读、不写文件；版本用 hash + mtime 锁定；
 有测试证据才交付；评审轮次、格式轮次、重试次数都有硬上限；失败即停，绝不降级继续。
 完整工具链（DSH 插件，MIT）见仓库。
@@ -240,4 +242,4 @@ your agent can follow it with its own model and subagent tools, with no install.
 
 ## v3.4.0 role positioning
 
-DeepSeek is supervisor + production (V4.1 Flash / Thinking); Gemini is production through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not produce by default. `plan-review` must exclude the planner family.
+DeepSeek is execution supervisor/planner plus secondary specialist/integration production (V4.1 Flash / Thinking); Gemini is primary production plus test/debug through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not plan or produce by default; the human project owner retains major decisions and final approval. `plan-review` must exclude the actual planner family.

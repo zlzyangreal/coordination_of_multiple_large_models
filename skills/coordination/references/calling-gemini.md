@@ -1,8 +1,10 @@
 # Calling local Gemini (Antigravity App)
 
-Gemini is the protected production lane. It has one entry point, `scripts/run_gemini.py`,
-which talks only to the running local Google Antigravity desktop app. There is no HTTP
-Google/Gemini second path and no automatic fallback to Codex or DSH.
+Gemini is the protected primary-production and test/debug lane. It has one entry point,
+`scripts/run_gemini.py`, which talks only to the running local Google Antigravity desktop
+app. There is no HTTP Google/Gemini second path and no automatic fallback to Codex or DSH.
+DeepSeek is the secondary specialist/integration/fill-in producer; the DeepSeek lead plans
+and dispatches, and GPT independently reviews the plan and delivered code.
 
 ## Runtime
 
@@ -28,19 +30,20 @@ must match or the runner exits 2 before contacting the host. The resolved id is 
 
 ## Roles and records
 
-- `produce`: requires a reviewed plan, `--work-package`, `--produce-artifact`, clean cwd and
-  `--sandbox workspace-write`; a Markdown/text final message is captured to
-  `_work/out/<request_id>/payload.md`; artifact path/hash and a runner binding are recorded.
-- `review`/`plan-review`: the Gemini lane is the default `plan-review` reviewer; require
-  `--schema`, `--envelope`, `--result-path`, `--milestone`, fact re-hash and review budget.
-  Only strict single JSON is accepted; `result.json` is the single atomic commit with raw
-  final message in `_final_message`; `payload.json` is a derived view.
+- `produce`: primary production and test/debug work. Requires a reviewed plan,
+  `--work-package`, `--produce-artifact`, clean cwd and `--sandbox workspace-write`; a
+  Markdown/text final message is captured to `_work/out/<request_id>/payload.md`; artifact
+  path/hash and a runner binding are recorded. The DeepSeek lead may also produce
+  specialist/integration/fill-in work in the host session.
+- `plan`, `review`, `plan-review`: policy-denied on the Gemini lane. DeepSeek owns the
+  technical plan; GPT owns independent plan/code review and acceptance. Gemini is not the
+  strategic advisor and must not review its own production.
 - `probe`: text only; no output/result/schema/envelope; never production evidence.
 - All calls write `_work/calls/<request_id>.json`, `.events.jsonl`, and
   `.binding.json` when applicable. No ephemeral production call exists.
-- `isolation: detected-not-prevented`: the app owns its permissions; the plugin cannot hard-sandbox
-  it like Codex. Reviews forbid writes in the prompt and verify artifact hashes; never claim OS
-  enforcement of Antigravity's own tools.
+- `isolation: detected-not-prevented`: the app owns its permissions; the plugin cannot
+  hard-sandbox it like Codex. Production is checked for declared artifacts hashes and
+  allowed outputs, but do not claim OS enforcement of Antigravity's own tools.
 
 ## Startup preflight (session-8c514429 solved issue)
 

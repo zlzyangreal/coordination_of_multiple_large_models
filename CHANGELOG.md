@@ -3,12 +3,12 @@
 ## 3.4.0 — 2026-12-27
 
 - Added the protected local Gemini production lane through the Antigravity desktop app (`scripts/run_gemini.py` + `scripts/antigravity_local.py`), with runtime hub/process/port/version validation, persistent records/bindings and fail-closed errors. No HTTP second path for protected families.
-- Positioned DeepSeek as supervisor + production (V4.1 Flash / Thinking), Gemini as production (Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon), GPT as independent supervisor/strategic advisor (GPT-6.2 Sol Low/Medium → GPT-6.3 Astra). GPT-5.6 is no longer used; default is `gpt-6.2-sol`.
-- `plan-review` is dynamic and must exclude the actual planner family; fixed role lanes reject config/use/pin override with `policy_denied`.
-- Amended rules 11, 17, 20, 25 under a trusted parent snapshot + approval hash + new baseline (`check_rules.py` and `lib/contract.js` enforce the same anchors).
+- Aligned the identity to the user's detailed role document: DeepSeek is execution supervisor/planner plus secondary production engineer (specialist development and integration, initial production suggestion 30%); Gemini is primary production plus test/debug engineer (Gemini 4 Hydrogen Medium → Carbon, initial suggestion 70%); GPT is independent supervisor plus strategic advisor (GPT-6.2 Sol Medium → GPT-6.3 Astra), does not plan or produce by default, and is used at key nodes; the human project owner retains major decisions and final approval. GPT-5.6 is no longer used; default is `gpt-6.2-sol`.
+- Corrected the earlier draft: DeepSeek formulates the technical plan and dispatches; GPT independently reviews the plan. `plan` is fixed to `dsh:*`; `review`/`plan-review` are fixed to `codex:*`; `plan-review` still excludes the actual planner family. Gemini is not the plan reviewer. Config/use/pin attempts outside these lanes are `policy_denied`.
+- Amended rules 1, 9, 11, 17, 20, 21, 22 and 25 under a trusted parent snapshot + approval hash + new baseline (`check_rules.py` and `lib/contract.js` enforce the same anchors).
 - Review results use a single atomic commit (`result.json` with embedded `_final_message`); `payload.json` is a derived view. S/A delivery verifies runner bindings and independent GPT review chains.
 - Gemini startup preflight (`antigravity_local.startup_check`, invoked by `run_gemini.py` and `antigravity_local.py --bootstrap`) rejects CN-classified proxy egress, fresh Antigravity `Detected location: CN` / `User location is not supported` logs and unverifiable egress. This excludes the issue solved in session-8c514429 (JP exit IP classified CN; US Los Angeles node worked).
-- Verification: 376 model/role cases in `selftest_models.py`, 55 Gemini/role cases in `selftest_gemini.py`, 112 Node tests, `check_docs`, `check_rules`, `verify.mjs` and a live Antigravity bootstrap probe passed; stable promotion remains for user verification.
+- Verification: 375 model/role cases in `selftest_models.py`, 64 Gemini/role cases in `selftest_gemini.py`, 112 Node tests, `check_docs`, `check_rules`, `verify.mjs` and a live Antigravity bootstrap probe passed; stable promotion remains for user verification.
 
 
 ## 3.3.0 - 2026-11-18

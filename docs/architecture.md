@@ -34,4 +34,4 @@
 
 ## v3.4.0
 
-Three protected lanes: `codex:*` (GPT supervisor/planner via `run_gpt.py`), `dsh:*` (DeepSeek supervisor + production host session), `gemini:*` (local Antigravity production via `run_gemini.py`). `plan-review` is dynamically independent. Gemini defaults to `gemini:auto` with effort-based resolution; GPT defaults to `gpt-6.2-sol` with `gpt-6.3-astra` escalation. HTTP rows of openai/deepseek/google are always unusable.
+Three protected lanes: `codex:*` (GPT independent supervisor/strategic advisor via `run_gpt.py`), `dsh:*` (DeepSeek execution supervisor/planner plus secondary specialist/integration production in the host session), `gemini:*` (local Antigravity primary production plus test/debug via `run_gemini.py`). DeepSeek formulates the plan and dispatches; GPT independently reviews the plan (`plan-review`, fixed codex while still excluding the planner family); the human retains major decisions and final approval. Gemini defaults to `gemini:auto` with effort-based resolution; GPT defaults to `gpt-6.2-sol` with `gpt-6.3-astra` escalation. HTTP rows of openai/deepseek/google are always unusable.

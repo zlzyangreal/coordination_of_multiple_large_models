@@ -3,6 +3,13 @@
 规则 1–38 是 v2.4.0 的原文基线（`assets/rule-baseline.v24.sha256` 绑定）；39–40 是本次新增。
 "机制"指插件实现方式：P=提示契约，N=原生守卫/路由/状态，E=保留的 Python 引擎，U=UI。
 
+> v3.4.0 identity update: rules 1, 9, 11, 17, 20, 21, 22 and 25 were amended under the
+> user's detailed role document (DeepSeek plans/dispatches and is secondary production;
+> GPT is independent supervisor/strategic advisor, not planner or default producer;
+> Gemini is primary production/test; the human retains final approval). This matrix records
+> the v2.4.0 → v3.0.0 mapping and its titles are historical; the current text is
+> `SKILL.md` and `lib/rule-manifest.json`.
+
 | # | 规则（简称） | v2.4.0 入口 | v3 机制 | 测试 | 状态 |
 |---|---|---|---|---|---|
 | 1 | One lead | `SKILL 规则 1` | P | tests/smoke.test.mjs (contract) | full |

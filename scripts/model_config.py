@@ -59,21 +59,47 @@ DEFAULT_CONFIG = {
     },
     "roles": {
         "lead": {"model": "dsh:auto"},
-        "plan": {"model": "codex:gpt-6.2-sol"},
+        "plan": {"model": "dsh:auto"},
         "produce": {"model": "gemini:auto"},
         "vision": {"model": "gemini:auto"},
         "review": {"model": "codex:gpt-6.2-sol"},
-        "plan-review": {"model": "gemini:auto"},
+        "plan-review": {"model": "codex:gpt-6.2-sol"},
         "mechanical": {"model": "dsh:auto"},
     },
     "model_profiles": {
-        "deepseek": {"role": "supervisor+production", "model": "deepseek-v4.1-flash",
-                     "host_alias": "deepseek-flash", "effort": "Thinking",
-                     "complex": "raise host reasoning depth by task"},
-        "gemini": {"role": "production", "default": "gemini:auto",
-                   "effort": "low|medium", "complex": "gemini-4-carbon-high"},
-        "gpt": {"role": "supervisor", "default": "codex:gpt-6.2-sol",
-                "effort": "low|medium", "complex": "codex:gpt-6.3-astra"},
+        "deepseek": {
+            "role": "executive_supervisor+secondary_production_engineer",
+            "main_role": "execution_supervisor",
+            "secondary_role": "specialist_development_and_integration_engineer",
+            "model": "deepseek-v4.1-flash",
+            "host_alias": "deepseek-flash",
+            "effort": "Thinking",
+            "complex": "raise host reasoning depth by task",
+            "production_share": 0.30,
+        },
+        "gemini": {
+            "role": "primary_production_engineer+test_and_debug_engineer",
+            "main_role": "primary_production_engineer",
+            "secondary_role": "test_and_debug_engineer",
+            "default": "gemini:auto",
+            "effort": "medium",
+            "complex": "gemini-4-carbon-high",
+            "production_share": 0.70,
+        },
+        "gpt": {
+            "role": "independent_supervisor+strategic_advisor",
+            "main_role": "independent_supervisor",
+            "secondary_role": "strategic_advisor",
+            "default": "codex:gpt-6.2-sol",
+            "effort": "medium",
+            "complex": "codex:gpt-6.3-astra",
+            "produces_by_default": False,
+        },
+        "human": {
+            "role": "project_owner",
+            "authority": "major_decisions_and_final_approval",
+            "model": None,
+        },
     },
     "chains": {},
     "preference": [],
@@ -89,7 +115,8 @@ ROLE_NAMES = ("lead", "plan", "produce", "review", "vision", "mechanical", "plan
 ROLE_LANES = {
     "lead": ("dsh",),
     "mechanical": ("dsh",),
-    "plan": ("codex",),
+    "plan": ("dsh",),
+    "plan-review": ("codex",),
     "review": ("codex",),
     "produce": ("gemini", "dsh"),
     "vision": ("gemini", "dsh"),
@@ -98,7 +125,11 @@ PROTECTED_FAMILIES = ("openai", "deepseek", "google")
 
 
 def role_lane_allowed(role, lane):
-    """Whether ``lane`` is allowed for a fixed role. ``plan-review`` is dynamic."""
+    """Whether ``lane`` is allowed for a fixed role.
+
+    ``plan-review`` is fixed to GPT/codex as the strategic advisor; it still
+    excludes the actual planner family, so a GPT-authored plan cannot pass it.
+    """
     allowed = ROLE_LANES.get(str(role or ""))
     if allowed is None:
         return True

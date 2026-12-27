@@ -8,8 +8,8 @@ grammar, credential rules and failure matrix live in
 
 | id | lane | role default | notes |
 |---|---|---|---|
-| `codex:auto` / `codex:<slug>` | GPT via `scripts/run_gpt.py` | plan, review | protected: one call path, persistent, quota-accounted; v3.4.0 defaults to `gpt-6.2-sol` |
-| `dsh:auto` / `dsh:<slug>` | DeepSeek via the DSH host session | lead, mechanical | protected: the lead session itself; scripts never spawn it |
+| `codex:auto` / `codex:<slug>` | GPT via `scripts/run_gpt.py` | review, plan-review | protected: independent supervisor/strategic advisor; v3.4.0 defaults to `gpt-6.2-sol` |
+| `dsh:auto` / `dsh:<slug>` | DeepSeek via the DSH host session | lead, mechanical, plan | protected: execution supervisor/planner + secondary specialist/integration production |
 | `gemini:auto` / `gemini:<slug>` | Gemini via the local Google Antigravity app | produce, vision | protected: one call path through `scripts/run_gemini.py`; v3.4.0 defaults to `gemini-4-hydrogen-medium` |
 | `<provider>/<model>` | HTTP (registry or custom) | none | optional; never a second protected path |
 | `chain:<name>` | ordered list of the above | none | virtual id for `models.py call --chain` |
@@ -18,7 +18,8 @@ grammar, credential rules and failure matrix live in
 `~/.codex/config.toml` (model + effort), for DSH it is the session running the skill, and
 for Gemini it is the effort mapping (`low` → Hydrogen Low, default/medium → Hydrogen
 Medium, high → Carbon High). Do not bake a slug into the role when the host already
-configures one. `plan-review` is dynamic and must exclude the actual planner family.
+configures one. GPT is fixed to `review`/`plan-review`; `plan-review` must exclude the
+actual planner family, so GPT cannot review its own plan.
 
 ## Registry
 
@@ -26,15 +27,14 @@ Model = `slug` (or `provider/model`) + reasoning. Never merge them.
 
 | id | reasoning | role | status | verified |
 |---|---|---|---|---|
-| `dsh:auto` | — | lead / mechanical / allowed production | default | the session itself |
-| `codex:auto` | config (`medium`/`high`) | plan / review (fixed) | default | `models.py test codex:auto` (runner probe) |
+| `dsh:auto` | — | lead / mechanical / plan / secondary production | default | the session itself |
+| `codex:auto` | config (`medium`/`high`) | review / plan-review (fixed) | default | `models.py test codex:auto` (runner probe) |
 | `gemini:auto` | effort-mapped (`low`/`medium`/`high`) | produce / vision (fixed) | default | `models.py test gemini:auto` (Antigravity probe) |
-| `<provider>/<model>` | provider default | opt-in; dynamic plan-review only | unverified until `models.py test` | `models.py discover` + `list` |
+| `<provider>/<model>` | provider default | probe / optional calls only | unverified until `models.py test` | `models.py discover` + `list` |
 
 Unverified is not the same as callable-for-everything: an HTTP row with no successful
-probe or call is usable only for optional calls, and never for the fixed protected-lane
-roles. It may serve the dynamic `plan-review` role only after `models.py test` or a
-successful call records health. A failed probe leaves the provider unverified without
+probe or call is usable only for optional calls and probes, and never for the fixed
+protected-lane roles or plan-review. A failed probe leaves the provider unverified without
 banning it from ordinary optional calls; repeated call failures cool the model or
 provider. Every add/switch/remove is appended to `_work/models/model_changes.log`.
 
@@ -61,23 +61,27 @@ provider. Every add/switch/remove is appended to `_work/models/model_changes.log
 
 ## Routing
 
-1. **Planning is scored, dispatching is not.** `route --role plan` ranks by reasoning
-   (0.35) / design (0.30) / agentic (0.20) / coding (0.15), not by quota or habit. The
-   planner produces the executable plan; the lead (dispatcher) owns the board and
-   assignments. The plan is reviewed by a different family before dispatch.
-2. **Pin wins, exactly.** `models.py route --pin <id>` either returns that id or exits
-   3 with the reason; it never substitutes a different provider. `models.py use <role>
-   <id>` is the persistent form.
-3. **Protected defaults.** `lead`/`mechanical` → dsh; `review`/`vision` → codex.
-   A provider may replace them only by an explicit role switch or pin.
-4. **Capability match**: visual units → a model that declares vision (the codex lane by
-   default; HTTP rows need `vision: true`); reasoning-heavy design/long-form → the
-   strongest reasoning model while quota allows; mechanical work → the lead; independent
-   review → a different family from the producer.
-5. **Independence**: `route --role review --producer <id>` excludes the producer's
-   family and excludes rows whose family cannot be established (aggregators). Declare
-   `overrides.<model>.family` for a private model; `--allow-unknown-family` accepts the
-   risk and must be declared at delivery.
+1. **DeepSeek plans and dispatches; GPT reviews the plan.** `plan` is fixed to the
+   DeepSeek execution supervisor (`dsh:*`). The supervisor owns the technical route,
+   development plan, task dependencies, board and integration. GPT independently reviews
+   the plan as strategic advisor before production; Gemini is the primary producer and
+   DeepSeek is the specialist/integration/fill-in producer. Historical planning scores are
+   diagnostic only and no longer select a separate planner.
+2. **Pin wins, exactly.** Within the fixed role lane, `models.py route --pin <id>` either
+   returns that id or exits 3 with the reason; it never substitutes a different provider.
+   `models.py use <role> <id>` is the persistent form. A pin outside the role lane is
+   `policy_denied`, not a downgrade.
+3. **Protected defaults.** `lead`/`mechanical`/`plan` → dsh; `review`/`plan-review` → codex;
+   `produce`/`vision` → gemini (dsh is the permitted secondary/fill-in production lane).
+   No config, use or pin may move a role to an unapproved lane or HTTP.
+4. **Capability match**: visual units → the Gemini primary producer; reasoning-heavy
+   design/review → the configured GPT supervisor while quota allows; mechanical work,
+   tooling and specialist integration → the DeepSeek lead; independent review → a
+   different family from the producer.
+5. **Independence**: `route --role review|plan-review --producer <id>` excludes the
+   producer's family and excludes rows whose family cannot be established (aggregators).
+   Declare `overrides.<model>.family` for a private model; `--allow-unknown-family` accepts
+   the risk and must be declared at delivery. GPT cannot review a GPT-authored plan.
 6. One artifact, at most two producers; more requires explicit boundaries.
 7. Per model: ≤2 concurrent calls; serialize when unstable.
 8. Shared facts pack; no divergent assumptions.
@@ -85,33 +89,36 @@ provider. Every add/switch/remove is appended to `_work/models/model_changes.log
 
 ## Budget: quota-tiered
 
-GPT's share is not fixed. Read the pool, then allocate:
+GPT's share of supervision is not fixed. Read the pool, then allocate only its
+plan-review, code-review and acceptance work (it does not produce):
 
-| Tier | Lead | GPT | Calls |
-|---|---|---|---|
-| S / A | deterministic parts, integration | production + gates (S also gets a second pass) | one per artifact / group |
-| B | all production | gates only, batched | batch units and artifacts |
-| C | all text/code work | visual units only | batch all images into one call |
-| R | everything | one visual gate, then stop | one call |
+| Tier | DeepSeek lead | Gemini production | GPT supervisor/advisor | Calls |
+|---|---|---|---|---|
+| S / A | plan, dispatch, integration, specialist/fill-in | primary production + tests | plan-review, all code reviews, acceptance; optional second pass at S | one per artifact / group |
+| B | plan, dispatch, integration | primary production + tests | gates only, batched | batch units and artifacts |
+| C | plan, dispatch, specialist work | primary production + tests | visual review only | batch all images into one call |
+| R | plan and essential production | essential production | one final visual gate, then stop | one call |
 
-- `models.py route --role produce` applies this table to choose who produces: S/A →
-  codex produces, B/C/R/U → the lead produces (and `call` refuses the dsh link, since
-  the session is the producer).
-- `model_reasoning_effort` stays at the configured level; tiers change who produces
-  and how many calls, not effort. Only tier R may drop one notch for a single gate,
+- Production is allocated by role, not by the GPT quota tier: Gemini is the initial primary
+  producer (suggested 70% of production tasks); DeepSeek is the secondary specialist and
+  integration engineer (suggested 30%) and fills in as needed. These shares are guidance,
+  not hard quotas. GPT never becomes a production fallback.
+- `model_reasoning_effort` stays at the configured level; tiers change how many GPT
+  supervision calls are made, not effort. Only tier R may drop one notch for a single gate,
   recorded in the ledger.
 - Read before routing and re-read after every batch: `python scripts/quota.py`; bands,
   burn/pace/weekly overrides, reserve and worked examples live in
   [quota-routing.md](quota-routing.md).
 - HTTP providers have no meters here: their declared `limits` are counted locally
   (`models.py budget`), and an unknown quota is "unknown", never "unlimited".
-- Review > generation > polish when the pool is tight; at S the order flips — produce
-  first, because expiring quality is worth more than a third polish pass.
-- Mechanical edits, scripts, file ops: always the lead, at every tier.
+- When the pool is tight, keep the key-node gates and reduce optional extra passes; do not
+  move production to GPT. At S the expiry is best spent on an extra review/polish pass,
+  never on replacing Gemini/DeepSeek production.
+- Mechanical edits, tool scripts and independent small modules: DeepSeek lead, at every tier.
 - Two consecutive failures on one model: stop retrying, change path. Cooldowns and the
   per-model call log live in `_work/models/state.json` and `model_calls.jsonl`.
 - ≤3 formatting/restructure passes; afterwards log issues only.
 - Final report: 5 h and weekly used start→end, calls, tier path, wait time, wasted
   capacity, and (when HTTP lanes were used) which provider produced or reviewed.
 
-> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.4.0 identity:** DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production plus test/debug; GPT is independent supervisor plus strategic advisor and does not plan or produce by default; the human retains major decisions and final approval. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

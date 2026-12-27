@@ -1082,8 +1082,8 @@ def team_cases(env, work, port_a, port_b):
     _pr_code, _pr_out, _pr_err = run(project, ["route", "--role", "plan-review",
                                                "--producer", "dsh:auto", "--pin", "t_a/mock-ok",
                                                "--no-quota", "--json"], env)
-    check("the approved candidate can serve as an independent reviewer",
-          _pr_code == 0 and '"t_a/mock-ok"' in _pr_out, _pr_out + _pr_err)
+    check("the fixed GPT plan-review refuses an approved HTTP reviewer",
+          _pr_code == 3 and "policy_denied" in (_pr_out + _pr_err), _pr_out + _pr_err)
 
     # TEAM-GATE: every path, not just `list`, must honour the team.
     code, out, err = run(project, ["call", "--model", "t_a/mock-400", "--prompt", "hi"], env)
@@ -1166,7 +1166,7 @@ def team_cases(env, work, port_a, port_b):
 
 
 def plan_cases(env, work, port_a, port_b):
-    """v3.4.0: planning is fixed to the protected GPT supervisor lane."""
+    """v3.4.0 identity: DeepSeek plans and dispatches; GPT independently reviews the plan."""
     project = os.path.join(work, "plan-project")
     os.makedirs(project)
     base_a = f"http://127.0.0.1:{port_a}/v1"
@@ -1177,105 +1177,91 @@ def plan_cases(env, work, port_a, port_b):
     with open(os.path.join(project, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# plan-project\n\nPLAN-CONTEXT-MARKER\n")
     run(project, ["init"], env)
-
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "dsh:auto", "--no-quota"], env)
-    check("planning on the lead session is refused from a script",
-          code == 2 and "policy_denied" in (out + err), out + err)
-    code, out, err = run(project, ["call", "--role", "plan", "--prompt", "hi", "--dry-run"], env)
-    check("call --role plan points at the plan command",
-          code == 2 and "models.py plan" in (out + err), out + err)
-
-    for args in (
-        ["add-custom", "p_low", "--base-url", base_a, "--models", "mock-ok", "--auth", "none"],
-        ["add-custom", "p_high", "--base-url", base_a, "--format", "anthropic-messages",
-         "--models", "claude-mock", "--auth", "apiKey"],
-    ):
-        run(project, args, env)
-    run(project, ["key", "set", "p_high", "--from-env", "TEST_KEY"], env)
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_low"].__setitem__(
-        "overrides", {"mock-ok": {"family": "planlab", "scores": {"reasoning": 1, "design": 1,
-                                                                 "agentic": 1, "coding": 1}}}))
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_high"].__setitem__(
-        "overrides", {"claude-mock": {"family": "planbeta", "scores": {"reasoning": 5, "design": 5,
-                                                                      "agentic": 5, "coding": 5}}}))
+    run(project, ["add-custom", "p_low", "--base-url", base_a, "--models",
+                  "mock-ok", "--auth", "none"], env)
 
     code, out, err = run(project, ["route", "--role", "plan", "--no-quota", "--json"], env)
     plan = json.loads(out) if code == 0 else {}
     primary = plan.get("primary") or {}
-    check("default planner is GPT-6.2 Sol on the codex lane",
-          code == 0 and primary.get("id") == "codex:gpt-6.2-sol"
-          and primary.get("lane") == "codex", out + err)
-    check("planner planning scores report their source",
-          primary.get("planning", {}).get("source") == "lane", out + err)
-    check("planner fallback stays inside the codex lane",
-          code == 0 and all(row.get("lane") == "codex" for row in plan.get("fallback", [])), plan)
-    check("planner cannot be switched to an HTTP model by config",
-          True, "policy checked below")
+    check("default planner is the DeepSeek execution supervisor",
+          code == 0 and primary.get("id") == "dsh:auto"
+          and primary.get("lane") == "dsh" and primary.get("family") == "deepseek", out + err)
+    check("planner planning scores remain diagnostic",
+          "planning" in primary and primary.get("planning", {}).get("source") == "lane", out + err)
+    code, out, err = run(project, ["call", "--role", "plan", "--prompt", "hi", "--dry-run"], env)
+    check("call --role plan points at the plan command",
+          code == 2 and "models.py plan" in (out + err), out + err)
 
-    code, out, err = run(project, ["route", "--role", "plan", "--pin", "codex:gpt-6.3-astra",
-                                   "--no-quota", "--json"], env)
-    plan = json.loads(out) if code == 0 else {}
-    check("planner allows same-lane GPT-6.3 Astra escalation",
-          code == 0 and (plan.get("primary") or {}).get("id") == "codex:gpt-6.3-astra", out + err)
-    code, out, err = run(project, ["route", "--role", "plan", "--pin", "p_high/claude-mock",
-                                   "--no-quota"], env)
-    check("planner pin to an HTTP provider is policy-denied",
-          code == 3 and "policy_denied" in (out + err), out + err)
+    for role, pin, label in (
+        ("plan", "codex:gpt-6.2-sol", "GPT"),
+        ("plan", "gemini:auto", "Gemini"),
+        ("plan", "p_low/mock-ok", "HTTP"),
+        ("plan-review", "gemini:auto", "Gemini"),
+        ("plan-review", "p_low/mock-ok", "HTTP"),
+    ):
+        code, out, err = run(project, ["route", "--role", role, "--pin", pin,
+                                       "--no-quota"], env)
+        check(f"{role} pin to {label} is policy-denied",
+              code == 3 and "policy_denied" in (out + err), out + err)
 
-    code, out, err = run(project, ["plan", "--requirements", requirements, "--dry-run", "--no-quota"], env)
-    check("plan dry-run delegates to the protected GPT runner",
-          code == 0 and "run_gpt.py" in out and "gpt-6.2-sol" in out, out + err)
     code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "p_low/mock-ok", "--dry-run", "--no-quota"], env)
-    check("an HTTP planner pin is refused by the plan command",
-          code == 2 and "policy_denied" in (out + err), out + err)
-    plan_file = os.path.join(project, "_work", "plan", "plan.md")
-    check("plan dry-run does not write plan output", not os.path.isfile(plan_file), plan_file)
+                                   "--planner", "dsh:auto", "--no-quota"], env)
+    requests_dir = os.path.join(project, "_work", "plan", "requests")
+    briefs = [name for name in os.listdir(requests_dir)
+              if name.endswith(".md")] if os.path.isdir(requests_dir) else []
+    check("DeepSeek plans in the lead session from a written brief",
+          code == 2 and "DeepSeek execution supervisor" in (out + err)
+          and "brief written" in (out + err) and bool(briefs), out + err)
+    check("the plan helper does not forge a plan output",
+          not os.path.isfile(os.path.join(project, "_work", "plan", "plan.md")))
+
+    for planner, label in (("p_low/mock-ok", "HTTP"), ("codex:gpt-6.2-sol", "GPT")):
+        code, out, err = run(project, ["plan", "--requirements", requirements,
+                                       "--planner", planner, "--no-quota"], env)
+        check(f"the plan command refuses a {label} planner pin",
+              code == 2 and "policy_denied" in (out + err), out + err)
 
     _patch_config(config_path, lambda cfg: cfg.setdefault("roles", {}).setdefault(
-        "plan", {}).__setitem__("model", "p_high/claude-mock"))
+        "plan", {}).__setitem__("model", "codex:gpt-6.2-sol"))
     code, out, err = run(project, ["route", "--role", "plan", "--no-quota"], env)
-    check("config cannot move the fixed planner role off codex",
+    check("config cannot move planning off the DeepSeek supervisor",
           code == 3 and "policy_denied" in (out + err), out + err)
-    _patch_config(config_path, lambda cfg: cfg["roles"]["plan"].__setitem__("model", "codex:gpt-6.2-sol"))
+    _patch_config(config_path, lambda cfg: cfg["roles"]["plan"].__setitem__("model", "dsh:auto"))
 
     empty = os.path.join(work, "plan-empty")
     os.makedirs(empty)
     run(empty, ["init"], env)
     _patch_config(os.path.join(empty, "_work", "models", "config.json"),
-                  lambda cfg: cfg.__setitem__("lanes", {"codex": {"enabled": False},
-                                                        "dsh": {"enabled": True},
+                  lambda cfg: cfg.__setitem__("lanes", {"codex": {"enabled": True},
+                                                        "dsh": {"enabled": False},
                                                         "gemini": {"enabled": True}}))
-    code, out, err = run(empty, ["plan", "--requirements", requirements, "--no-quota"], env)
-    check("no usable codex planner exits 3 instead of falling back to HTTP", code == 3, out + err)
+    code, out, err = run(empty, ["route", "--role", "plan", "--no-quota"], env)
+    check("no usable DeepSeek planner fails instead of falling back to GPT",
+          code == 3 and "no usable planner" in (out + err), out + err)
 
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_low"].__setitem__(
-        "overrides", {"mock-ok": {"scores": {"reasoning": "abc", "design": 99,
-                                             "agentic": -5, "coding": 2}}}))
-    import model_route as route_mod  # noqa: PLC0415
-    cfg_scores = json.load(open(config_path, encoding="utf-8"))
-    scores = route_mod.planning_scores({"lane": "http", "family": "planlab",
-                                        "provider": "p_low", "model": "mock-ok"}, cfg_scores)
-    check("invalid planning scores are clamped or fall back",
-          scores["reasoning"] == 3 and scores["design"] == 5
-          and scores["agentic"] == 0 and scores["coding"] == 2
-          and scores["source"] == "config", scores)
+    code, out, err = run(project, ["route", "--role", "plan-review",
+                                   "--producer", "dsh:auto", "--no-quota", "--json"], env)
+    plan = json.loads(out) if code == 0 else {}
+    check("GPT strategic advisor reviews the DeepSeek plan independently",
+          code == 0 and (plan.get("primary") or {}).get("id") == "codex:gpt-6.2-sol"
+          and (plan.get("primary") or {}).get("family") == "openai", out + err)
+    code, out, err = run(project, ["route", "--role", "plan-review",
+                                   "--producer", "codex:gpt-6.2-sol", "--no-quota"], env)
+    check("a GPT-authored plan cannot be reviewed by the same GPT family",
+          code == 3 and "no usable model" in (out + err) and "openai" in (out + err), out + err)
+    code, out, err = run(project, ["route", "--role", "plan-review",
+                                   "--producer", "dsh:auto", "--pin", "codex:gpt-6.3-astra",
+                                   "--no-quota", "--json"], env)
+    plan = json.loads(out) if code == 0 else {}
+    check("plan-review allows same-lane GPT-6.3 Astra escalation",
+          code == 0 and (plan.get("primary") or {}).get("id") == "codex:gpt-6.3-astra", out + err)
 
     run(project, ["team", "scan", "--json", "--no-local"], env)
     code, out, err = run(project, ["team", "add", "p_low/mock-ok"], env)
     check("team approval can add an HTTP candidate for allowed roles", code == 0, out + err)
     code, out, err = run(project, ["route", "--role", "plan", "--no-quota", "--json"], env)
-    check("team-approved HTTP model still cannot plan",
-          code == 0 and (json.loads(out).get("primary") or {}).get("id") == "codex:gpt-6.2-sol", out + err)
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "p_high/claude-mock", "--no-quota"], env)
-    check("pinning an unapproved HTTP planner is refused",
-          code == 2 and "policy_denied" in (out + err), out + err)
-    code, out, err = run(project, ["route", "--role", "review", "--pin", "codex:gpt-6.2-sol",
-                                   "--producer", "gemini:auto", "--no-quota", "--json"], env)
-    check("GPT supervisor reviews a Gemini-produced unit on the codex lane",
-          code == 0 and (json.loads(out).get("primary") or {}).get("id") == "codex:gpt-6.2-sol", out + err)
+    check("an approved HTTP model still cannot plan for DeepSeek",
+          code == 0 and (json.loads(out).get("primary") or {}).get("id") == "dsh:auto", out + err)
 
 
 def gate_cases(env, work, port_a, port_b):
@@ -1567,34 +1553,22 @@ def gate_cases(env, work, port_a, port_b):
 
     env_path, result_path, call = make_plan_review(
         gate_project, "_work/plan/env_plan.yaml", "_work/plan/plan.review.json",
-        "g_b/claude-mock")
+        "codex:gpt-6.2-sol")
     code, out, err = script(gate_project, "plan_gate.py", [
         "check", "--envelope", "_work/plan/env_plan.yaml",
         "--result", "_work/plan/plan.review.json"])
-    check("plan gate: reviewed plan with a different family passes", code == 0, out + err)
-    write(os.path.join(gate_project, "_work", "plan", "planner.json"),
-          json.dumps({"planner": "g_a/mock-ok", "requestId": "P1",
-                      "plan_sha256": sha(os.path.join(gate_project, "_work/plan/plan.md")),
-                      "plan_mtime": mtime(os.path.join(gate_project, "_work/plan/plan.md"))}))
-    write_json(os.path.join(gate_project, "_work", "calls", "P1.json"),
-               {"request_id": "P1", "status": "ok", "model": "g_a/mock-ok",
-                "contract": {"pinned": "2.2.0"}})
-    call["model"] = "g_a/mock-ok"
-    write_json(os.path.join(gate_project, "_work", "calls",
-                            f"{call['request_id']}.json"), call)
-    code, out, err = script(gate_project, "plan_gate.py", [
-        "check", "--envelope", "_work/plan/env_plan.yaml",
-        "--result", "_work/plan/plan.review.json"])
-    check("plan gate: the same family is refused", code == 6, out + err)
+    check("plan gate: GPT strategic advisor plan review passes", code == 0, out + err)
     call["model"] = "g_b/claude-mock"
     write_json(os.path.join(gate_project, "_work", "calls",
                             f"{call['request_id']}.json"), call)
-    os.remove(os.path.join(gate_project, "_work", "plan", "planner.json"))
-    os.remove(os.path.join(gate_project, "_work", "calls", "P1.json"))
     code, out, err = script(gate_project, "plan_gate.py", [
         "check", "--envelope", "_work/plan/env_plan.yaml",
         "--result", "_work/plan/plan.review.json"])
-    check("plan gate: a reviewed plan passes again", code == 0, out + err)
+    check("plan gate: an HTTP reviewer is refused as strategic advisor",
+          code == 6 and "protected GPT reviewer" in (out + err), out + err)
+    call["model"] = "codex:gpt-6.2-sol"
+    write_json(os.path.join(gate_project, "_work", "calls",
+                            f"{call['request_id']}.json"), call)
     os.remove(os.path.join(gate_project, "_work", "calls", f"{call['request_id']}.json"))
     code, out, err = script(gate_project, "plan_gate.py", [
         "check", "--envelope", "_work/plan/env_plan.yaml",
@@ -1610,13 +1584,13 @@ def gate_cases(env, work, port_a, port_b):
         "--result", "_work/plan/plan.review.json"])
     check("plan gate: a result edited after the call is rejected", code == 4, out + err)
     make_plan_review(gate_project, "_work/plan/env_plan.yaml",
-                     "_work/plan/plan.review.json", "g_b/claude-mock")
+                     "_work/plan/plan.review.json", "codex:gpt-6.2-sol")
     finding = {"id": "F1", "location": "plan", "target": "scope", "severity": "high",
                "severity_basis": "missing gate", "issue": "no gate", "evidence": "text",
                "fix": "add gate", "origin": "independent"}
     env_path, result_path, call = make_plan_review(
         gate_project, "_work/plan/env_plan.yaml", "_work/plan/plan.review.json",
-        "g_b/claude-mock")
+        "codex:gpt-6.2-sol")
     result = json.load(open(result_path, encoding="utf-8"))
     result["findings"] = [finding]
     write_json(result_path, result)
@@ -1646,7 +1620,7 @@ def gate_cases(env, work, port_a, port_b):
     legacy_rid = legacy_result["request_id"]
     write_json(os.path.join(gate_project, "_work", "calls", f"{legacy_rid}.json"), {
         "request_id": legacy_rid, "status": "ok", "ephemeral": False,
-        "schema_valid": True, "model": "g_b/claude-mock",
+        "schema_valid": True, "model": "codex:gpt-6.2-sol",
         "contract": {"pinned": "2.1.0"}})
     code, out, err = script(gate_project, "plan_gate.py", [
         "check", "--envelope", "_work/plan/env_legacy.yaml",
@@ -1677,7 +1651,7 @@ def gate_cases(env, work, port_a, port_b):
     check("plan gate: envelope rebuilds after the stale-plan test", code == 0, out + err)
     env_path, result_path, call = make_plan_review(
         gate_project, "_work/plan/env_plan.yaml", "_work/plan/plan.review.json",
-        "g_b/claude-mock")
+        "codex:gpt-6.2-sol")
     call_path = os.path.join(gate_project, "_work", "calls", f"{call['request_id']}.json")
     saved_call = dict(call)
     call.pop("artifact_sha256")
@@ -1733,12 +1707,12 @@ def gate_cases(env, work, port_a, port_b):
     check("plan gate: a result mixed from another request is rejected", code == 4,
           out + err)
 
-    # HTTP review path: the HTTP call record must carry the v2 bindings.
+    # Plan review is the GPT strategic advisor: HTTP is not a second reviewer path.
     code, out, err = script(gate_project, "build_envelope.py", [
         "--artifact", "_work/plan/plan.md", "--out", "_work/plan/env_http.yaml",
         "--ledger", "_work/plan/review_ledger.md",
         "--unit", "plan::_work/plan/plan.md::work packages", "--scope", "http review"])
-    check("http review: envelope builds", code == 0, out + err)
+    check("http plan-review: envelope builds", code == 0, out + err)
     http_env = os.path.join(gate_project, "_work", "plan", "env_http.yaml")
     http_result = result_for(http_env, ["plan"])
     MockState.review_payload = json.dumps(http_result)
@@ -1749,22 +1723,11 @@ def gate_cases(env, work, port_a, port_b):
         "plan", "--request-id", http_result["request_id"], "--prompt", "review",
         "--schema", os.path.join(SKILL, "assets", "result.schema.json"),
         "--envelope", http_env, "--result-path", "_work/plan/http.review.json"], env)
-    check("http review: a valid JSON result is accepted and recorded", code == 0,
-          out + err)
-    code, out, err = script(gate_project, "plan_gate.py", [
-        "check", "--envelope", "_work/plan/env_http.yaml",
-        "--result", "_work/plan/http.review.json"])
-    check("http review: the HTTP call record satisfies the plan gate", code == 0,
-          out + err)
-    http_calls = [json.loads(line) for line in
-                  open(os.path.join(gate_project, "_work", "models", "model_calls.jsonl"),
-                       encoding="utf-8") if line.strip()]
-    rich = [row for row in http_calls
-            if row.get("requestId") == http_result["request_id"]
-            and row.get("resultSha256")]
-    check("http review: the rich record keeps the call duration",
-          bool(rich) and rich[-1].get("duration_s") is not None
-          and rich[-1].get("ephemeral") is False, rich[-1] if rich else http_calls)
+    check("http plan-review: the fixed GPT strategic-advisor role is policy-denied",
+          code == 2 and "policy_denied" in (out + err), out + err)
+    check("http plan-review: no fake reviewer record is written",
+          gate_common.find_attempt(gate_project, http_result["request_id"]) is None,
+          gate_common.find_attempt(gate_project, http_result["request_id"]))
 
     # HTTP production: the artifact path/hash are recorded relative to --project.
     run(gate_project, ["chains", "set", "http-produce", "--models",
@@ -1774,9 +1737,9 @@ def gate_cases(env, work, port_a, port_b):
         "call", "--chain", "http-produce", "--role", "produce", "--work-package",
         "WP1", "--produce-artifact", "out.txt", "--output", produced,
         "--request-id", "RHTTPPROD1", "--prompt", "produce"], env)
-    http_calls = [json.loads(line) for line in
-                  open(os.path.join(gate_project, "_work", "models", "model_calls.jsonl"),
-                       encoding="utf-8") if line.strip()]
+    model_calls_path = os.path.join(gate_project, "_work", "models", "model_calls.jsonl")
+    http_calls = [json.loads(line) for line in open(model_calls_path, encoding="utf-8")
+                  if line.strip()] if os.path.isfile(model_calls_path) else []
     produced_rows = [row for row in http_calls
                      if row.get("role") == "produce" and row.get("produceArtifactHash")]
     attempt = gate_common.find_attempt(gate_project, "RHTTPPROD1")
@@ -1944,7 +1907,7 @@ def gate_cases(env, work, port_a, port_b):
     code, out, err = script(prod, "review_budget.py", ["deliver"])
     check("deliver: a missing tier fails closed", code == 5, out + err)
     code, out, err = script(prod, "review_budget.py", ["deliver", "--tier", "B"])
-    check("deliver: B is exempt from the GPT production rule", code == 0, out + err)
+    check("deliver: B is exempt from the S/A independent-GPT-review chain", code == 0, out + err)
     produce["routing_tier"] = "S"
     write_json(os.path.join(prod, "_work", "calls", "P1.json"), produce)
     produce.pop("produce_artifact_hash")

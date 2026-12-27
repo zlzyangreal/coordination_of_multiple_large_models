@@ -20,6 +20,7 @@ import gate_common  # noqa: E402
 import model_config  # noqa: E402
 import model_route  # noqa: E402
 import run_gemini  # noqa: E402
+import run_gpt  # noqa: E402
 
 PASSED = 0
 FAILED = 0
@@ -44,8 +45,9 @@ def main():
     state = model_config.load_state(project)
 
     defaults = {
-        "produce": "gemini:auto", "vision": "gemini:auto", "plan": "codex:gpt-6.2-sol",
-        "review": "codex:gpt-6.2-sol", "plan-review": "gemini:auto", "lead": "dsh:auto",
+        "produce": "gemini:auto", "vision": "gemini:auto", "plan": "dsh:auto",
+        "review": "codex:gpt-6.2-sol", "plan-review": "codex:gpt-6.2-sol",
+        "lead": "dsh:auto",
         "mechanical": "dsh:auto",
     }
     for role, wanted in defaults.items():
@@ -60,6 +62,21 @@ def main():
     plan_rev = model_route.route(cfg, state, "review", project=project, read_quota=False)
     check("review is GPT-6.2 Sol medium", plan_rev["primary"]["model"] == "gpt-6.2-sol"
           and plan_rev["primary"]["effort"] == "medium")
+    profiles = cfg.get("model_profiles") or {}
+    check("identity: human is project owner with final approval",
+          profiles.get("human", {}).get("role") == "project_owner"
+          and profiles.get("human", {}).get("authority")
+          == "major_decisions_and_final_approval")
+    check("identity: DeepSeek is supervisor plus specialist production engineer",
+          profiles.get("deepseek", {}).get("role")
+          == "executive_supervisor+secondary_production_engineer")
+    check("identity: Gemini is primary production plus test/debug engineer",
+          profiles.get("gemini", {}).get("role")
+          == "primary_production_engineer+test_and_debug_engineer")
+    check("identity: GPT is independent supervisor plus strategic advisor",
+          profiles.get("gpt", {}).get("role")
+          == "independent_supervisor+strategic_advisor"
+          and profiles.get("gpt", {}).get("produces_by_default") is False)
     complex_rev = model_route.route(cfg, state, "review", pin="codex:gpt-6.3-astra", project=project, read_quota=False)
     check("review allows same-lane GPT-6.3 Astra escalation", complex_rev["primary"]["model"] == "gpt-6.3-astra")
     complex_prod = model_route.route(cfg, state, "produce", pin="gemini:gemini-4-carbon-high", project=project, read_quota=False)
@@ -68,8 +85,9 @@ def main():
 
     dsh_prod = model_route.route(cfg, state, "produce", pin="dsh:auto", project=project, read_quota=False)
     check("DeepSeek lead is an allowed production lane", dsh_prod["primary"]["lane"] == "dsh")
-    for role, pin in (("produce", "codex:auto"), ("review", "gemini:auto"), ("plan", "gemini:auto"),
-                      ("lead", "codex:auto")):
+    for role, pin in (("produce", "codex:auto"), ("review", "gemini:auto"),
+                      ("plan", "gemini:auto"), ("plan", "codex:auto"),
+                      ("plan-review", "gemini:auto"), ("lead", "codex:auto")):
         try:
             model_route.route(cfg, state, role, pin=pin, project=project, read_quota=False)
             check(f"policy denies {role} on {pin}", False, "route succeeded")
@@ -77,11 +95,17 @@ def main():
             check(f"policy denies {role} on {pin}", "policy_denied" in str(exc), str(exc))
 
     # plan-review excludes the actual producer family
-    pr = model_route.route(cfg, state, "plan-review", exclude_families=("openai",), project=project, read_quota=False)
-    check("plan-review of a GPT planner selects Gemini", pr["primary"]["id"] == "gemini:auto",
-          str(pr["primary"]))
-    pr_dsh = model_route.route(cfg, state, "plan-review", exclude_families=("deepseek",), project=project, read_quota=False)
-    check("plan-review of lead plan selects independent Gemini", pr_dsh["primary"]["id"] == "gemini:auto")
+    pr_dsh = model_route.route(cfg, state, "plan-review", exclude_families=("deepseek",),
+                               project=project, read_quota=False)
+    check("plan-review of a DeepSeek plan selects GPT strategic advisor",
+          pr_dsh["primary"]["id"] == "codex:gpt-6.2-sol", str(pr_dsh["primary"]))
+    try:
+        model_route.route(cfg, state, "plan-review", exclude_families=("openai",),
+                          project=project, read_quota=False)
+        check("plan-review refuses a GPT-authored plan", False, "route succeeded")
+    except model_route.RouteError as exc:
+        check("plan-review refuses a GPT-authored plan",
+              "no usable model" in str(exc) and "openai" in str(exc), str(exc))
 
     # Protected HTTP families have no second path, even with the legacy flag.
     cfg2, _ = model_config.load_config(project)
@@ -115,13 +139,24 @@ def main():
             check(f"mismatch {model}/{effort} rejected", exc.code == "effort_model_mismatch", str(exc))
 
     # Role policy helpers
-    check("run_gemini denies review/plan role", run_gemini.role_policy_problem("review") is not None
-          and run_gemini.role_policy_problem("plan") is not None)
-    check("run_gemini allows produce/plan-review/probe", all(run_gemini.role_policy_problem(r) is None
-          for r in ("produce", "plan-review", "probe")))
+    check("run_gemini denies plan/review/plan-review", all(run_gemini.role_policy_problem(r) is not None
+          for r in ("plan", "review", "plan-review")))
+    check("run_gemini allows only produce/probe", all(run_gemini.role_policy_problem(r) is None
+          for r in ("produce", "probe")))
+    check("run_gpt denies plan and produce", all(run_gpt.role_policy_problem(r) is not None
+          for r in ("plan", "produce")))
+    check("run_gpt allows only review/plan-review/probe",
+          all(run_gpt.role_policy_problem(r) is None
+              for r in ("review", "plan-review", "probe")))
     check("role_lane_allowed produce dsh/gemini", model_config.role_lane_allowed("produce", "dsh")
           and model_config.role_lane_allowed("produce", "gemini")
           and not model_config.role_lane_allowed("produce", "codex"))
+    check("role lanes: DeepSeek plans, GPT review/plan-review, Gemini produces",
+          model_config.role_lane_allowed("plan", "dsh")
+          and not model_config.role_lane_allowed("plan", "codex")
+          and model_config.role_lane_allowed("review", "codex")
+          and model_config.role_lane_allowed("plan-review", "codex")
+          and not model_config.role_lane_allowed("plan-review", "gemini"))
 
     # Transcript parser: complete JSONL, nonce-bound, terminal PLANNER_RESPONSE only.
     tr = Path(tmp) / "transcript_full.jsonl"
