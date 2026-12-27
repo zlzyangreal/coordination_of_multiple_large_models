@@ -244,11 +244,48 @@ def state_default(root):
     return state.get("default_executor") or {}
 
 
+def package_digest(root):
+    """Digest of the shipped runtime, mirroring lib/paths.js packageDigest."""
+    import hashlib
+    files = []
+
+    def add(rel, path):
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        files.append((rel.replace(os.sep, "/"), path, size))
+
+    for name in ("package.json", "cordis.patch.yml"):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            add(name, path)
+    for folder in ("lib", "skills", "scripts", "assets"):
+        base = os.path.join(root, folder)
+        for dirpath, _dirs, names in os.walk(base):
+            for name in sorted(names):
+                full = os.path.join(dirpath, name)
+                if os.path.isfile(full):
+                    add(os.path.relpath(full, root), full)
+    files.sort(key=lambda item: item[0])
+    digest = hashlib.sha256()
+    for rel, path, size in files:
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(size).encode("utf-8"))
+        digest.update(b"\0")
+        with open(path, "rb") as handle:
+            digest.update(handle.read())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def write_state(root, version, commit, tag, reason=""):
     state = load_json_file(root, STATE, {}) or {}
     state.update({
         "schema": 1,
-        "default_executor": {"version": version, "commit": commit, "tag": tag},
+        "default_executor": {"version": version, "commit": commit, "tag": tag,
+                             "digest": package_digest(root)},
         "updated_at": now(),
         "reason": reason,
     })
