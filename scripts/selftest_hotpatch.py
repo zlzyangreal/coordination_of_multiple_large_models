@@ -352,6 +352,55 @@ def test_gpt_helpers(work: Path) -> None:
     ok5, _, _ = run_gpt.verify_rollout_turn_model(str(rollout), offset5, "gpt-6.2-sol")
     check("gpt: verify_rollout_turn_model rejects unterminated trailing line", not ok5)
 
+    # 5b. Duplicate identical-model turn_context in current turn must fail closed
+    dup_rollout = work / "rollout_dup.jsonl"
+    dup_rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thr-dup"}}) + "\n",
+        encoding="utf-8",
+    )
+    dup_offset = dup_rollout.stat().st_size
+    with open(dup_rollout, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\n")
+        fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\n")
+    ok_dup, actual_dup, err_dup = run_gpt.verify_rollout_turn_model(
+        str(dup_rollout), dup_offset, "gpt-6.2-sol", expected_thread_id="thr-dup"
+    )
+    check(
+        "gpt: verify_rollout_turn_model rejects duplicate identical-model turn_context in current turn",
+        (not ok_dup) and actual_dup is None and "expected exactly 1 turn_context" in (err_dup or ""),
+        f"{ok_dup} {actual_dup} {err_dup}",
+    )
+
+    # 5c. Non-line-boundary offset and invalid/negative/out-of-bounds offsets
+    mid_offset = dup_offset + 5
+    ok_mid, actual_mid, err_mid = run_gpt.verify_rollout_turn_model(str(dup_rollout), mid_offset, "gpt-6.2-sol")
+    check(
+        "gpt: verify_rollout_turn_model rejects non-line-boundary offset",
+        (not ok_mid) and actual_mid is None and "line boundary" in (err_mid or ""),
+        f"{ok_mid} {actual_mid} {err_mid}",
+    )
+    ok_bad_type, actual_bad_type, err_bad_type = run_gpt.verify_rollout_turn_model(
+        str(dup_rollout), "not-an-int", "gpt-6.2-sol"
+    )
+    check(
+        "gpt: verify_rollout_turn_model rejects invalid offset type",
+        (not ok_bad_type) and actual_bad_type is None and "invalid rollout offset" in (err_bad_type or ""),
+        f"{ok_bad_type} {actual_bad_type} {err_bad_type}",
+    )
+    ok_neg, actual_neg, err_neg = run_gpt.verify_rollout_turn_model(str(dup_rollout), -1, "gpt-6.2-sol")
+    check(
+        "gpt: verify_rollout_turn_model rejects negative offset",
+        (not ok_neg) and actual_neg is None and "negative rollout offset" in (err_neg or ""),
+        f"{ok_neg} {actual_neg} {err_neg}",
+    )
+    oob_offset = dup_rollout.stat().st_size + 1
+    ok_oob, actual_oob, err_oob = run_gpt.verify_rollout_turn_model(str(dup_rollout), oob_offset, "gpt-6.2-sol")
+    check(
+        "gpt: verify_rollout_turn_model rejects out-of-bounds offset",
+        (not ok_oob) and actual_oob is None and "exceeds file size" in (err_oob or ""),
+        f"{ok_oob} {actual_oob} {err_oob}",
+    )
+
     # 6. verify_rollout_existing_model rejects mismatched history
     bad_existing = work / "bad_existing.jsonl"
     bad_existing.write_text(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}}) + "\n", encoding="utf-8")
@@ -416,8 +465,169 @@ def test_gpt_helpers(work: Path) -> None:
     )
     check(
         "gpt: --probe runs ephemeral and does not touch _work/agents/gpt",
-        probe_proc.returncode == 0 and not (probe_proj / "_work" / "agents" / "gpt").exists(),
+        probe_proc.returncode == 0
+        and not (probe_proj / "_work" / "agents" / "gpt").exists()
+        and not (probe_proj / "_work" / "agents" / "gpt" / "locks").exists(),
         f"rc={probe_proc.returncode} stderr={probe_proc.stderr.strip()}",
+    )
+
+    # Probe must not invoke acquire_thread_lock
+    probe_nolock_stub = work / "probe_nolock_stub.py"
+    probe_nolock_stub.write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import run_gpt\n"
+        "proj = sys.argv[2]\n"
+        "os.chdir(proj)\n"
+        "def forbid_lock(*_a, **_kw):\n"
+        "    raise AssertionError('probe must not acquire thread lock')\n"
+        "def fake_run(cmd, cwd, prompt, events_path, timeout, feed_prompt):\n"
+        "    open(events_path, 'w', encoding='utf-8').write('')\n"
+        "    return {'thread_id': 'ephem-2', 'usage': {'in': 1}, 'exit_code': 0, 'final_message': 'ok', 'timed_out': False, 'stderr_tail': []}\n"
+        "run_gpt.acquire_thread_lock = forbid_lock\n"
+        "run_gpt.resolve_codex = lambda: 'stub-codex.exe'\n"
+        "run_gpt.codex_version = lambda _p: '0.180.0-stub'\n"
+        "run_gpt.quota_snapshot = lambda: {'source': 'stub', 'used': 0, 'tier': 'green'}\n"
+        "run_gpt.run = fake_run\n"
+        "sys.argv = ['run_gpt.py', '--prompt', 'ping', '--probe', '--no-ledger', '--calls-dir', os.path.join(proj, '_work', 'calls2')]\n"
+        "raise SystemExit(run_gpt.main())\n",
+        encoding="utf-8",
+    )
+    probe_nolock_proc = subprocess.run(
+        [sys.executable, str(probe_nolock_stub), HERE, str(probe_proj)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    check(
+        "gpt: --probe does not call acquire_thread_lock",
+        probe_nolock_proc.returncode == 0,
+        f"rc={probe_nolock_proc.returncode} stderr={probe_nolock_proc.stderr.strip()}",
+    )
+
+    # acquire_thread_lock: conflict while held, re-acquire after release, empty thread_id rejected
+    lock_proj = work / "lock_proj"
+    lock_proj.mkdir(parents=True, exist_ok=True)
+    empty_err = None
+    try:
+        with run_gpt.acquire_thread_lock(str(lock_proj), "   "):
+            pass
+    except run_gpt.ThreadLockError as exc:
+        empty_err = exc
+    check(
+        "gpt: acquire_thread_lock rejects empty thread_id",
+        empty_err is not None and empty_err.category == "invalid_thread_id",
+        repr(empty_err),
+    )
+
+    conflict_err = None
+    with run_gpt.acquire_thread_lock(str(lock_proj), "thr-lock-1") as lock_file_path:
+        check("gpt: acquire_thread_lock creates lock file", os.path.isfile(lock_file_path))
+        try:
+            with run_gpt.acquire_thread_lock(str(lock_proj), "thr-lock-1", timeout=0.0):
+                pass
+        except run_gpt.ThreadLockError as exc:
+            conflict_err = exc
+    check(
+        "gpt: acquire_thread_lock rejects concurrent lock on same thread_id",
+        conflict_err is not None and conflict_err.category == "lock_conflict",
+        repr(conflict_err),
+    )
+    reacquired = False
+    with run_gpt.acquire_thread_lock(str(lock_proj), "thr-lock-1", timeout=0.0):
+        reacquired = True
+    check("gpt: acquire_thread_lock can re-acquire after release", reacquired)
+
+    # Thread lock conflict in run_gpt.main() fails closed before running codex or writing success evidence
+    busy_proj = work / "busy_lock_proj"
+    (busy_proj / "_work").mkdir(parents=True, exist_ok=True)
+    (busy_proj / "_work" / "facts_pack.md").write_text("# Facts Pack\n\n- item: ok\n", encoding="utf-8")
+    busy_rollout = busy_proj / "thr-busy.jsonl"
+    busy_rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thr-busy"}}) + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\n",
+        encoding="utf-8",
+    )
+    agent_sessions.update_session(
+        str(busy_proj),
+        "gpt",
+        request_id="R-GPT-BUSY",
+        role="review",
+        requested_model="gpt-6.2-sol",
+        resolved_model="gpt-6.2-sol",
+        actual_model="gpt-6.2-sol",
+        model_verified=True,
+        effort="medium",
+        workspace=str(busy_proj),
+        session_id="thr-busy",
+        session_reused=False,
+        new_session_reason="initial",
+        status="ok",
+        started_at="2026-12-27T20:00:00+08:00",
+        finished_at="2026-12-27T20:00:05+08:00",
+        summary="Prior session before lock conflict test.",
+    )
+    busy_calls_dir = busy_proj / "_work" / "calls"
+    busy_schema = busy_proj / "review_schema.json"
+    busy_schema.write_text(
+        json.dumps(
+            {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"],
+                "additionalProperties": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    busy_envelope = busy_proj / "envelope.md"
+    busy_envelope.write_text("# review envelope\n", encoding="utf-8")
+    busy_result = busy_proj / "review_result.json"
+    busy_output = busy_proj / "review_output.json"
+    busy_stub = work / "busy_lock_stub.py"
+    busy_stub.write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import run_gpt\n"
+        "proj = sys.argv[2]\n"
+        "rollout_p = sys.argv[3]\n"
+        "os.chdir(proj)\n"
+        "def forbid_run(*_a, **_kw):\n"
+        "    raise AssertionError('codex run must not execute on thread lock conflict')\n"
+        "run_gpt.resolve_codex = lambda: 'stub-codex.exe'\n"
+        "run_gpt.codex_version = lambda _p: '0.180.0-stub'\n"
+        "run_gpt.quota_snapshot = lambda: {'source': 'stub', 'used': 0, 'tier': 'green'}\n"
+        "run_gpt.facts_guard = lambda _env: None\n"
+        "run_gpt.find_rollout = lambda _tid: rollout_p\n"
+        "run_gpt.run = forbid_run\n"
+        "sys.argv = ['run_gpt.py', '--role', 'review', '--model', 'gpt-6.2-sol', '--effort', 'medium', '--cd', proj, '--prompt', 'hi', '--no-ledger', "
+        "'--schema', os.path.join(proj, 'review_schema.json'), '--envelope', os.path.join(proj, 'envelope.md'), "
+        "'--output', os.path.join(proj, 'review_output.json'), "
+        "'--result-path', os.path.join(proj, 'review_result.json'), '--milestone', 'M1', "
+        "'--calls-dir', os.path.join(proj, '_work', 'calls')]\n"
+        "raise SystemExit(run_gpt.main())\n",
+        encoding="utf-8",
+    )
+    with run_gpt.acquire_thread_lock(str(busy_proj), "thr-busy"):
+        busy_proc = subprocess.run(
+            [sys.executable, str(busy_stub), HERE, str(busy_proj), str(busy_rollout)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    busy_event_files = list(busy_calls_dir.glob("*.events.jsonl")) if busy_calls_dir.exists() else []
+    check(
+        "gpt: run_gpt.main fails closed on thread lock conflict without running codex or writing evidence",
+        busy_proc.returncode == 2
+        and "thread lock error" in busy_proc.stderr
+        and "lock_conflict" in busy_proc.stderr
+        and not busy_event_files
+        and not busy_output.exists()
+        and not busy_result.exists(),
+        f"rc={busy_proc.returncode} event_files={busy_event_files} output_exists={busy_output.exists()} result_exists={busy_result.exists()} stderr={busy_proc.stderr.strip()}",
     )
 
 
