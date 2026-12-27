@@ -1,0 +1,6 @@
+# Hash-bound approval artifacts must keep exact LF bytes on every checkout.
+# Windows Git with core.autocrlf=true otherwise turns LF into CRLF and the
+# approval/amendments SHA-256 bindings fail closed. Keep this pattern narrow:
+# changing EOL for other package files would alter the package digest that the
+# user has already verified for v3.4.0.
+assets/rule-amendment-approval.v*.md text eol=lf
