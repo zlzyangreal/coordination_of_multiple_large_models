@@ -1,10 +1,12 @@
 # Calling local Gemini (Antigravity App)
 
-Gemini is the protected primary-production and test/debug lane. It has one entry point,
+Gemini is the protected primary-production engineer and technical research/solution-design engineer. It has one entry point,
 `scripts/run_gemini.py`, which talks only to the running local Google Antigravity desktop
 app. There is no HTTP Google/Gemini second path and no automatic fallback to Codex or DSH.
 DeepSeek is the secondary specialist/integration/fill-in producer; the DeepSeek lead plans
-and dispatches, and GPT independently reviews the plan and delivered code.
+and dispatches, and GPT independently reviews the plan and delivered code. Gemini researches
+official/technical materials and the codebase, designs candidate solutions and documents, leads
+production/testing/debugging, and revises its own designs/documents/code after GPT review.
 
 ## Runtime
 
@@ -30,7 +32,8 @@ must match or the runner exits 2 before contacting the host. The resolved id is 
 
 ## Roles and records
 
-- `produce`: primary production and test/debug work. Requires a reviewed plan,
+- `produce`: technical research/design documents, primary production, tests/debugging and Gemini's
+  own remediation work. Requires a reviewed plan,
   `--work-package`, `--produce-artifact`, clean cwd and `--sandbox workspace-write`; a
   Markdown/text final message is captured to `_work/out/<request_id>/payload.md`; artifact
   path/hash and a runner binding are recorded. The DeepSeek lead may also produce
@@ -44,6 +47,14 @@ must match or the runner exits 2 before contacting the host. The resolved id is 
 - `isolation: detected-not-prevented`: the app owns its permissions; the plugin cannot
   hard-sandbox it like Codex. Production is checked for declared artifacts hashes and
   allowed outputs, but do not claim OS enforcement of Antigravity's own tools.
+- **Persistent session and actual-model checks (v3.5.0):** `_work/agents/gemini/` stores the
+  independent workspace/context metadata and history. Antigravity 2.43.1 public Connect
+  `ConversationService` exposes Create/Get/List/Update/Delete but no user-message continuation RPC;
+  `agentapi send-message --as-user` is restricted to sidecars. The runner therefore creates a new
+  conversation per call, injects a bounded context capsule, records `reuse_supported:false` and
+  never spoofs a sidecar or edits app data. Before launch it resolves the exact model/effort; after
+  launch every `PLANNER_RESPONSE.model` bound to this call's nonce must exist and equal the resolved
+  model, otherwise the result is `model-mismatch`, fails closed and is not ok evidence.
 
 ## Startup preflight (session-8c514429 solved issue)
 

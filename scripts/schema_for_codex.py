@@ -28,6 +28,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 KEEP = {"type", "properties", "required", "additionalProperties", "items", "enum",
         "anyOf", "oneOf", "allOf", "description", "title", "default"}
+RUNNER_ONLY_FIELDS = {"_final_message", "_runner_meta"}
 
 
 def resolve(node, root, seen):
@@ -63,10 +64,39 @@ def strict(node, root, seen=frozenset()):
     return out
 
 
+def _require_object_properties(node, path="$"):
+    """Codex 0.180 strict mode rejects object schemas without a properties map."""
+    if isinstance(node, list):
+        for index, item in enumerate(node):
+            _require_object_properties(item, f"{path}[{index}]")
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("type") == "object" and "properties" not in node:
+        raise ValueError(f"{path} is an object schema without properties")
+    for key, value in node.items():
+        if key in ("properties", "$defs", "definitions") and isinstance(value, dict):
+            for name, child in value.items():
+                _require_object_properties(child, f"{path}.{key}.{name}")
+        elif key in ("items", "anyOf", "oneOf", "allOf"):
+            _require_object_properties(value, f"{path}.{key}")
+
+
 def derive(schema):
     root = schema
     body = {k: v for k, v in schema.items() if k not in ("$schema", "$id", "definitions", "$defs")}
-    return strict(body, root)
+    properties = body.get("properties")
+    if isinstance(properties, dict):
+        body = dict(body)
+        body["properties"] = {
+            key: value for key, value in properties.items() if key not in RUNNER_ONLY_FIELDS
+        }
+        required = body.get("required")
+        if isinstance(required, list):
+            body["required"] = [key for key in required if key not in RUNNER_ONLY_FIELDS]
+    derived = strict(body, root)
+    _require_object_properties(derived)
+    return derived
 
 
 def main():

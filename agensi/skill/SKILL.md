@@ -2,7 +2,7 @@
 name: Multi-Model Coordination
 description: Run one deliverable across two or more models without losing control - let the execution supervisor own the plan and dispatch, hand work over with an envelope, require an independent reviewer from a different model family, gate on evidence instead of opinion, and keep a decision trail. Covers routing, parallel producers, independent review, plan gates, review budgets, failure handling, and safe version iteration.
 summary: Decide who produces, who reviews, and when a review actually counts - for GPT, Claude, Gemini, DeepSeek, Qwen, Kimi and local models.
-version: 3.4.0
+version: 3.5.0
 tags:
   - agents-orchestration
   - llm-ops
@@ -242,4 +242,4 @@ your agent can follow it with its own model and subagent tools, with no install.
 
 ## v3.4.0 role positioning
 
-DeepSeek is execution supervisor/planner plus secondary specialist/integration production (V4.1 Flash / Thinking); Gemini is primary production plus test/debug through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not plan or produce by default; the human project owner retains major decisions and final approval. `plan-review` must exclude the actual planner family.
+DeepSeek is execution supervisor plus specialist development/integration engineer (V4.1 Flash / Thinking); Gemini is primary production engineer plus technical research/solution design engineer, and remediates its own designs/documents/code, through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not plan, produce or remediate by default; the human project owner retains major decisions and final approval. `plan-review` must exclude the actual planner family.

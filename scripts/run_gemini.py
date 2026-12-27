@@ -100,7 +100,8 @@ def role_policy_problem(role, probe=False):
     if role in ("plan", "review", "plan-review"):
         return (f"policy_denied: Gemini lane is not allowed for role {role!r}; "
                 "DeepSeek owns planning and GPT owns independent review/plan-review. "
-                "Gemini is the primary production and test/debug engineer")
+                "Gemini is the primary production and technical research/solution design engineer; "
+                "Gemini also remediates its own designs and code")
     return None
 
 

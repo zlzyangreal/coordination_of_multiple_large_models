@@ -259,7 +259,7 @@ def role_policy_problem(role, probe=False):
     if role in ("plan", "produce"):
         return ("policy_denied: GPT is the independent supervisor/strategic advisor; "
                 "DeepSeek formulates the plan and supervises production, while Gemini/DeepSeek "
-                "produce. GPT reviews the plan and code; it does not plan or produce")
+                "produce. GPT reviews the plan and code; it does not plan, produce or remediate")
     return None
 
 

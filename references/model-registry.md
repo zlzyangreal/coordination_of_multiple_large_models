@@ -121,4 +121,4 @@ plan-review, code-review and acceptance work (it does not produce):
 - Final report: 5 h and weekly used start→end, calls, tier path, wait time, wasted
   capacity, and (when HTTP lanes were used) which provider produced or reviewed.
 
-> **v3.4.0 identity:** DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production plus test/debug; GPT is independent supervisor plus strategic advisor and does not plan or produce by default; the human retains major decisions and final approval. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.5.0 identity:** DeepSeek is execution supervisor plus specialist development/integration engineer; Gemini is primary production engineer plus technical research/solution design engineer (and remediates its own work); GPT is independent supervisor plus strategic advisor and does not plan, produce or remediate by default; the human retains major decisions and final approval. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

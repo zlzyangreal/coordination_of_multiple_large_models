@@ -22,11 +22,12 @@ configured model, the quota tier (codex lane only), capability requirements (vis
 context), independence (a reviewer must be a different family from the producer),
 declared daily budgets, health/cooldowns, and finally the user's preference list.
 
-The v3.4.0 identity is: DeepSeek is execution supervisor/planner plus the secondary
-specialist-development and integration engineer; Gemini is primary production plus
-testing/debugging; GPT is independent supervisor and strategic advisor (plan review);
-the human project owner retains major decisions and final approval. GPT never plans
-or produces by default.
+The v3.5.0 identity is: DeepSeek is the execution supervisor plus specialist development
+and integration engineer; Gemini is the primary production engineer plus technical research
+and solution design engineer (and remediates its own plans/designs/code); GPT is the
+independent supervisor and strategic advisor (plan/code review, never remediation); the
+human project owner retains major decisions and final approval. GPT never plans or produces
+by default.
 """
 import os
 import sys

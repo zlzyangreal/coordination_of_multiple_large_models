@@ -1,7 +1,7 @@
 {
   "name": "dsh-multimodel-coordination",
-  "version": "3.4.0",
-  "description": "DSH-native multi-model coordination: protected local Gemini lane (Antigravity), DeepSeek supervisor+production, GPT-6.2/6.3 supervisor, forty-rule contract gate, verified activation and local logs.",
+  "version": "3.5.0",
+  "description": "DSH-native multi-model coordination v3.5.0: DeepSeek supervisor + specialist integration, Gemini primary production + research/design and producer-owned remediation, GPT independent supervisor/advisor, protected local lanes, persistent model sessions, exact model verification, forty-rule contract gate, verified activation and local logs.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

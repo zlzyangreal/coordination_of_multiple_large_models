@@ -11,13 +11,14 @@ The user's detailed role document is authoritative:
 | Model | Default | Primary role | Secondary role |
 |---|---|---|---|
 | DeepSeek | V4.1 Flash (Thinking for complex tasks) | Execution supervisor | Secondary production engineer — specialist development and integration |
-| Gemini | 4 Hydrogen (Medium) | Primary production engineer | Test and debug engineer |
+| Gemini | 4 Hydrogen (Medium) | Primary production engineer | Technical research and solution design engineer |
 | GPT | 6.2 Sol (Medium) | Independent supervisor | Strategic advisor |
 | Human | — | Project owner | Major decisions and final approval |
 
 DeepSeek plans and dispatches, manages quota/resources and integrates; it also contributes
 specialist development and fill-in production (initial suggestion 30%). Gemini is the main
-production and test/debug engineer (initial suggestion 70%). GPT independently reviews the
+production engineer plus technical research and solution design engineer, and remediates its own
+designs/documents/code (initial suggestion 70%). GPT independently reviews the
 plan before production and audits key code/testing/acceptance evidence; it does not plan or
 produce by default and is used at key nodes, not every edit. The human retains major
 decisions and final approval and is not a routable model lane. These shares are suggestions,
@@ -31,7 +32,7 @@ not enforced token quotas.
 | `codex:auto` | whatever `~/.codex/config.toml` names (v3.4.0 default model `gpt-6.2-sol`) | `run_gpt.py` | default for `review` / `plan-review` |
 | `dsh:<slug>` | DeepSeek through the DSH host session | the lead session (never a script) | **protected — execution supervisor/planner + secondary production** |
 | `dsh:auto` | the lead itself | the host | default for `lead` / `mechanical` / `plan` |
-| `gemini:<slug>` | Gemini through the local Google Antigravity app | `scripts/run_gemini.py` only | **protected — primary production + test/debug** |
+| `gemini:<slug>` | Gemini through the local Google Antigravity app | `scripts/run_gemini.py` only | **protected — primary production + technical research/solution design** |
 | `gemini:auto` | effort-mapped Gemini request model | `run_gemini.py` | default for `produce` / `vision` |
 | `<provider>/<model>` | any HTTP endpoint | `scripts/models.py call` | additive; never a second protected path |
 | `chain:<name>` | an ordered list of the above | `scripts/models.py call --chain` | virtual |

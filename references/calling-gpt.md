@@ -142,4 +142,13 @@ with open(path, "w", encoding="utf-8-sig", newline="\r\n") as fh:
     fh.write(script)
 ```
 
-> **v3.4.0 identity:** DeepSeek is execution supervisor/planner plus secondary specialist/integration production; Gemini is primary production plus test/debug; GPT is independent supervisor plus strategic advisor and does not plan or produce by default; the human retains major decisions and final approval. `review` and `plan-review` are fixed to the GPT codex lane; `plan-review` excludes the planner family. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.5.0 identity:** DeepSeek is execution supervisor plus specialist development/integration engineer; Gemini is primary production engineer plus technical research/solution design engineer (and remediates its own work); GPT is independent supervisor plus strategic advisor and does not plan, produce or remediate by default; the human retains major decisions and final approval. `review` and `plan-review` are fixed to the GPT codex lane; `plan-review` excludes the planner family. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+>
+> **v3.5.0 persistent GPT sessions:** `_work/agents/gpt/` keeps an independent context capsule and
+> thread binding per workspace and exact model. Calls use `codex -a never exec ...` and, when valid,
+> `resume <thread_id>`; new threads are limited to `--new-session-reason`
+> `initial|model_switch|context_full|session_error|task_isolation`, while probes stay ephemeral and
+> never touch persistent state. `-a never` only removes repeated prompts inside the sandbox;
+> reviews stay `--sandbox read-only` and GPT `produce`/`plan` remain policy-denied.
+> After launch the actual model is verified only from this call's newly appended rollout
+> `turn_context.model`; missing, ambiguous, conflicting or mismatched records fail closed.

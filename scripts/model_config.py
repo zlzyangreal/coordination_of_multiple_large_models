@@ -78,9 +78,9 @@ DEFAULT_CONFIG = {
             "production_share": 0.30,
         },
         "gemini": {
-            "role": "primary_production_engineer+test_and_debug_engineer",
+            "role": "primary_production_engineer+technical_research_and_solution_design_engineer",
             "main_role": "primary_production_engineer",
-            "secondary_role": "test_and_debug_engineer",
+            "secondary_role": "technical_research_and_solution_design_engineer",
             "default": "gemini:auto",
             "effort": "medium",
             "complex": "gemini-4-carbon-high",
