@@ -1,73 +1,28 @@
 {
   "version": 1,
-  "comment": "Project-scoped model access. Copy to <project>/_work/models/config.json or let `models.py init` create it. Secrets belong in credentials.json (`models.py key set`), not in this file. See references/model-access.md.",
-  "providers": {
-    "deepseek": {
-      "enabled": true,
-      "models": ["deepseek-v4-pro"],
-      "overrides": {
-        "deepseek-v4-pro": {
-          "scores": {"reasoning": 4, "design": 4, "agentic": 4, "coding": 5}
-        }
-      },
-      "_comment": "a provider from the vendored registry; `enabled` + a credential is enough. An inline apiKey is allowed but warned about. `scores` feeds route --role plan."
-    },
-    "ollama": {
-      "enabled": true,
-      "_comment": "local server, no credential; `discover` asks it for the pulled models"
-    },
-    "my_gateway": {
-      "enabled": true,
-      "name": "Company gateway",
-      "baseUrl": "https://llm.internal.example/v1",
-      "modelsUrl": "https://llm.internal.example/v1/models",
-      "format": "openai-chat",
-      "auth": {"kind": "apiKey"},
-      "models": ["internal-chat-1", "internal-vision-1"],
-      "credential": {"source": "env", "name": "COMPANY_LLM_KEY"},
-      "limits": {"callsPerDay": 200, "tokensPerDay": 2000000},
-      "overrides": {
-        "internal-vision-1": {"vision": true, "contextWindow": 64000}
-      }
-    },
-    "qoder_local": {
-      "enabled": true,
-      "baseUrl": "http://127.0.0.1:8326/v1",
-      "format": "openai-chat",
-      "auth": {"kind": "token"},
-      "models": ["qoder-auto"],
-      "credential": {"source": "command", "argv": ["qoder", "auth", "token"],
-                     "timeoutSeconds": 30},
-      "account": {
-        "loginArgv": ["qoder", "login"],
-        "statusArgv": ["qoder", "whoami"],
-        "logoutArgv": ["qoder", "logout"],
-        "timeoutSeconds": 300
-      },
-      "_comment": "account login is delegated to the vendor CLI; the skill never sees the password and clears the stored token on logout"
-    }
-  },
+  "comment": "Project-scoped model access for v3.4.0. Secrets belong in credentials.json (`models.py key set`), never in this file.",
+  "providers": {},
   "lanes": {
-    "codex": {"enabled": true, "models": ["auto"], "effort": null, "sandbox": "read-only"},
-    "dsh": {"enabled": true, "models": ["auto"]}
+    "codex": {"enabled": true, "models": ["auto", "gpt-6.2-sol", "gpt-6.3-astra"], "effort": null, "sandbox": "read-only", "efforts": {"auto": "medium", "gpt-6.2-sol": "medium", "gpt-6.3-astra": "high"}},
+    "dsh": {"enabled": true, "models": ["auto"]},
+    "gemini": {"enabled": true, "models": ["auto", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-4-carbon-high"], "effort": null, "efforts": {"auto": "medium", "gemini-4-hydrogen-low": "low", "gemini-4-hydrogen-medium": "medium", "gemini-4-carbon-medium": "medium", "gemini-4-carbon-high": "high"}}
   },
   "roles": {
     "lead": {"model": "dsh:auto"},
-    "plan": {"model": "auto"},
-    "produce": {"model": "auto"},
-    "review": {"model": "codex:auto"},
-    "vision": {"model": "codex:auto"},
-    "mechanical": {"model": "dsh:auto"}
+    "mechanical": {"model": "dsh:auto"},
+    "plan": {"model": "codex:gpt-6.2-sol"},
+    "produce": {"model": "gemini:auto"},
+    "vision": {"model": "gemini:auto"},
+    "review": {"model": "codex:gpt-6.2-sol"},
+    "plan-review": {"model": "gemini:auto"}
   },
-  "chains": {
-    "review-safe": {
-      "models": ["codex:auto", "deepseek/deepseek-v4-pro", "ollama/qwen3:8b"],
-      "strategy": "fallback",
-      "_comment": "codex stays first; the HTTP rows are fallbacks, and `deepseek` over HTTP needs allowProtectedFamily: true"
-    }
+  "model_profiles": {
+    "deepseek": {"role": "supervisor+production", "model": "deepseek-v4.1-flash", "host_alias": "deepseek-flash", "effort": "Thinking", "complex": "raise host reasoning depth"},
+    "gemini": {"role": "production", "default": "gemini:auto", "effort": "low|medium", "complex": "gemini-4-carbon-high"},
+    "gpt": {"role": "supervisor", "default": "codex:gpt-6.2-sol", "effort": "low|medium", "complex": "codex:gpt-6.3-astra"}
   },
-  "preference": ["codex", "dsh", "ollama"],
-  "defaults": {"maxOutput": 4096, "timeoutSeconds": 180, "maxFallback": 3,
-               "retryTransient": 1},
-  "_team": "Run `models.py team scan`, ask the user, then `team add` the approved ids. Team state lives in _work/models/team.json; without it every configured provider participates."
+  "chains": {},
+  "preference": ["gemini", "codex", "dsh"],
+  "defaults": {"maxOutput": 4096, "timeoutSeconds": 180, "maxFallback": 3, "retryTransient": 1},
+  "_notes": "Roles are lane-constrained: lead/mechanical=dsh only; produce/vision=gemini or dsh; plan/review=codex only; plan-review is dynamic and excludes the actual planner family. Protected families (openai/deepseek/google) have no HTTP second path."
 }

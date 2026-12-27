@@ -1,41 +1,46 @@
 # Model access: lanes, credentials, routing, failure
 
-The skill started with two lanes and still runs on them by default. This page adds
-optional HTTP providers beside them — free/keyless, API key, custom base URL, local
-server, or a token minted by an account CLI — under one catalog, one router and one
-call path.
+The skill runs three protected lanes and optional HTTP providers beside them — free/keyless,
+API key, custom base URL, local server, or a token minted by an account CLI — under one
+catalog, one router and one call path.
 
 ## Lanes (and what is protected)
 
 | id form | lane | called by | status |
 |---|---|---|---|
-| `codex:<slug>` | GPT through the codex CLI | `scripts/run_gpt.py` only | **protected** |
-| `codex:auto` | whatever `~/.codex/config.toml` names | `run_gpt.py` | default for `review` / `vision` |
-| `dsh:<slug>` | DeepSeek through the DSH host session | the lead session (never a script) | **protected** |
+| `codex:<slug>` | GPT through the codex CLI | `scripts/run_gpt.py` only | **protected — supervisor / planning / review** |
+| `codex:auto` | whatever `~/.codex/config.toml` names (v3.4.0 default model `gpt-6.2-sol`) | `run_gpt.py` | default for `plan` / `review` |
+| `dsh:<slug>` | DeepSeek through the DSH host session | the lead session (never a script) | **protected — supervisor + production** |
 | `dsh:auto` | the lead itself | the host | default for `lead` / `mechanical` |
-| `<provider>/<model>` | any HTTP endpoint | `scripts/models.py call` | additive, opt-in |
+| `gemini:<slug>` | Gemini through the local Google Antigravity app | `scripts/run_gemini.py` only | **protected — production** |
+| `gemini:auto` | effort-mapped Gemini request model | `run_gemini.py` | default for `produce` / `vision` |
+| `<provider>/<model>` | any HTTP endpoint | `scripts/models.py call` | additive; never a second protected path |
 | `chain:<name>` | an ordered list of the above | `scripts/models.py call --chain` | virtual |
 
-`auto` is deliberate: `codex:auto` means "do not pin a slug here; the runner resolves
-model and effort from the codex config", and `dsh:auto` means "the session that is
-reading this". Adding a provider never changes either default.
+`auto` is deliberate: `codex:auto` resolves model and effort from `~/.codex/config.toml`
+(v3.4.0 defaults to `gpt-6.2-sol`), `dsh:auto` means the session reading this, and
+`gemini:auto` resolves to `gemini-4-hydrogen-medium` by default. Adding a provider never
+changes these defaults. `plan` and `review` are fixed to `codex:*`; `produce` and `vision`
+may use `gemini:*` or `dsh:*`; `lead` and `mechanical` are the DSH session; `plan-review`
+is chosen dynamically from a family different from the actual planner.
 
-An HTTP provider is usable for ordinary calls as soon as it is configured, but it is
-not eligible for the `review` role until a probe or a successful call has recorded
-health (`models.py test`), because a review is the one gate that cannot be best
-effort. Adds, role switches and removals append a row to
-`_work/models/model_changes.log`.
+An HTTP provider is usable for ordinary optional calls as soon as it is configured, but
+the v3.4.0 fixed-role lanes mean it cannot stand in for `plan`, `review`, `produce`,
+`vision`, `lead` or `mechanical`. HTTP health (`models.py test`) still matters for the
+dynamic `plan-review` role and for probe calls. Adds, role switches and removals append a
+row to `_work/models/model_changes.log`.
 
 `models.py call --model dsh:...` **refuses** (exit 2). A script that spawned its own
 DeepSeek caller would be a second, unrecorded lead; the protected path stays the host
 session. `models.py test codex:auto` delegates to `run_gpt.py --probe`, so there is
-exactly one GPT call path.
+exactly one GPT call path; `models.py test gemini:auto` delegates to `run_gemini.py --probe`
+and there is exactly one Gemini call path.
 
-**Protected families.** A GPT or DeepSeek row reached over HTTP is refused unless the
-provider setting says `"allowProtectedFamily": true`. Without that flag the catalog
-shows the row as unusable with the reason, which keeps the old paths from being
-replaced by accident. With it, the user has explicitly chosen a second path and owns
-the consequence (no rollout, no codex quota accounting).
+**Protected families.** In v3.4.0 an HTTP row belonging to openai, deepseek or google is
+always unusable for routing, calls, production, review or evidence. The legacy
+`allowProtectedFamily` flag unlocks nothing. Each protected family has its own lane
+(`codex` / `dsh` / `gemini`), and a model reached over HTTP is never a substitute. A failed
+protected lane stops the call; only a new explicit request id may choose another lane.
 
 ## Configuration is per project
 
@@ -151,13 +156,13 @@ python scripts/models.py team clear           # back to "every configured provid
 - **Approval is bound to what was scanned.** Each candidate carries a fingerprint of
   provider, endpoint, wire, auth kind and model. If the config changes after the scan,
   `team add` refuses that candidate and asks for a new scan and a new user decision.
-- **The protected lanes are never "team members".** `dsh`/`codex` stay the defaults and
-  are not affected by team approval; only optional HTTP rows are gated.
+- **The protected lanes are never "team members".** `dsh`/`codex`/`gemini` stay the
+  defaults and are not affected by team approval; only optional HTTP rows are gated.
 - **Approval verifies the exact model.** `team add` requires the approved model id to be
   present in the provider's listing; a provider that publishes no listing is refused
-  unless `--allow-unverified` is passed deliberately. A protected-family row cannot be
-  added without `allowProtectedFamily`; a failed verification leaves the team and health
-  state untouched.
+  unless `--allow-unverified` is passed deliberately. A protected-family HTTP row remains
+  unusable even if added (`allowProtectedFamily` unlocks nothing); a failed verification
+  leaves the team and health state untouched.
 - **Unapproved rows are not probed.** `test`/`test --generate`, `call`, chains and pins
   refuse a non-team row before any credential resolution or network request.
 - **Refusal is recorded, not remembered silently.** `team decline` writes the candidate to
@@ -177,39 +182,34 @@ reviewers, and owns integration. One model may do both, but the roles and the ac
 of the plan are separate: the plan is reviewed by a **different family** before dispatch.
 
 ```bash
-python scripts/models.py route --role plan            # who should plan, and why
+python scripts/models.py route --role plan            # planner and scores
 python scripts/models.py plan --requirements req.md  # call the planner, write the plan
-python scripts/models.py plan --requirements req.md --planner anthropic/claude-sonnet-4-20250514
+python scripts/models.py plan --requirements req.md --planner codex:gpt-6.3-astra
 python scripts/models.py plan --requirements req.md --dry-run
 ```
 
-**Selection** is by four scores — `reasoning` (0.35), `design` (0.30), `agentic` (0.20),
-`coding` (0.15) — not by quota tier or habit. Defaults are heuristics by lane/family
-(`codex` 5/5/5/5, `dsh` 4/4/4/5, Anthropic 4/5/4/5, DeepSeek 4/4/4/5, Google 4/4/4/4,
-others 3/3/3/3). Override per model in the project config and the source is reported as
-`config`:
-
-```json
-"overrides": {
-  "claude-sonnet-4-20250514": {
-    "scores": {"reasoning": 5, "design": 5, "agentic": 4, "coding": 4}
-  }
-}
-```
+In v3.4.0 the `plan` role is fixed to `codex:*`. The default planner is
+`codex:gpt-6.2-sol`; `codex:gpt-6.3-astra` is the same-lane escalation. The four scores —
+`reasoning` (0.35), `design` (0.30), `agentic` (0.20), `coding` (0.15) — remain visible,
+and configuration may choose between allowed codex models, but a config entry, `use` or
+`--pin` cannot move planning to HTTP, Gemini or DSH. A non-codex planner is refused with
+`policy_denied`; it is not silently replaced.
 
 - The plan is written to `<project>/_work/plan/plan.md` with a `planner.json` record
   (request id, planner, scores, usage, attempts, `plan_sha256`, `plan_mtime`).
-- `models.py plan` refuses when the planner is the `dsh` lane: the session must draft that
-  plan itself; the CLI writes the brief and exits 2.
+- `models.py plan` refuses a non-codex `--planner` (DSH, Gemini or HTTP) with
+  `policy_denied`. Planning has exactly one protected lane.
 - `call --role plan` refuses; planning has its own brief, output and record.
 - The planner does not assign work. The plan ends with a work-package table
   (`| id | output | DoD |`); the dispatcher decides owners. The plan goes through the review
-  gate first (`build_envelope.py` + `run_gpt.py --role plan-review`), then `plan_gate.py check`.
+  gate first (an independent `plan-review`, Gemini by default for a GPT planner via
+  `run_gemini.py --role plan-review`), then `plan_gate.py check`.
 - `plan_gate.py` binds the plan hash/mtime, envelope, result, call record and reviewer family.
   `models.py call` with no `--role` is inferred as `produce` and runs the gate on every lane
   before credentials/network; `--role probe` is text-only and never counts as production.
-- `models.py call --role produce` needs a reviewed plan and (`run_gpt.py`) a `--work-package`.
-  Its output is not adopted until `review_budget.py adopt` records the decision.
+- `models.py call --role produce` routes to the protected local Gemini lane (or the DSH
+  lead); GPT `produce` is policy-denied. Production evidence is not adopted until
+  `review_budget.py adopt` records the decision.
 
 ## Providers and model rows
 
@@ -271,17 +271,19 @@ Failures are classified by status first, text second, into scopes:
 ## Routing
 
 ```bash
-python scripts/models.py route --role review --producer codex:auto
+python scripts/models.py route --role review --producer gemini:auto
 python scripts/models.py route --role vision --needs vision
-python scripts/models.py route --role produce            # quota tier decides
+python scripts/models.py route --role produce            # protected local Gemini by default
 python scripts/models.py route --role lead --pin dsh:auto
-python scripts/models.py use review mock_a/mock-ok       # switch, project-scoped
+python scripts/models.py use produce gemini:auto         # switch within allowed lanes
 ```
 
 Selection order: an explicit `--pin` (exact, else exit 3 — never a substitute) → the
-role's configured model (`use`) → the quota tier for `produce` (S/A: codex produces;
-B/C/R/U: the lead produces) → the protected lane for the role → capability, health,
-budget and the `preference` list.
+role's configured model (`use`) → the fixed role lane policy (out-of-lane config/pin is
+`policy_denied`) → the protected lane default → capability, health, budget and the
+`preference` list. The GPT quota tier governs GPT planning/review allocation; it does not
+choose or replace Gemini/DeepSeek production. `plan-review` additionally excludes the
+actual planner family.
 
 For `review`, the producer's **family** is excluded (`--producer <id>`), and a row
 whose family cannot be established is excluded as well: an aggregator selling
@@ -323,17 +325,18 @@ python scripts/models.py call --model codex:auto --prompt-file brief.md --dry-ru
   the selected project, `cwd=project`) and returns the runner's exit code; an empty
   payload is a failed attempt, not a success.
 - `call --role lead` / `--role mechanical` refuses: that role is the session, not a model
-  a script can call. `call --role produce` also refuses when the quota tier assigned
-  production to the lead, instead of silently calling codex as a substitute lead. A
-  `dsh` row is never offered as a fallback link, because a fallback that cannot be
-  called is not a fallback.
+  a script can call. `call --role produce` routes to local Gemini or the DSH lead; GPT
+  production is policy-denied. A `dsh` row is never offered as a fallback link, because a
+  fallback that cannot be called is not a fallback.
 - A `call` with no `--role` is **production**: it is inferred as `produce` and must pass
   `plan_gate.py` on every lane. `--role probe` is the explicit text-only path
   (`--output`, `--result-path`, `--schema`, `--envelope`, `--work-package` and
   `--produce-artifact` are refused); it can never be adopted or counted as production.
 - `--role review|plan-review` requires `--schema`, `--envelope`, `--result-path` and
-  `--milestone`. On the HTTP lane the response is parsed as JSON, validated and recorded with
-  `result_path`/`result_sha256`; on the codex lane it is forwarded to `run_gpt.py`.
+  `--milestone`. `review` is fixed to codex; `plan-review` is chosen dynamically from a
+  different family than the planner. The codex lane forwards to `run_gpt.py`; the Gemini
+  lane uses the local Antigravity runner. HTTP responses are parsed as JSON, validated and
+  recorded with `result_path`/`result_sha256` only where lane policy permits the role.
 - The HTTP lane is non-streaming by design: a coordination call is a bounded unit of
   work whose result the lead reads in full, and every OpenAI-compatible local server
   implements the non-streaming shape.
@@ -356,9 +359,8 @@ Exit codes: `0` ok, `1` failure, `2` misuse/unavailable (including a `dsh:*` cal
 
 ## Compatibility
 
-With no `_work/models/config.json`, the behaviour of the skill is the v1.6.0 behaviour:
-`review`/`vision` use `codex:auto`, `lead`/`mechanical` use `dsh:auto`, and the
-envelope/schema/zero-write review gate is unchanged. The new layer adds commands,
-files and docs; it does not edit `run_gpt.py`, `quota.py`, `session.py`,
-`check_env.py`, `validate_result.py`, `build_envelope.py`, `schema_for_codex.py` or
-`reap_turns.py`.
+With no `_work/models/config.json`, the v3.4.0 defaults are: `plan`/`review` use
+`codex:gpt-6.2-sol`, `produce`/`vision` use `gemini:auto`, `lead`/`mechanical` use
+`dsh:auto`, and `plan-review` is dynamic. The envelope/schema/zero-write review gate is
+unchanged. The local Gemini lane is `scripts/run_gemini.py` + `scripts/antigravity_local.py`;
+it never adds an HTTP Gemini second path.

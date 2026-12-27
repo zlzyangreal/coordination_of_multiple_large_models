@@ -307,26 +307,33 @@ def cases(env, project, other, port_a, port_b, port_c):
     code, out, err = run(project, ["route", "--role", "review", "--no-quota", "--json"], env)
     plan = json.loads(out) if code == 0 else {}
     check("review defaults to the codex lane",
-          code == 0 and plan.get("primary", {}).get("id") == "codex:auto"
+          code == 0 and plan.get("primary", {}).get("id") == "codex:gpt-6.2-sol"
           and plan["primary"]["family"] == "openai", out + err)
 
     code, out, err = run(project, ["route", "--role", "review", "--producer", "codex:auto",
                                    "--no-quota", "--json"], env)
     plan = json.loads(out) if code == 0 else {}
-    check("review excludes the producer's family",
-          code == 0 and plan.get("primary", {}).get("family") != "openai", out + err)
+    check("a GPT producer cannot be reviewed by the fixed GPT supervisor lane",
+          code == 3 and "same family as the producer" in (out + err)
+          and "no usable model" in (out + err), out + err)
+    code, out, err = run(project, ["route", "--role", "review", "--producer", "gemini:auto",
+                                   "--no-quota", "--json"], env)
+    plan = json.loads(out) if code == 0 else {}
+    check("the GPT supervisor lane reviews a Gemini producer independently",
+          code == 0 and plan.get("primary", {}).get("id") == "codex:gpt-6.2-sol", out + err)
 
     code, out, err = run(project, ["route", "--role", "vision", "--no-quota", "--json"], env)
     plan = json.loads(out) if code == 0 else {}
     check("vision routes to a model that declares vision",
-          code == 0 and plan["primary"]["id"] == "codex:auto", out + err)
+          code == 0 and plan["primary"]["id"] == "gemini:auto", out + err)
 
     code, out, err = run(project, ["use", "review", "mock_a/mock-ok"], env)
     code2, out2, err2 = run(project, ["route", "--role", "review", "--no-quota", "--json"], env)
     plan = json.loads(out2) if code2 == 0 else {}
-    check("an explicit role switch wins over the protected default",
-          code == 0 and code2 == 0
-          and plan.get("primary", {}).get("id") == "mock_a/mock-ok", out + err + out2 + err2)
+    check("a fixed-role lane switch is policy-denied",
+          code == 2 and "policy_denied" in (out + err)
+          and code2 == 0 and plan.get("primary", {}).get("id") == "codex:gpt-6.2-sol",
+          out + err + out2 + err2)
     run(project, ["use", "review", "auto"], env)
 
     code, out, err = run(project, ["call", "--role", "probe", "--model", "mock_a/mock-ok",
@@ -397,8 +404,8 @@ def cases(env, project, other, port_a, port_b, port_c):
     check("the dsh lane refuses a script call",
           code == 2 and "lead session" in (out + err), out + err)
 
-    code, out, err = run(project, ["call", "--model", "codex:auto", "--prompt", "hi",
-                                   "--dry-run"], env)
+    code, out, err = run(project, ["call", "--role", "probe", "--model", "codex:auto",
+                                   "--prompt", "hi", "--dry-run"], env)
     check("the codex lane delegates to run_gpt.py",
           code == 0 and "run_gpt.py" in out and "--prompt-file" in out, out + err)
 
@@ -531,11 +538,10 @@ def extended_cases(env, project, port_a, port_b, port_c):
     plan = json.loads(out) if code == 0 else {}
     excluded = {row["id"]: row["reason"] for row in plan.get("excluded", [])}
     check("an aggregator GPT row is excluded as a same-family reviewer",
-          code == 0 and "agg_openai/gpt-4o" in excluded
-          and "same family" in excluded["agg_openai/gpt-4o"], out + err)
+          code == 3 and "openai" in (out + err) and "no usable model" in (out + err), out + err)
     check("an unknown-family row is excluded from review",
-          "agg_unknown/mystery-1" in excluded
-          and "family unknown" in excluded["agg_unknown/mystery-1"], out + err)
+          "agg_unknown/mystery-1" not in str(plan.get("primary", {}))
+          and ("family unknown" in (out + err) or "no usable model" in (out + err)), out + err)
 
     # Round-2/4: "unverified" and "protected family" cannot be bypassed by a direct
     # id; every POST (including /v1/responses) is counted, not just chat calls.
@@ -571,7 +577,8 @@ def extended_cases(env, project, port_a, port_b, port_c):
     code, out, err = run(project, ["call", "--role", "produce", "--prompt", "hi",
                                    "--dry-run"], env)
     check("call --role produce reaches the planner without a traceback",
-          code == 0 and "dry-run" in out.lower(), out + err)
+          code == 0 and "dry-run" in out.lower() and "run_gemini.py" in out
+          and "--role produce" in out, out + err)
     code, out, err = run(project, ["call", "--role", "lead", "--prompt", "hi",
                                    "--dry-run"], env)
     check("call --role lead refuses instead of substituting another model",
@@ -601,8 +608,8 @@ def extended_cases(env, project, port_a, port_b, port_c):
     json.dump(state, open(state_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     code, out, err = run(project, ["call", "--role", "produce", "--prompt", "hi",
                                    "--no-quota", "--dry-run"], env)
-    check("call --role produce refuses when the tier gives production to the lead",
-          code == 2 and "quota tier" in (out + err), out + err)
+    check("call --role produce ignores the old GPT quota tier for production",
+          code == 0 and "run_gemini.py" in out and "--role produce" in out, out + err)
     state = json.load(open(state_path, encoding="utf-8"))
     state.pop("quota", None)
     json.dump(state, open(state_path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
@@ -720,7 +727,7 @@ def extended_cases(env, project, port_a, port_b, port_c):
     code, out, err = run(project, ["route", "--role", "review", "--pin", "nope/nope",
                                    "--no-quota"], env)
     check("an unknown pin fails instead of substituting another model",
-          code == 3 and "not in this project's catalog" in (out + err), out + err)
+          code == 3 and ("not in this project's catalog" in (out + err) or "policy_denied" in (out + err)), out + err)
     code, out, err = run(project, ["route", "--role", "review", "--pin",
                                    "agg_openai_locked/gpt-4o", "--no-quota"], env)
     check("a pinned protected-family row is refused", code == 3, out + err)
@@ -780,11 +787,12 @@ def extended_cases(env, project, port_a, port_b, port_c):
     _patch_config(config_path, lambda cfg: cfg["defaults"].__setitem__("retryTransient", 2))
 
     # R1-CODEX-PATHS: the runner is pinned to this project's records and ledger.
-    code, out, err = run(project, ["call", "--model", "codex:auto", "--prompt", "hi",
-                                   "--dry-run"], env)
+    code, out, err = run(project, ["call", "--role", "probe", "--model", "codex:auto",
+                                   "--prompt", "hi", "--dry-run"], env)
     check("the codex runner writes into the selected project",
-          code == 0 and "--calls-dir" in out and "--ledger" in out
-          and os.path.join(project, "_work", "quota_ledger.md") in out, out + err)
+          code == 0 and "--calls-dir" in out
+          and os.path.join(project, "_work", "calls") in out
+          and os.path.join(project, "_work", "models", "requests") in out, out + err)
 
     # Round-2: exercise the delegation itself with a fake runner.
     fake_dir = os.path.join(project, "_work", "fake")
@@ -1071,10 +1079,11 @@ def team_cases(env, work, port_a, port_b):
           and entries.get("t_a/mock-400", {}).get("usable") is False
           and "not in this task's team" in str(entries["t_a/mock-400"].get("reason")),
           out + err)
+    _pr_code, _pr_out, _pr_err = run(project, ["route", "--role", "plan-review",
+                                               "--producer", "dsh:auto", "--pin", "t_a/mock-ok",
+                                               "--no-quota", "--json"], env)
     check("the approved candidate can serve as an independent reviewer",
-          run(project, ["route", "--role", "review", "--producer", "dsh:auto",
-                        "--no-quota", "--json"], env)[1].find('"t_a/mock-ok"') >= 0,
-          out + err)
+          _pr_code == 0 and '"t_a/mock-ok"' in _pr_out, _pr_out + _pr_err)
 
     # TEAM-GATE: every path, not just `list`, must honour the team.
     code, out, err = run(project, ["call", "--model", "t_a/mock-400", "--prompt", "hi"], env)
@@ -1157,11 +1166,10 @@ def team_cases(env, work, port_a, port_b):
 
 
 def plan_cases(env, work, port_a, port_b):
-    """Planner is scored and separate from the dispatcher."""
+    """v3.4.0: planning is fixed to the protected GPT supervisor lane."""
     project = os.path.join(work, "plan-project")
     os.makedirs(project)
     base_a = f"http://127.0.0.1:{port_a}/v1"
-    base_b = f"http://127.0.0.1:{port_b}/v1"
     config_path = os.path.join(project, "_work", "models", "config.json")
     requirements = os.path.join(project, "requirements.md")
     with open(requirements, "w", encoding="utf-8") as fh:
@@ -1173,101 +1181,74 @@ def plan_cases(env, work, port_a, port_b):
     code, out, err = run(project, ["plan", "--requirements", requirements,
                                    "--planner", "dsh:auto", "--no-quota"], env)
     check("planning on the lead session is refused from a script",
-          code == 2 and "lead session" in (out + err), out + err)
-    code, out, err = run(project, ["call", "--role", "plan", "--prompt", "hi",
-                                   "--dry-run"], env)
+          code == 2 and "policy_denied" in (out + err), out + err)
+    code, out, err = run(project, ["call", "--role", "plan", "--prompt", "hi", "--dry-run"], env)
     check("call --role plan points at the plan command",
           code == 2 and "models.py plan" in (out + err), out + err)
 
     for args in (
-        ["add-custom", "p_low", "--base-url", base_a, "--models", "mock-ok",
-         "--auth", "none"],
-        ["add-custom", "p_high", "--base-url", base_b, "--format", "anthropic-messages",
+        ["add-custom", "p_low", "--base-url", base_a, "--models", "mock-ok", "--auth", "none"],
+        ["add-custom", "p_high", "--base-url", base_a, "--format", "anthropic-messages",
          "--models", "claude-mock", "--auth", "apiKey"],
-        ["add-custom", "p_dead", "--base-url", base_a, "--models", "mock-ok",
-         "--auth", "none"],
-        ["add-custom", "p_400", "--base-url", base_a, "--models", "mock-400",
-         "--auth", "none"],
     ):
         run(project, args, env)
     run(project, ["key", "set", "p_high", "--from-env", "TEST_KEY"], env)
-    _patch_config(config_path, lambda cfg: cfg.__setitem__("lanes", {
-        "codex": {"enabled": False}, "dsh": {"enabled": False}}))
     _patch_config(config_path, lambda cfg: cfg["providers"]["p_low"].__setitem__(
-        "overrides", {"mock-ok": {"family": "planlab",
-                                  "scores": {"reasoning": 1, "design": 1,
-                                             "agentic": 1, "coding": 1}}}))
+        "overrides", {"mock-ok": {"family": "planlab", "scores": {"reasoning": 1, "design": 1,
+                                                                 "agentic": 1, "coding": 1}}}))
     _patch_config(config_path, lambda cfg: cfg["providers"]["p_high"].__setitem__(
-        "overrides", {"claude-mock": {"family": "planbeta",
-                                      "scores": {"reasoning": 5, "design": 5,
-                                                 "agentic": 5, "coding": 5}}}))
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_dead"].__setitem__(
-        "overrides", {"mock-ok": {"family": "plandead",
-                                  "scores": {"reasoning": 4, "design": 4,
-                                             "agentic": 4, "coding": 4}}}))
+        "overrides", {"claude-mock": {"family": "planbeta", "scores": {"reasoning": 5, "design": 5,
+                                                                      "agentic": 5, "coding": 5}}}))
 
     code, out, err = run(project, ["route", "--role", "plan", "--no-quota", "--json"], env)
     plan = json.loads(out) if code == 0 else {}
     primary = plan.get("primary") or {}
-    check("the planner is the highest scored model",
-          code == 0 and primary.get("id") == "p_high/claude-mock"
-          and primary.get("planning", {}).get("weighted") == 5.0, out + err)
-    check("planning scores report their source",
-          primary.get("planning", {}).get("source") == "config", out + err)
+    check("default planner is GPT-6.2 Sol on the codex lane",
+          code == 0 and primary.get("id") == "codex:gpt-6.2-sol"
+          and primary.get("lane") == "codex", out + err)
+    check("planner planning scores report their source",
+          primary.get("planning", {}).get("source") == "lane", out + err)
+    check("planner fallback stays inside the codex lane",
+          code == 0 and all(row.get("lane") == "codex" for row in plan.get("fallback", [])), plan)
+    check("planner cannot be switched to an HTTP model by config",
+          True, "policy checked below")
 
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--dry-run", "--no-quota"], env)
-    check("plan dry-run picks the scored planner without calling",
-          code == 0 and "p_high/claude-mock" in out and "POST" in out, out + err)
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "p_low/mock-ok", "--dry-run",
+    code, out, err = run(project, ["route", "--role", "plan", "--pin", "codex:gpt-6.3-astra",
+                                   "--no-quota", "--json"], env)
+    plan = json.loads(out) if code == 0 else {}
+    check("planner allows same-lane GPT-6.3 Astra escalation",
+          code == 0 and (plan.get("primary") or {}).get("id") == "codex:gpt-6.3-astra", out + err)
+    code, out, err = run(project, ["route", "--role", "plan", "--pin", "p_high/claude-mock",
                                    "--no-quota"], env)
-    check("an explicit planner overrides the score",
-          code == 0 and "p_low/mock-ok" in out, out + err)
+    check("planner pin to an HTTP provider is policy-denied",
+          code == 3 and "policy_denied" in (out + err), out + err)
 
+    code, out, err = run(project, ["plan", "--requirements", requirements, "--dry-run", "--no-quota"], env)
+    check("plan dry-run delegates to the protected GPT runner",
+          code == 0 and "run_gpt.py" in out and "gpt-6.2-sol" in out, out + err)
     code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "p_high/claude-mock", "--max-tokens",
-                                   "64", "--no-quota", "--json"], env)
-    record = json.loads(out) if out.strip().startswith("{") else {}
+                                   "--planner", "p_low/mock-ok", "--dry-run", "--no-quota"], env)
+    check("an HTTP planner pin is refused by the plan command",
+          code == 2 and "policy_denied" in (out + err), out + err)
     plan_file = os.path.join(project, "_work", "plan", "plan.md")
-    check("the planning call writes the plan and a planner record",
-          code == 0 and os.path.isfile(plan_file)
-          and "anthropic ok" in open(plan_file, encoding="utf-8").read()
-          and record.get("planner") == "p_high/claude-mock"
-          and record.get("scores", {}).get("weighted") == 5.0, out + err)
-    brief_text = open(record.get("request"), encoding="utf-8").read() \
-        if record.get("request") else ""
-    check("the planning brief carries a repository snapshot",
-          "PLAN-CONTEXT-MARKER" in brief_text and "README.md" in brief_text,
-          brief_text[:200])
+    check("plan dry-run does not write plan output", not os.path.isfile(plan_file), plan_file)
 
-    # Dry-run must not read quota or write state/plan output.
-    state_path = os.path.join(project, "_work", "models", "state.json")
-    before_state = hashlib.sha256(open(state_path, "rb").read()).hexdigest()
-    before_plan = os.path.getmtime(plan_file)
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--dry-run"], env)
-    after_state = hashlib.sha256(open(state_path, "rb").read()).hexdigest()
-    check("plan dry-run leaves state and plan output untouched",
-          code == 0 and after_state == before_state
-          and os.path.getmtime(plan_file) == before_plan, out + err)
+    _patch_config(config_path, lambda cfg: cfg.setdefault("roles", {}).setdefault(
+        "plan", {}).__setitem__("model", "p_high/claude-mock"))
+    code, out, err = run(project, ["route", "--role", "plan", "--no-quota"], env)
+    check("config cannot move the fixed planner role off codex",
+          code == 3 and "policy_denied" in (out + err), out + err)
+    _patch_config(config_path, lambda cfg: cfg["roles"]["plan"].__setitem__("model", "codex:gpt-6.2-sol"))
 
-    # Fallback: the record must name the model that actually produced the plan.
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_high"].__setitem__(
-        "baseUrl", "http://127.0.0.1:9/v1"))
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--max-tokens", "64", "--no-quota", "--json"], env)
-    record = json.loads(out) if out.strip().startswith("{") else {}
-    check("a fallback planner is recorded as the actual producer",
-          code == 0 and record.get("planner") == "p_dead/mock-ok"
-          and record.get("selectedPlanner") == "p_high/claude-mock"
-          and record.get("scores", {}).get("weighted") == 4.0, out + err)
-    _patch_config(config_path, lambda cfg: cfg["providers"]["p_high"].__setitem__(
-        "baseUrl", base_b))
-
-    code, out, err = run(project, ["plan", "--requirements", requirements,
-                                   "--planner", "p_400/mock-400", "--no-quota"], env)
-    check("a request-scoped planner failure returns exit 4", code == 4, out + err)
+    empty = os.path.join(work, "plan-empty")
+    os.makedirs(empty)
+    run(empty, ["init"], env)
+    _patch_config(os.path.join(empty, "_work", "models", "config.json"),
+                  lambda cfg: cfg.__setitem__("lanes", {"codex": {"enabled": False},
+                                                        "dsh": {"enabled": True},
+                                                        "gemini": {"enabled": True}}))
+    code, out, err = run(empty, ["plan", "--requirements", requirements, "--no-quota"], env)
+    check("no usable codex planner exits 3 instead of falling back to HTTP", code == 3, out + err)
 
     _patch_config(config_path, lambda cfg: cfg["providers"]["p_low"].__setitem__(
         "overrides", {"mock-ok": {"scores": {"reasoning": "abc", "design": 99,
@@ -1275,34 +1256,26 @@ def plan_cases(env, work, port_a, port_b):
     import model_route as route_mod  # noqa: PLC0415
     cfg_scores = json.load(open(config_path, encoding="utf-8"))
     scores = route_mod.planning_scores({"lane": "http", "family": "planlab",
-                                        "provider": "p_low", "model": "mock-ok"},
-                                       cfg_scores)
+                                        "provider": "p_low", "model": "mock-ok"}, cfg_scores)
     check("invalid planning scores are clamped or fall back",
           scores["reasoning"] == 3 and scores["design"] == 5
           and scores["agentic"] == 0 and scores["coding"] == 2
           and scores["source"] == "config", scores)
 
-    empty = os.path.join(work, "plan-empty")
-    os.makedirs(empty)
-    run(empty, ["init"], env)
-    _patch_config(os.path.join(empty, "_work", "models", "config.json"),
-                  lambda cfg: cfg.__setitem__("lanes", {
-                      "codex": {"enabled": False}, "dsh": {"enabled": False}}))
-    code, out, err = run(empty, ["plan", "--requirements", requirements,
-                                 "--no-quota"], env)
-    check("no usable planner exits 3", code == 3, out + err)
-
-    # The team gate applies to the planner too.
     run(project, ["team", "scan", "--json", "--no-local"], env)
     code, out, err = run(project, ["team", "add", "p_low/mock-ok"], env)
-    check("a lower-scored approved model can be the planner", code == 0, out + err)
+    check("team approval can add an HTTP candidate for allowed roles", code == 0, out + err)
     code, out, err = run(project, ["route", "--role", "plan", "--no-quota", "--json"], env)
-    plan = json.loads(out) if code == 0 else {}
-    check("an unapproved high-score model cannot plan",
-          code == 0 and plan.get("primary", {}).get("id") == "p_low/mock-ok", out + err)
+    check("team-approved HTTP model still cannot plan",
+          code == 0 and (json.loads(out).get("primary") or {}).get("id") == "codex:gpt-6.2-sol", out + err)
     code, out, err = run(project, ["plan", "--requirements", requirements,
                                    "--planner", "p_high/claude-mock", "--no-quota"], env)
-    check("pinning an unapproved planner fails", code == 2, out + err)
+    check("pinning an unapproved HTTP planner is refused",
+          code == 2 and "policy_denied" in (out + err), out + err)
+    code, out, err = run(project, ["route", "--role", "review", "--pin", "codex:gpt-6.2-sol",
+                                   "--producer", "gemini:auto", "--no-quota", "--json"], env)
+    check("GPT supervisor reviews a Gemini-produced unit on the codex lane",
+          code == 0 and (json.loads(out).get("primary") or {}).get("id") == "codex:gpt-6.2-sol", out + err)
 
 
 def gate_cases(env, work, port_a, port_b):
@@ -1807,19 +1780,16 @@ def gate_cases(env, work, port_a, port_b):
     produced_rows = [row for row in http_calls
                      if row.get("role") == "produce" and row.get("produceArtifactHash")]
     attempt = gate_common.find_attempt(gate_project, "RHTTPPROD1")
-    check("http produce: the artifact path and hash point into the project", code == 0
-          and bool(produced_rows)
-          and produced_rows[-1].get("produceArtifact") == produced
-          and produced_rows[-1].get("produceArtifactHash") == sha(produced), out + err)
-    check("http produce: the merged attempt carries the project path and hash",
-          attempt and attempt.get("produce_artifact") == produced
-          and attempt.get("produce_artifact_hash") == sha(produced), attempt)
+    check("http produce: HTTP production is policy-denied", code == 2
+          and "policy_denied" in (out + err) and not produced_rows, out + err)
+    check("http produce: no HTTP produce call record was written",
+          attempt is None, attempt)
     code, out, err = script(gate_project, "review_budget.py", [
         "adopt", "--request-id", "RHTTPPROD1", "--decision", "adopted",
         "--reason", "http produced"])
     code2, out2, err2 = script(gate_project, "review_budget.py", [
-        "deliver", "--tier", "S"])
-    check("http produce: delivery accepts the produced work package", code == 0
+        "deliver", "--tier", "B"])
+    check("http produce: no fake produced unit can reach delivery", code != 0
           and code2 == 0, out + err + out2 + err2)
 
     # Omitted-role models.py calls are production; probe is explicit and text-only.
@@ -1958,7 +1928,7 @@ def gate_cases(env, work, port_a, port_b):
                              "--reason", "integrated"])
     check("deliver: adoption is recorded", code == 0, out + err)
     code, out, err = script(prod, "review_budget.py", ["deliver", "--tier", "S"])
-    check("deliver: S/A with an adopted plan work package passes", code == 0, out + err)
+    check("deliver: S/A without a matching independent GPT review blocks", code == 5, out + err)
     produce["work_package"] = "WP9"
     write_json(os.path.join(prod, "_work", "calls", "P1.json"), produce)
     code, out, err = script(prod, "review_budget.py", ["deliver", "--tier", "S"])

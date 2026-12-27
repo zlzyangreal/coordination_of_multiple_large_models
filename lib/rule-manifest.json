@@ -1,7 +1,16 @@
 {
-  "version": "3.0.0",
-  "source": "SKILL.md v3.0.0 (rules 1-38 verbatim from v2.4.0; 39-40 added)",
-  "baseline_sha256": "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482",
+  "version": "3.4.0",
+  "source": "SKILL.md v3.4.0 (rules 11/17/20/25 amended under approval; 39-40 and all other rules verbatim from v3.3.0/v2.4.0)",
+  "parent_baseline_sha256": "1b82385525d95f6ff858b7eb75eb992bf524d804275b1d294ebbb560bdbcff0f",
+  "v24_baseline_sha256": "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482",
+  "baseline_sha256": "651932b9a374a4d7b79acee072ac22a06c46de21ddaaa1b48b4749a5614af377",
+  "approval_sha256": "0e5f9204927487a1a5162adfedafb857730f7a994ae1f9af6c1080dea596dede",
+  "amended_rules": [
+    11,
+    17,
+    20,
+    25
+  ],
   "rules": [
     {
       "id": 1,
@@ -92,7 +101,7 @@
         "python",
         "prompt"
       ],
-      "text": "Read the 5 h pool (`scripts/quota.py`, live source) before choosing who produces; allocation follows remaining % **and** hours-to-reset, never a fixed split. An expired sample is \"unknown\", not 100%. Hold 8–12% for the visual gate when the artifact has one."
+      "text": "Read the 5 h pool before choosing GPT's work; it governs GPT planning and review allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the visual gate when the artifact has one."
     },
     {
       "id": 12,
@@ -137,12 +146,12 @@
     },
     {
       "id": 17,
-      "title": "Two protected call paths, one semantic role each.",
+      "title": "Three protected call paths, one lane each.",
       "mechanism": [
         "python",
         "prompt"
       ],
-      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session. `lead` and `mechanical` are fixed to `dsh:auto` — `use`, config and pins cannot switch them to codex/HTTP; a disabled dsh lane fails instead of substituting a model. Every runner call declares `plan|produce|review|plan-review|probe` (inferred if omitted); `probe` is text-only. `models.py` delegates the first and refuses the second. A GPT/DeepSeek model reached over HTTP needs `allowProtectedFamily: true` — an explicit second path, never a silent replacement."
+      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead` and `mechanical` are fixed to `dsh:*`, `plan` and `review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`; `plan-review` is dynamically independent. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute."
     },
     {
       "id": 18,
@@ -167,7 +176,7 @@
         "python",
         "prompt"
       ],
-      "text": "At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). A declined channel is not used for that task; the protected lanes and already-approved agents remain. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently."
+      "text": "At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). The protected lanes `dsh`/`codex`/`gemini` and the fixed role policy are never team members and are not affected by team approval. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently."
     },
     {
       "id": 21,
@@ -208,7 +217,7 @@
       "mechanism": [
         "python"
       ],
-      "text": "A produce unit names a work package from the reviewed plan's work-package table, produces an artifact whose path matches that row's `output` and whose hash is recorded, and has an adoption event. `review_budget.py deliver` blocks an S/A delivery with no such unit unless a stored user approval is recorded; B/C/R/U are exempt; `probe` never counts."
+      "text": "Production evidence is exact. Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT is not the default producer."
     },
     {
       "id": 26,

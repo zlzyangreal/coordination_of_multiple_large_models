@@ -3,9 +3,18 @@
 把「2 个及以上大模型怎么协作」变成可执行、可审计的流程：谁负责哪个节点、模型按什么规则选、评审是不是真独立、结果能不能信、新版本什么时候允许生效。插件挂在 DSH 右侧栏，工作流、模型选择与版本审核都在界面里完成。
 
 - 仓库：<https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- 版本：3.3.0（2026-11-18）
-- 当前离线自测：373 项（mock providers，不联网）；Node 测试 108 项
+- 版本：3.4.0（2026-12-27）
+- 当前离线自测：`selftest_models.py` 376 项（mock providers，不联网）；`selftest_gemini.py` 55 项；Node 测试 112 项
 - 上一代：`多模型协作Spec.md` v2.4.1，已冻结，仅作留档
+
+## 3.4.0 核心更新
+
+- 新增受保护本地 Gemini 生产通道：`gemini:auto` 走 Antigravity 桌面 App + `scripts/run_gemini.py`，运行时校验 hub 进程/端口/版本，持久记录与绑定，失败关闭；禁止 HTTP Google/Gemini 第二路径。
+- 角色与模型定位：DeepSeek 主管＋生产（V4.1 Flash / Thinking）；Gemini 生产（`gemini:auto`，Low/Medium，复杂升级 Gemini 4 Carbon）；GPT 监工（默认 `gpt-6.2-sol` Low/Medium，复杂升级 `gpt-6.3-astra`，GPT 不再默认生产）。
+- `plan-review` 动态独立（排除实际 planner 家族）；规则 11/17/20/25 经父基线、批准文件与 v340 基线三绑定更新。
+- 迁移提示：旧 `gpt-5.6-sol` 默认全部替换为 `gpt-6.2-sol`；受保护家族 HTTP 直连不再可用。
+- Gemini 启动预检：`antigravity_local.py --bootstrap`/每次 `run_gemini` 都会检查代理出口与 Antigravity 日志；出口被判 CN 或出现 `Detected location: CN`/`User location is not supported` 时返回 `location_cn`，代理不可验证时 `egress_unverified`。已知 JP 节点出口会被判 CN，切到非 CN 节点（美国洛杉矶已验证）并重启 Antigravity。
+
 
 ## 能力一览
 
@@ -63,7 +72,7 @@
 
 ### 2.0.0 多平台模型接入
 
-**接入价值**：借鉴 `dsh-our-free-model` 的多渠道做法，把“免费/免密、API Key、自定义 API 地址、本地服务、账号令牌”统一成一份可选清单。此前只有 codex 与 dsh 两条通道；接入后，免费模型、本地模型、自建网关和各家的付费 API 都能进入同一套路由、验活、额度与团队审批，而 GPT/DeepSeek 两条受保护通道保持不变。
+**接入价值**：借鉴 `dsh-our-free-model` 的多渠道做法，把“免费/免密、API Key、自定义 API 地址、本地服务、账号令牌”统一成一份可选清单。当时只有 codex 与 dsh 两条通道；接入后，免费模型、本地模型、自建网关和各家的付费 API 都能进入同一套路由、验活、额度与团队审批，而当时的 GPT/DeepSeek 两条受保护通道保持不变。
 
 **接入什么模型可用**：
 
@@ -73,9 +82,9 @@
 - 任意 OpenAI/Anthropic/Responses 兼容端点：`add-custom` 填 base URL 即可接入。
 内置 76 家提供商，用 `models.py providers --search` 查询、`discover` 拉实时模型清单、`list` 看可用性。
 
-**受保护家族**：GPT/codex 仍只通过 `run_gpt.py`，DeepSeek/dsh 仍只通过宿主会话；HTTP 直连这两个家族必须在提供商配置里显式 `allowProtectedFamily: true`，不会被静默替换或降级。
+**受保护家族**：GPT/codex 只通过 `run_gpt.py`，DeepSeek/dsh 只通过宿主会话，Gemini/gemini 只通过 `run_gemini.py` 与本地 Antigravity App。HTTP 的 openai/deepseek/google 行永远不可用于路由、调用、生产、评审或证据；`allowProtectedFamily` 不解锁任何东西。受保护通道失败即停止，只有新的显式 request_id 才能选择另一条通道。
 
-**团队**：任务开始先 `team scan`，把可用候选（配置内、本机服务、已设 Key 的平台）列给用户；同意才 `team add`，不同意 `team decline`；未入队的 HTTP 渠道默认不参与，两条受保护通道不受影响。`team.json` 存在即启用入队审批。
+**团队**：任务开始先 `team scan`，把可用候选（配置内、本机服务、已设 Key 的平台）列给用户；同意才 `team add`，不同意 `team decline`；未入队的 HTTP 渠道默认不参与，三条受保护通道不受影响。`team.json` 存在即启用入队审批。
 
 ### 1.3.1 思考强度固定
 
@@ -102,6 +111,8 @@ New-Item -ItemType Junction `
 - `scripts/check_env.py`
 - `scripts/session.py`
 - `scripts/run_gpt.py`
+- `scripts/run_gemini.py`
+- `scripts/antigravity_local.py`
 - `scripts/authority.py`
 - `scripts/plan_gate.py`
 - `scripts/review_budget.py`
@@ -127,6 +138,7 @@ New-Item -ItemType Junction `
 - `scripts/families.py`
 - `scripts/eligibility.py`
 - `scripts/selftest_models.py`
+- `scripts/selftest_gemini.py`
 
 完整说明见 `SKILL.md` 脚本表。
 
@@ -149,6 +161,7 @@ python scripts/agensi_publish.py sync --yes # 首次提交；之后按次版本/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；角色定位 DeepSeek 主管+生产、Gemini 生产、GPT 监工；GPT 默认升级 6.2 Sol（复杂 6.3 Astra）；plan-review 动态独立；规则 11/17/20/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭 |
 | 3.3.0 | 2026-11-18 | 上架 Agensi：新增可移植协议层 `agensi/skill/`（SKILL.md + 信封/清单参考，中英双语）与 `scripts/agensi_publish.py`（OAuth 2.1 + PKCE 动态注册、MCP Streamable HTTP 客户端、submit/update、离线 `check`、zip 导出）；同步策略为次版本/大版本才发布（3.2.0 → 3.3.0），patch 不同步；373 项离线自测 |
 | 3.2.0 | 2026-11-17 | 多任务同页工作流面板、可输入模型选择、规则禁用与一键版本审核；373 项离线自测 |
 | 3.1.0 | 2026-11-17 | v3.1.0 协作工作流：`scripts/orchestration.py`（T1–T11、I1–I8、手动模型优先、独立评审、返工、交付门禁、回执链）、`lib/workflow.js` 与 `/_multimodel/workflow*`（SSE、模型目录、`subagent` 派发校验）、右侧栏工作流视图与节点模型切换、`docs/workflow.md`；78 项 Node 测试、373 项离线自测 |

@@ -236,3 +236,8 @@ your agent can follow it with its own model and subagent tools, with no install.
 没有信封不评审；没有 schema 结果不采纳；评审只读、不写文件；版本用 hash + mtime 锁定；
 有测试证据才交付；评审轮次、格式轮次、重试次数都有硬上限；失败即停，绝不降级继续。
 完整工具链（DSH 插件，MIT）见仓库。
+
+
+## v3.4.0 role positioning
+
+DeepSeek is supervisor + production (V4.1 Flash / Thinking); Gemini is production through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not produce by default. `plan-review` must exclude the planner family.

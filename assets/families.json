@@ -8,6 +8,7 @@
     { "pattern": "minimax", "family": "minimax" },
     { "pattern": "step-", "family": "stepfun" },
     { "pattern": "gemma", "family": "google" },
+    { "pattern": "^(gemini:|gemini-4|gemini-[0-9])", "family": "google" },
     { "pattern": "gpt-oss|openai/", "family": "openai" },
     { "pattern": "mimo", "family": "xiaomi" },
     { "pattern": "nemotron", "family": "nvidia" },

@@ -151,7 +151,7 @@ def _needs_from_args(args):
 
 def _lanes_report(cfg):
     out = {}
-    for lane in ("codex", "dsh"):
+    for lane in ("codex", "dsh", "gemini"):
         lane_cfg = (cfg.get("lanes") or {}).get(lane) or {}
         out[lane] = {"enabled": lane_cfg.get("enabled") is not False,
                      "models": lane_cfg.get("models") or ["auto"]}
@@ -1092,6 +1092,8 @@ def cmd_test(args):
             return 0
         if entry["lane"] == "codex":
             return _codex_probe(args, project)
+        if entry["lane"] == "gemini":
+            return _gemini_probe(args, project)
         if entry.get("protectedFamily") and not entry.get("allowProtectedFamily"):
             # A probe is still a call: `test --generate` must not become the
             # protected-family bypass that `call` refuses.
@@ -1210,6 +1212,34 @@ def _codex_probe(args, project):
     return 0 if good else 1
 
 
+def _gemini_probe(args, project):
+    run_gemini = os.environ.get("COORD_RUN_GEMINI") or os.path.join(HERE, "run_gemini.py")
+    if not os.path.isfile(run_gemini):
+        return fail(f"runner missing: {run_gemini}", 2)
+    cmd = [sys.executable, run_gemini, "--cd", project, "--probe", "--no-ledger",
+           "--timeout", str(args.timeout), "--prompt", "ok"]
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=args.timeout + 60)
+    except subprocess.TimeoutExpired:
+        return fail(f"gemini probe timed out after {args.timeout}s", 1)
+    record = None
+    for line in reversed((done.stdout or "").strip().splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                record = json.loads(line)
+                break
+            except ValueError:
+                continue
+    answer = str((record or {}).get("final_message") or "").strip().lower()
+    good = done.returncode == 0 and bool(answer)
+    emit(f"gemini lane: {'ok' if good else 'failed'} (exit={done.returncode})")
+    if not good:
+        tail = (done.stderr or "").strip().splitlines()
+        emit(f"  {tail[-1][:200] if tail else 'no runner output'}")
+    return 0 if good else 1
+
+
 # --------------------------------------------------------------------------- roles and routing
 def cmd_use(args):
     cfg, _ = load(args)
@@ -1217,10 +1247,10 @@ def cmd_use(args):
     if role not in model_route.ROLE_NAMES:
         return fail(f"unknown role {role!r} (known: {', '.join(model_route.ROLE_NAMES)})", 2)
     model = args.model.strip()
-    if role in ("lead", "mechanical") and model not in ("auto", "dsh:auto") and \
-            not model.startswith("dsh:"):
-        return fail(f"role {role!r} is fixed to the dsh host session; it cannot be "
-                    f"pointed at {model!r}", 2)
+    if model != "auto" and not model_route.cfg_mod.role_lane_allowed(role, model.split(":", 1)[0]):
+        allowed = model_route.cfg_mod.ROLE_LANES.get(role) or ()
+        return fail(f"policy_denied: role {role!r} is restricted to lane(s) "
+                    f"{', '.join(allowed)}; it cannot be pointed at {model!r}", 2)
     if model != "auto":
         state = cfg_mod.load_state(project_of(args))
         entries = model_route.catalog(cfg, state, project_of(args))
@@ -1461,6 +1491,99 @@ def _codex_call(args, entry, prompt, project, request_id, request_path, role=Non
         "latencySeconds": (record or {}).get("duration_s"),
         "emptyResponse": empty,
         "codexRecord": record,
+        "attempts": [],
+    }
+    return status, result
+
+
+def _gemini_call(args, entry, prompt, project, request_id, request_path, role=None):
+    run_gemini = os.environ.get("COORD_RUN_GEMINI") or os.path.join(HERE, "run_gemini.py")
+    if not os.path.isfile(run_gemini):
+        return fail(f"runner missing: {run_gemini}", 2), None
+    effective_role = role or getattr(args, "role", None) or "produce"
+    if effective_role in ("review", "plan-review"):
+        out_dir = os.path.join(project, "_work", "review", request_id)
+        result_path = os.path.join(out_dir, "result.json")
+        output = result_path
+    elif effective_role == "plan":
+        out_dir = os.path.join(project, "_work", "plan", "rounds", request_id)
+        output = os.path.join(out_dir, "plan.md")
+        result_path = None
+    elif effective_role == "probe":
+        output, result_path = None, None
+    else:
+        out_dir = os.path.join(project, "_work", "out", request_id)
+        output = os.path.join(out_dir, "payload.md")
+        result_path = None
+    cmd = [sys.executable, run_gemini, "--prompt-file", request_path, "--cd", project,
+           "--sandbox", args.sandbox or "read-only", "--request-id", request_id,
+           "--calls-dir", os.path.join(project, "_work", "calls"),
+           "--role", effective_role]
+    if effective_role == "probe":
+        cmd += ["--probe", "--no-ledger"]
+    else:
+        cmd += ["--output", output, "--ledger", os.path.join(project, "_work", "quota_ledger.md")]
+        if result_path:
+            cmd += ["--result-path", result_path]
+    for attribute, flag in (("milestone", "--milestone"),
+                            ("work_package", "--work-package"),
+                            ("produce_artifact", "--produce-artifact"),
+                            ("schema", "--schema"),
+                            ("envelope", "--envelope"),
+                            ("why_unclosed", "--why-unclosed"),
+                            ("budget_change", "--budget-change"),
+                            ("produce_request_id", "--produce-request-id")):
+        value = getattr(args, attribute, None)
+        if value:
+            cmd += [flag, str(value)]
+    if entry.get("model"):
+        cmd += ["--model", entry["model"]]
+    else:
+        cmd += ["--model", "auto"]
+    if entry.get("effort"):
+        cmd += ["--effort", entry["effort"]]
+    if getattr(args, "timeout", None):
+        cmd += ["--timeout", str(args.timeout)]
+    if getattr(args, "dry_run", False):
+        emit("[dry-run] " + " ".join(cmd))
+        return 0, None
+    os.makedirs(out_dir or os.path.join(project, "_work", "out", request_id), exist_ok=True)
+    done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", cwd=project)
+    if done.stderr:
+        emit(done.stderr.rstrip())
+    record = None
+    for line in reversed((done.stdout or "").strip().splitlines()):
+        if line.strip().startswith("{") and line.strip().endswith("}"):
+            try:
+                record = json.loads(line)
+                break
+            except ValueError:
+                continue
+    text = ""
+    if effective_role in ("review", "plan-review") and result_path and os.path.isfile(result_path):
+        try:
+            obj = json.loads(open(result_path, encoding="utf-8").read())
+            text = str(obj.get("_final_message") or "")
+        except (OSError, ValueError):
+            text = ""
+    elif output and os.path.isfile(output):
+        text = open(output, encoding="utf-8", errors="replace").read().strip()
+    if not text and record:
+        text = str(record.get("final_message") or "").strip()
+    status = 0 if done.returncode == 0 else (done.returncode or 1)
+    if status == 0 and text == "" and effective_role != "probe":
+        status = 5
+    result = {
+        "requestId": request_id,
+        "status": "ok" if status == 0 else "failed",
+        "model": entry["id"],
+        "lane": "gemini",
+        "text": text,
+        "usage": (record or {}).get("usage"),
+        "latencySeconds": (record or {}).get("duration_s"),
+        "emptyResponse": status == 0 and text == "",
+        "geminiRecord": record,
         "attempts": [],
     }
     return status, result
@@ -1764,6 +1887,10 @@ def cmd_plan(args):
         planner = model_route.find(entries, args.planner)
         if planner is None:
             return fail(f"{args.planner!r} is not in the catalog", 2)
+        if not model_route.cfg_mod.role_lane_allowed("plan", planner.get("lane")):
+            allowed = model_route.cfg_mod.ROLE_LANES.get("plan") or ()
+            return fail(f"policy_denied: role 'plan' is restricted to lane(s) "
+                        f"{', '.join(allowed)}; {args.planner!r} is not allowed", 2)
         if not planner.get("usable"):
             return fail(f"{args.planner!r} is not usable: {planner.get('reason')}", 2)
     else:
@@ -1803,6 +1930,9 @@ def cmd_plan(args):
         if planner["lane"] == "codex":
             _codex_call(args, planner, prompt, project, request_id, request_path,
                         role="plan")
+        elif planner["lane"] == "gemini":
+            _gemini_call(args, planner, prompt, project, request_id, request_path,
+                         role="plan")
         else:
             record = _record(planner["provider"], cfg)
             setting = _setting(planner["provider"], cfg)
@@ -1828,6 +1958,18 @@ def cmd_plan(args):
                 produced_by = entry
                 break
             continue
+        if entry["lane"] == "gemini":
+            status, result = _gemini_call(args, entry, prompt, project, request_id,
+                                          request_path, role="plan")
+            attempts.append({"model": entry["id"], "lane": "gemini",
+                             "outcome": "ok" if status == 0 else "failed",
+                             "exit": status})
+            if status == 0:
+                final = {"text": result["text"], "model": entry["id"],
+                         "usage": result.get("usage"), "lane": "gemini"}
+                produced_by = entry
+                break
+            break
         status, answer, message = _http_call(args, entry, prompt, cfg, project,
                                              request_id, attempts)
         if status == 0:
@@ -1913,9 +2055,15 @@ def cmd_call(args):
             return fail(f"chain {args.chain!r} has no usable link ({detail})", 3)
     elif args.role and args.role != "probe":
         try:
+            exclude_families = list(_parse_csv(args.exclude_family))
+            if getattr(args, "producer", None):
+                producer = model_route.find(entries, args.producer)
+                if producer is None:
+                    return fail(f"--producer {args.producer!r} is not in the catalog", 2)
+                exclude_families.append(producer["family"])
             plan = model_route.route(
                 cfg, state, args.role, needs=_needs_from_args(args),
-                exclude_families=tuple(_parse_csv(args.exclude_family)),
+                exclude_families=tuple(exclude_families),
                 project=project, read_quota=not args.no_quota,
                 allow_unknown_family=args.allow_unknown_family)
         except model_route.RouteError as exc:
@@ -1948,6 +2096,12 @@ def cmd_call(args):
         return fail("review flags require an explicit --role review|plan-review; an "
                     "omitted role is production and runs the plan gate", 2)
     effective_role = args.role or "produce"
+    if effective_role != "probe":
+        for entry in links:
+            if not model_route.cfg_mod.role_lane_allowed(effective_role, entry.get("lane")):
+                allowed = model_route.cfg_mod.ROLE_LANES.get(effective_role) or ()
+                return fail(f"policy_denied: role {effective_role!r} is restricted to "
+                            f"lane(s) {', '.join(allowed)}; {entry['id']} is not allowed", 2)
     if effective_role == "probe":
         forbidden = [flag for flag, value in (("--output", args.output),
                                              ("--result-path", args.result_path),
@@ -1993,6 +2147,9 @@ def cmd_call(args):
             elif entry["lane"] == "codex":
                 _codex_call(args, entry, prompt, project, request_id, request_path,
                             role=effective_role)
+            elif entry["lane"] == "gemini":
+                _gemini_call(args, entry, prompt, project, request_id, request_path,
+                             role=effective_role)
             else:
                 emit(f"[dry-run] {entry['id']}: the lead session owns this lane")
         return 0
@@ -2029,6 +2186,21 @@ def cmd_call(args):
                 # problem: falling back would hide a broken result behind another model.
                 break
             continue
+        if entry["lane"] == "gemini":
+            status, result = _gemini_call(args, entry, prompt, project, request_id,
+                                          request_path, role=effective_role)
+            attempts.append({"model": entry["id"], "lane": "gemini",
+                             "outcome": "ok" if status == 0 else "failed",
+                             "exit": status})
+            _append_call(project, {"ts": cfg_mod.iso(), "requestId": request_id,
+                                   "model": entry["id"], "lane": "gemini",
+                                   "status": "ok" if status == 0 else "failed",
+                                   **_call_meta(args, effective_role)})
+            if status == 0:
+                final = result
+                break
+            # Protected Gemini lane: every non-ok terminal stops this call; no fallback.
+            break
         if effective_role in ("review", "plan-review") and not review_reserved:
             import review_budget as budget_mod  # noqa: PLC0415
             code, info = budget_mod.preflight(
@@ -2442,6 +2614,8 @@ def build_parser():
     p.add_argument("--subject", help="decision subject for a declared change")
     p.add_argument("--why-unclosed", dest="why_unclosed")
     p.add_argument("--budget-change", dest="budget_change")
+    p.add_argument("--produce-request-id", dest="produce_request_id")
+    p.add_argument("--producer", help="producer model id for an independent plan-review")
     p.add_argument("--schema")
     p.add_argument("--result-path", dest="result_path")
     p.add_argument("--envelope")
@@ -2536,4 +2710,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-

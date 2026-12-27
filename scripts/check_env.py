@@ -98,6 +98,18 @@ def main():
         print("[FAIL] codex.exe not found under %LOCALAPPDATA%/OpenAI/Codex/bin/*/")
         blockers.append("codex missing")
 
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import antigravity_local as ag  # noqa: E402
+        agi = ag.status_summary()
+        if agi.get("ok"):
+            print(f"[OK] antigravity: {agi.get('version')} at {agi.get('language_server')}")
+            print(f"     live hub pid {agi.get('pid')} port {agi.get('port')} (validated loopback)")
+        else:
+            print(f"[WARN] antigravity gemini lane: {agi.get('code', 'unavailable')} - {agi.get('error')}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] antigravity gemini lane: unavailable ({exc})")
+
     procs = process_running(["Codex.exe", "ChatGPT.exe", "codex.exe"])
     print(f"[{'OK' if procs else 'WARN'}] processes: "
           f"{', '.join(procs) if procs else 'none found'}")

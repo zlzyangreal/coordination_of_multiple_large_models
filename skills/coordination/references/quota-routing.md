@@ -170,3 +170,5 @@ backlog is.
 | 44% left, 40 min | S (burn) | Run the queued adversarial pass now; it expires with the window |
 | 14% left, 3 h | C | Vision only; schedule text work after the reset at the printed time |
 | 62% left but weekly 20% | B (weekly) | Weekly cap wins; batch, no extra passes |
+
+> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

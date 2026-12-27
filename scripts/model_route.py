@@ -27,8 +27,9 @@ import sys
 import model_config as cfg_mod
 import model_registry as registry
 
-PROTECTED = {"lead": "dsh", "mechanical": "dsh", "review": "codex", "vision": "codex"}
-ROLE_NAMES = ("lead", "plan", "produce", "review", "vision", "mechanical")
+PROTECTED = {"lead": "dsh", "mechanical": "dsh", "plan": "codex", "review": "codex", "produce": "gemini", "vision": "gemini", "plan-review": "gemini"}
+ROLE_NAMES = cfg_mod.ROLE_NAMES
+ROLE_LANES = cfg_mod.ROLE_LANES
 
 #: Planning is a different job from dispatching: the planner must understand the
 #: requirement, research the field, compare open source, design the architecture,
@@ -176,11 +177,15 @@ def catalog(cfg, state, project="."):
     team = cfg_mod.load_team(project)
     members = set((team or {}).get("added") or {}) if team else None
 
-    for lane in ("codex", "dsh"):
+    for lane in ("codex", "dsh", "gemini"):
         lane_cfg = lanes.get(lane) or {}
         enabled = lane_cfg.get("enabled") is not False
+        efforts = lane_cfg.get("efforts") if isinstance(lane_cfg.get("efforts"), dict) else {}
         for slug in lane_cfg.get("models") or ["auto"]:
             slug = _text(slug) or "auto"
+            effort = efforts.get(slug) or lane_cfg.get("effort")
+            if lane == "gemini" and slug == "auto":
+                effort = effort or "medium"
             entry = {
                 "id": f"{lane}:{slug}",
                 "lane": lane,
@@ -192,19 +197,20 @@ def catalog(cfg, state, project="."):
                 "label": ("codex default (from ~/.codex/config.toml)"
                           if lane == "codex" and slug == "auto"
                           else "lead session (dsh)" if lane == "dsh" and slug == "auto"
+                          else "Gemini 4 Hydrogen Medium (auto)" if lane == "gemini" and slug == "auto"
                           else slug),
                 "format": "cli",
-                "effort": lane_cfg.get("effort"),
+                "effort": effort,
                 "source": "default" if slug == "auto" else "config",
                 "configured": enabled,
                 "usable": enabled,
                 "reason": None if enabled else f"lane {lane!r} is disabled",
                 "inTeam": True,
                 "capabilities": {
-                    "vision": lane == "codex",
+                    "vision": lane in ("codex", "gemini"),
                     "reasoning": True,
-                    "contextWindow": 400000 if lane == "codex" else 131072,
-                    "maxOutput": 128000 if lane == "codex" else 32768,
+                    "contextWindow": 1000000 if lane == "gemini" else (400000 if lane == "codex" else 131072),
+                    "maxOutput": 65536 if lane == "gemini" else (128000 if lane == "codex" else 32768),
                 },
             }
             entry["planning"] = planning_scores(entry, cfg)
@@ -261,7 +267,7 @@ def catalog(cfg, state, project="."):
             # The protected bit is inferred from the model/provider only. A family
             # override may relabel a row for independence analysis, but it must not
             # be able to make an HTTP GPT/DeepSeek call look unprotected.
-            protected_family = inferred["family"] in ("openai", "deepseek")
+            protected_family = inferred["family"] in ("openai", "deepseek", "google")
             family, family_known, family_source = (inferred["family"], inferred["known"],
                                                    inferred["source"])
             if isinstance(override.get("family"), str) and override["family"].strip():
@@ -272,11 +278,11 @@ def catalog(cfg, state, project="."):
             if reason is None and not in_team:
                 reason = ("not in this task's team; run `models.py team scan` and approve "
                           "it with `models.py team add <id>` (or `team decline <id>`)")
-            if reason is None and protected_family and not allow_protected:
-                reason = (f"protected family {inferred['family']!r}: use the "
-                          f"{'codex' if inferred['family'] == 'openai' else 'dsh'} lane, "
-                          f"or set `allowProtectedFamily: true` on {pid} to call it over "
-                          f"HTTP deliberately")
+            if reason is None and protected_family:
+                lane_name = {"openai": "codex", "deepseek": "dsh", "google": "gemini"}.get(
+                    inferred["family"], "protected")
+                reason = (f"protected family {inferred['family']!r}: only the {lane_name} "
+                          f"lane may be called (no HTTP second path)")
             if reason is None:
                 left = cfg_mod.cooling(state, pid, model_id)
                 if left:
@@ -308,7 +314,7 @@ def catalog(cfg, state, project="."):
                 "credentialSource": key_source,
                 "category": record.get("category"),
                 "local": bool(record.get("local")),
-                "allowProtectedFamily": allow_protected,
+                "allowProtectedFamily": False,
             }
             entry["planningSource"] = entry["planning"]["source"]
             entries.append(entry)
@@ -409,6 +415,17 @@ def quota_snapshot(cfg, state, project, read=True, force=False):
     return data
 
 
+def _lane_default(cfg, lane):
+    if lane == "codex":
+        return _codex_default(cfg)
+    if lane == "dsh":
+        return _dsh_default(cfg)
+    if lane == "gemini":
+        models = ((cfg.get("lanes") or {}).get("gemini") or {}).get("models") or ["auto"]
+        return "gemini:auto" if "auto" in models else f"gemini:{models[0]}"
+    return None
+
+
 def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project=".",
           read_quota=True, force_quota=False, max_fallback=None,
           allow_unknown_family=False):
@@ -426,10 +443,10 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
         entries = catalog(cfg, state, project)
         dsh = [entry for entry in entries if entry["lane"] == "dsh" and entry.get("usable")]
         if pin and not _text(pin).startswith("dsh:"):
-            raise RouteError(f"the lead is always the dsh session; {pin!r} is not a "
+            raise RouteError(f"policy_denied: the lead is always the dsh session; {pin!r} is not a "
                              f"valid lead model")
         if not dsh:
-            raise RouteError("the lead is always the dsh session, but lanes.dsh is "
+            raise RouteError("policy_denied: the lead is always the dsh session, but lanes.dsh is "
                              "disabled or empty; enable it instead of substituting a model")
         return {
             "role": role,
@@ -442,12 +459,9 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
             "quota": {},
         }
     if role == "plan":
-        # Planning is scored, not budgeted: reading the codex pool here would only
-        # add a subprocess and a state write to a decision quota does not affect.
         read_quota = False
     needs = dict(needs or {})
     notes = []
-    entries = catalog(cfg, state, project)
     defaults = cfg.get("defaults") or {}
     limit = int(max_fallback if max_fallback is not None
                 else defaults.get("maxFallback") or 3)
@@ -463,21 +477,40 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
     else:
         preferred = None
 
-    if role == "produce" and preferred is None:
-        # The quota tier decides who produces, exactly as quota-routing.md says:
-        # surplus/normal means GPT produces; conserve and below means the lead does.
-        if tier in ("S", "A") and _lane_enabled(cfg, "codex"):
-            preferred = _codex_default(cfg)
-            notes.append(f"tier {tier}: codex produces; the lead integrates")
-        else:
-            preferred = _dsh_default(cfg)
-            notes.append(f"tier {tier or 'U'}: the lead produces"
-                         + ("; text review waits for a reset" if tier in ("C", "R")
-                            else ""))
+    entries = catalog(cfg, state, project)
+
+    def lane_after_policy(candidate):
+        """Lane of an id from the catalog; fall back to an explicit prefix.
+
+        HTTP ids have no ``lane:`` prefix (``provider/model``), so string parsing
+        alone would let a configured HTTP model bypass a fixed-role lane policy.
+        """
+        entry = find(entries, _text(candidate))
+        if entry is not None:
+            return entry.get("lane")
+        value = _text(candidate)
+        return value.split(":", 1)[0] if ":" in value else None
+
+    allowed_lanes = ROLE_LANES.get(role)
+    if allowed_lanes:
+        if pin:
+            pin_lane = lane_after_policy(pin)
+            if pin_lane not in allowed_lanes:
+                raise RouteError(f"policy_denied: role {role!r} is restricted to lane(s) "
+                                 f"{', '.join(allowed_lanes)}; {pin!r} is not allowed")
+        if preferred and allowed_lanes:
+            pref_lane = lane_after_policy(preferred)
+            if pref_lane not in allowed_lanes:
+                raise RouteError(f"policy_denied: role {role!r} is restricted to lane(s) "
+                                 f"{', '.join(allowed_lanes)}; configured {preferred!r} is not allowed")
+        if not preferred or preferred == "auto":
+            preferred = _lane_default(cfg, allowed_lanes[0])
+            notes.append(f"role {role!r}: production/supervision lane is {allowed_lanes[0]}")
     if preferred is None:
         lane = PROTECTED.get(role)
-        preferred = _codex_default(cfg) if lane == "codex" else \
-            _dsh_default(cfg) if lane == "dsh" else None
+        preferred = _lane_default(cfg, lane)
+        if preferred is None and lane:
+            raise RouteError(f"protected lane {lane!r} is not configured for role {role!r}")
 
     if role == "vision":
         needs["vision"] = True
@@ -485,7 +518,7 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
     kept, dropped = usable_entries(entries, needs)
     excluded = list(dropped)
 
-    if role == "review":
+    if role in ("review", "plan-review"):
         # A review is the one gate that cannot be "best effort": an untested HTTP
         # provider may advertise a model that fails on contact, so it is not a
         # review default until `models.py test` or a successful call says so.
@@ -500,7 +533,7 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
     # Independence cannot be asserted for an unknown family. A conservative
     # router excludes those rows from `review` rather than letting a GPT row
     # behind an aggregator pose as an independent reviewer.
-    if role == "review" and not allow_unknown_family:
+    if role in ("review", "plan-review") and not allow_unknown_family:
         unknown = [entry for entry in kept if entry.get("familyKnown") is False]
         for entry in unknown:
             excluded.append((entry["id"], "family unknown, so independence cannot be "
@@ -517,6 +550,17 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
             excluded.append((entry["id"], "same family as the producer "
                                           f"({entry['family']}); not an independent review"))
         kept = [entry for entry in kept if family_ok(entry)]
+
+    # A fixed-role policy governs the whole candidate list, not just the pin.
+    # Without this, excluding the only allowed lane (for example GPT as a
+    # same-family reviewer) would silently promote the lead session into review.
+    if role in ROLE_LANES:
+        allowed = set(ROLE_LANES.get(role) or ())
+        off_lane = [entry for entry in kept if entry["lane"] not in allowed]
+        for entry in off_lane:
+            excluded.append((entry["id"], f"role {role!r} is restricted to lane(s) "
+                                          f"{', '.join(sorted(allowed))}"))
+        kept = [entry for entry in kept if entry["lane"] in allowed]
 
     if pin:
         target = _text(pin)
@@ -565,25 +609,25 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
             notes.append(f"primary follows the configured model {preferred}")
 
     if role == "plan" and not pin:
-        # Planning is scored, not inherited: reasoning, design, agentic and coding
-        # decide the planner. An explicit role model still wins (it is the user's
-        # decision), but nothing else is reordered by lane or quota here.
         chosen = find(entries, preferred) if preferred else None
+        allowed = set(ROLE_LANES.get("plan") or ())
         if chosen is not None and chosen.get("usable") and chosen in kept:
-            ordered = [chosen] + sorted(
+            ordered = [chosen] + [entry for entry in sorted(
                 [entry for entry in kept if entry["id"] != chosen["id"]],
                 key=lambda entry: (-entry["planning"]["weighted"],
                                    -_health_rank(state, entry),
                                    _preference(cfg, entry), entry["id"]))
+                if entry["lane"] in allowed]
             notes.append(f"planner follows the configured model {preferred}")
         else:
-            ordered = sorted(
+            ordered = [entry for entry in sorted(
                 kept,
                 key=lambda entry: (-entry["planning"]["weighted"],
                                    -_health_rank(state, entry),
                                    _preference(cfg, entry), entry["id"]))
+                if entry["lane"] in allowed]
             if ordered:
-                notes.append("planner chosen by reasoning/design/agentic/coding scores")
+                notes.append("planner chosen by lane policy (codex) and scores")
         if not ordered:
             detail = "; ".join(f"{mid}: {why}" for mid, why in excluded[:8]) or \
                 "no providers configured"
@@ -662,6 +706,9 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
             notes.append("dsh:auto dropped from the fallback: a script cannot call the "
                          "lead session")
         fallback = callable_fallback
+    if role in ROLE_LANES:
+        allowed = set(ROLE_LANES.get(role) or ())
+        fallback = [entry for entry in fallback if entry.get("lane") in allowed]
     if primary.get("lane") != protected_lane and protected_lane and not pin:
         notes.append(f"protected lane {protected_lane!r} is unavailable for this role; "
                      f"the fallback is recorded in the call log")

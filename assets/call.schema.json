@@ -5,140 +5,501 @@
   "type": "object",
   "additionalProperties": true,
   "required": [
-    "request_id", "status", "started_at", "finished_at", "duration_s",
-    "cwd", "model", "effort", "sandbox", "ephemeral",
-    "thread_id", "rollout_path", "events_path",
-    "quota_before", "quota_after"
+    "request_id",
+    "status",
+    "started_at",
+    "finished_at",
+    "duration_s",
+    "cwd",
+    "model",
+    "effort",
+    "sandbox",
+    "ephemeral",
+    "thread_id",
+    "rollout_path",
+    "events_path",
+    "quota_before",
+    "quota_after"
   ],
   "properties": {
-    "request_id": {"type": "string"},
+    "request_id": {
+      "type": "string"
+    },
     "protocol_version": {
-      "enum": [2],
+      "enum": [
+        2
+      ],
       "description": "v2.2 records carry 2; a missing value is legacy v2.1 evidence"
     },
     "role": {
-      "enum": ["plan", "produce", "review", "plan-review", "probe"],
+      "enum": [
+        "plan",
+        "produce",
+        "review",
+        "plan-review",
+        "probe"
+      ],
       "description": "Semantic call role; probe is text-only and never counted as production"
     },
-    "role_source": {"enum": ["explicit", "inferred", "forced"]},
-    "milestone": {"type": ["string", "null"]},
-    "work_package": {"type": ["string", "null"]},
-    "produce_artifact": {"type": ["string", "null"]},
-    "produce_artifact_hash": {"type": ["string", "null"]},
-    "routing_tier": {"type": ["string", "null"]},
-    "tier_source": {"type": ["string", "null"]},
-    "envelope_path": {"type": ["string", "null"]},
-    "envelope_sha256": {"type": ["string", "null"]},
-    "artifact": {"type": ["string", "null"]},
-    "artifact_sha256": {"type": ["string", "null"]},
-    "result_sha256": {"type": ["string", "null"]},
+    "role_source": {
+      "enum": [
+        "explicit",
+        "inferred",
+        "forced"
+      ]
+    },
+    "milestone": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "work_package": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "produce_artifact": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "produce_artifact_hash": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "routing_tier": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tier_source": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "envelope_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "envelope_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifact": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifact_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "result_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "budget": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Review preflight result (prior calls/minutes, why-unclosed, budget change)"
     },
     "workspace": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Absolute root, drive, volume and git HEAD at call time"
     },
-    "status": {"enum": ["ok", "failed", "timeout", "incomplete", "schema-invalid"]},
+    "status": {
+      "enum": [
+        "ok",
+        "failed",
+        "timeout",
+        "incomplete",
+        "schema-invalid"
+      ]
+    },
     "ephemeral": {
       "type": "boolean",
       "description": "true only for --probe; an ephemeral production call is a defect"
     },
-    "started_at": {"type": "string", "format": "date-time"},
-    "finished_at": {"type": "string", "format": "date-time"},
-    "duration_s": {"type": "number"},
-    "cwd": {"type": "string"},
-    "model": {"type": "string"},
-    "effort": {"type": "string"},
-    "sandbox": {"enum": ["read-only", "workspace-write", "danger-full-access"]},
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_s": {
+      "type": "number"
+    },
+    "cwd": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "effort": {
+      "type": "string"
+    },
+    "sandbox": {
+      "enum": [
+        "read-only",
+        "workspace-write",
+        "danger-full-access"
+      ]
+    },
     "codex": {
       "type": "object",
       "properties": {
-        "path": {"type": "string"},
-        "version": {"type": ["string", "null"]}
+        "path": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "thread_id": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Codex conversation id; null only if the process died before emitting thread.started"
     },
     "rollout_path": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Session file under ~/.codex/sessions; null for an ephemeral call"
     },
-    "events_path": {"type": "string"},
-    "output_path": {"type": ["string", "null"]},
-    "result_path": {"type": ["string", "null"]},
-    "schema_path": {"type": ["string", "null"]},
+    "events_path": {
+      "type": "string"
+    },
+    "output_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "result_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "codex_schema_path": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Strict derivative actually passed to codex --output-schema"
     },
-    "schema_valid": {"type": ["boolean", "null"]},
-    "schema_errors": {"type": "array", "items": {"type": "string"}},
+    "schema_valid": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "schema_errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "contract": {
       "type": "object",
       "description": "Which contract this call ran under (session pin vs repository)",
       "properties": {
-        "pinned": {"type": ["string", "null"]},
-        "pinned_at": {"type": ["string", "null"]},
-        "current": {"type": ["string", "null"]},
-        "current_mtime": {"type": ["string", "null"]},
-        "drift": {"type": "boolean"}
+        "pinned": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_mtime": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drift": {
+          "type": "boolean"
+        }
       }
     },
-    "exit_code": {"type": ["integer", "null"]},
+    "exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "usage": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "properties": {
-        "input_tokens": {"type": "integer"},
-        "cached_input_tokens": {"type": "integer"},
-        "output_tokens": {"type": "integer"},
-        "reasoning_output_tokens": {"type": "integer"}
+        "input_tokens": {
+          "type": "integer"
+        },
+        "cached_input_tokens": {
+          "type": "integer"
+        },
+        "output_tokens": {
+          "type": "integer"
+        },
+        "reasoning_output_tokens": {
+          "type": "integer"
+        }
       }
     },
-    "final_message": {"type": ["string", "null"]},
-    "quota_before": {"$ref": "#/definitions/quota"},
-    "quota_after": {"$ref": "#/definitions/quota"},
+    "final_message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "quota_before": {
+      "$ref": "#/definitions/quota"
+    },
+    "quota_after": {
+      "$ref": "#/definitions/quota"
+    },
     "quota_delta_pts": {
-      "type": ["number", "null"],
+      "type": [
+        "number",
+        "null"
+      ],
       "description": "used_percent after minus before; null when either side is unknown"
     },
     "quota_ledger": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Path of the ledger row appended for this call; null when --no-ledger"
     },
     "turn_cleanup": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Present when a failed/timeout turn was closed as interrupted",
       "properties": {
-        "thread_id": {"type": "string"},
-        "reaped": {"type": "boolean"},
-        "rows": {"type": "integer"},
-        "backup": {"type": ["string", "null"]},
-        "turns": {"type": "array", "items": {"type": "string"}},
-        "reason": {"type": "string"},
-        "error": {"type": "string"}
+        "thread_id": {
+          "type": "string"
+        },
+        "reaped": {
+          "type": "boolean"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "backup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
       }
     },
-    "stderr_tail": {"type": "array", "items": {"type": "string"}}
+    "stderr_tail": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "lane": {
+      "type": "string",
+      "description": "codex | dsh | gemini | http"
+    },
+    "produce_request_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "binding_nonce": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runner_binding_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runner_binding_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "antigravity": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Gemini local Antigravity runtime metadata (no token)"
+    },
+    "conversation_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "transcript_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "transcript_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "resolved_model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "requested_model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
   },
   "definitions": {
     "quota": {
       "type": "object",
-      "required": ["source"],
+      "required": [
+        "source"
+      ],
       "properties": {
-        "source": {"enum": ["app-server", "session-log", "manual", "unavailable", "error"]},
-        "used": {"type": ["number", "null"]},
-        "remaining": {"type": ["number", "null"]},
-        "hours_left": {"type": ["number", "null"]},
-        "weekly_used": {"type": ["number", "null"]},
-        "weekly_remaining": {"type": ["number", "null"]},
-        "reset_local": {"type": ["string", "null"]},
-        "plan_type": {"type": ["string", "null"]},
-        "stale": {"type": "boolean"},
-        "tier": {"enum": ["S", "A", "B", "C", "R", "U"]}
+        "source": {
+          "enum": [
+            "app-server",
+            "session-log",
+            "manual",
+            "unavailable",
+            "error"
+          ]
+        },
+        "used": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "remaining": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "hours_left": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weekly_used": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "weekly_remaining": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "reset_local": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "tier": {
+          "enum": [
+            "S",
+            "A",
+            "B",
+            "C",
+            "R",
+            "U"
+          ]
+        }
       }
     }
   }

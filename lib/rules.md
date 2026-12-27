@@ -1,4 +1,4 @@
-# Multi-model coordination contract (v3.0.0)
+# Multi-model coordination contract (v3.4.0)
 
 Read this before acting. Then call `coordination({action:"contract"})`; until then the host denies every other tool call.
 
@@ -22,7 +22,7 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 10. **Pin the contract and the root.** `scripts/session.py pin` at session start records the version, absolute workspace root, drive, volume id and git HEAD. Compare each turn, log drift, never switch mid-session. A pin from another root/disk, or a legacy pin without identity, blocks work until re-pinned. Read only the pinned root's `_work`; never scan or merge a same-named directory on another disk. Delivery states "pinned vX (drive), repository vY".
 
-11. **Quota before routing.** Read the 5 h pool (`scripts/quota.py`, live source) before choosing who produces; allocation follows remaining % **and** hours-to-reset, never a fixed split. An expired sample is "unknown", not 100%. Hold 8–12% for the visual gate when the artifact has one.
+11. **Quota before routing.** Read the 5 h pool before choosing GPT's work; it governs GPT planning and review allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the visual gate when the artifact has one.
 
 12. **Network before waiting.** TCP/proxy/short-call triage; report to the user instead of idling 20 minutes. Set `HTTPS_PROXY`/`HTTP_PROXY` for child processes when the host uses Clash: without it codex may retry WebSockets for minutes before falling back to HTTPS.
 
@@ -34,13 +34,13 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 16. **Delete temp files** (logs, intermediate builds, exports) when a stage ends.
 
-17. **Two protected call paths, one semantic role each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session. `lead` and `mechanical` are fixed to `dsh:auto` — `use`, config and pins cannot switch them to codex/HTTP; a disabled dsh lane fails instead of substituting a model. Every runner call declares `plan|produce|review|plan-review|probe` (inferred if omitted); `probe` is text-only. `models.py` delegates the first and refuses the second. A GPT/DeepSeek model reached over HTTP needs `allowProtectedFamily: true` — an explicit second path, never a silent replacement.
+17. **Three protected call paths, one lane each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead` and `mechanical` are fixed to `dsh:*`, `plan` and `review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`; `plan-review` is dynamically independent. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute.
 
 18. **Credentials never leave the store.** `models.py key set` writes a 0600 file (ACL-hardened on Windows); status output is `hasKey` + `…last4`; provider errors are redacted before print/log; a read-only view (`list`/`route`/`doctor`) never executes a configured credential command.
 
 19. **Pin and independence are exact.** A `--pin` that is unusable fails routing instead of substituting another model. A review must be a different family from its producer; a family that cannot be established is not an independent reviewer, and a plan review has no override for it — declare `overrides.<model>.family`.
 
-20. **Team changes need a yes.** At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). A declined channel is not used for that task; the protected lanes and already-approved agents remain. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently.
+20. **Team changes need a yes.** At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). The protected lanes `dsh`/`codex`/`gemini` and the fixed role policy are never team members and are not affected by team approval. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently.
 
 21. **Planning ≠ dispatching.** The planner owns the executable plan; the lead/dispatcher owns the task board and assignments. Pick the planner by its **Reasoning / Design / Agentic / Coding** scores (`route --role plan`, config `overrides.<model>.scores`), never by quota tier or habit. The planner must independently understand the requirement, research the repo and comparable open source, compare trade-offs, design the architecture, choose the stack, and state milestones, acceptance and risks. It does not assign work to models and never signs off its own plan; the plan passes the independent review gate (different family) before dispatch.
 
@@ -50,7 +50,7 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 24. **A reviewer must see behaviour.** The lead records tests with `scripts/test_evidence.py record -- <command>`; `build_envelope.py --test-evidence` embeds the record and adds each log as a review unit. When evidence exists, `validate_result.py` requires `test_refs` with the log hash and a verbatim excerpt that is present in the log but absent from the envelope summary. A review with no evidence is static-only and must say so.
 
-25. **GPT produces at S/A.** A produce unit names a work package from the reviewed plan's work-package table, produces an artifact whose path matches that row's `output` and whose hash is recorded, and has an adoption event. `review_budget.py deliver` blocks an S/A delivery with no such unit unless a stored user approval is recorded; B/C/R/U are exempt; `probe` never counts.
+25. **GPT produces at S/A.** Production evidence is exact. Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT is not the default producer.
 
 26. **Facts are versioned.** The facts pack carries `facts_version`, `facts_hash`, `frozen_at`. `facts_pack.py freeze|bump|check` is the only writer; a stale or unversioned pack cannot build an envelope; the runner rehashes before launch and the validator after; the result echoes `facts_version`. Any scope or budget change bumps the version and appends a version-log row.
 
@@ -81,4 +81,3 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 39. **Lock the version; activate only after the user verifies.** The running package is authoritative. A new version is staged in a separate verification profile; the plugin reports `pending_verification` when the running version or package digest differs from the last user-verified values, injects no contract and executes no controlled action until the user runs the checks and explicitly activates it. First install is pending too. The plugin never updates, downgrades or hot-swaps itself, and true side-by-side execution in one profile is not claimed.
 
 40. **Load the rules before any controlled action.** When the switch is ON, the host injects the forty-rule contract and the session must acknowledge it before any tool call except `coordination status`; an invalid or missing contract keeps a deny guard, is logged at I0 and fails closed. Enforcement must not depend on the agent choosing to read `SKILL.md`, and the denial must name the required acknowledgement.
-

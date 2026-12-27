@@ -30,3 +30,8 @@
 - 强制：系统提示注入、`coordination` 工具/守卫、人类安装/验证路由、Python 门禁调用、日志写入。
 - 不强制：插件之外直接调用的宿主工具、直接 shell/网络、其他插件私有路径、模型自身推理。
 - 不宣称宿主级全局拦截、OS 级沙箱或官方认证；`HC-8` 是验证后激活门，不是同 Profile 双版本并行。
+
+
+## v3.4.0
+
+Three protected lanes: `codex:*` (GPT supervisor/planner via `run_gpt.py`), `dsh:*` (DeepSeek supervisor + production host session), `gemini:*` (local Antigravity production via `run_gemini.py`). `plan-review` is dynamically independent. Gemini defaults to `gemini:auto` with effort-based resolution; GPT defaults to `gpt-6.2-sol` with `gpt-6.3-astra` escalation. HTTP rows of openai/deepseek/google are always unusable.

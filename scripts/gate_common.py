@@ -442,6 +442,9 @@ def family_of(model_id, project=".", entries=None):
     if model_id.startswith("dsh:") and registry:
         return {"id": model_id, "family": registry.family("dsh"), "known": True,
                 "source": "lane"}
+    if model_id.startswith("gemini:") and registry:
+        return {"id": model_id, "family": registry.family("gemini"), "known": True,
+                "source": "lane"}
     if "/" not in model_id and ":" not in model_id and registry:
         # A bare slug in a runner record is the codex lane (run_gpt is its only writer).
         return {"id": model_id, "family": registry.family("codex"), "known": True,

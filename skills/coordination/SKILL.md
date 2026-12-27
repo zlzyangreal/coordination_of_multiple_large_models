@@ -2,8 +2,8 @@
 name: coordination_of_multiple_large_models
 description: Orchestrate two or more LLMs on one deliverable, across code, documents and data — capability check, model verification, quota-tiered routing, per-project multi-provider access (free/keyless, API key, custom base URL, local server, account-token import), task contract, request/result envelopes, zero-write review calls, schema-enforced review gate, plan-review gate, review-call budget, test evidence in the envelope, delivery gate, release/documentation checks, failure handling, stable-version-drives-candidate self-bootstrap with dual workspaces, baseline comparison and gated promotion/rollback, and human-governed decision authority (mandate, idea intake, L1/L2/L3 decisions, scoped grants, execution guards, decision records). It is also a DSH-native bundle with one default-OFF global switch, a host-injected forty-rule contract that must be acknowledged before any tool call, a version lock with user-verified activation, declaration-driven optional extensions (install disabled, activate separately), and local-only I0–I3 logs. Use for multi-model routing, adding or switching model providers, GPT/Codex reviews, plan-first production, subagent handoffs, adopting review findings, model outages or proxy issues, workspace migration, releases, self-bootstrap iteration, promotion or rollback, human approval/authorization boundaries, decision records, DSH plugin installation/enable/disable/configuration, global switch, rule-first contract, version lock, optional extensions, one-click install and local log triage. 触发词：多模型协作、模型分工、模型路由、模型接入、模型团队、入队审批、方案设计、架构设计、技术选型、计划与分发分离、模型切换、免费模型、API Key、自定义 API 地址、Ollama、本地模型、额度分档、GPT 额度利用率、GPT 评审、codex 评审、子代理协作、评审结论采纳、模型卡顿、codex 超时、代理问题、协作复盘、方案评审门、评审轮次预算、测试证据、工作区身份、发版一致性检查、自举迭代、稳定版、候选版、双工作区、版本晋升、回退演练、决策权、人类治理、授权范围、审批拦截、L1/L2/L3、任务预授权、决策记录、思路评估、DSH 插件、插件安装、插件启停、总开关、规则先行、契约确认、版本锁定、验证后激活、可选扩展、一键安装、本地日志、I0-I3。
 metadata:
-  version: 3.0.0
-  updated: 2026-11-09
+  version: 3.4.0
+  updated: 2026-12-27
 allowed-tools: Read, Write, Edit, Bash
 ---
 
@@ -13,12 +13,20 @@ Two or more models, one deliverable. Decide who does what, how artifacts are han
 
 ## When to use
 
+While the switch is ON, **every** task runs the workflow — pin, board, plan gate, independent
+review, delivery gate — including work a single agent could do alone. Task size is not a criterion;
+"it looked small" is exactly how 3.3.0 reached a marketplace with a stale pin and no reviewer.
+
 - 2+ models, or lead + subagents, produce one artifact.
 - An artifact is sent to another model for review and its findings will be adopted.
 - Reconnects, timeouts, proxy errors, or reviews that no longer match the file.
 - Work spanning sessions or days.
+- Single-agent work that still changes a version, a release, a published artifact or a gate.
 
-Skip for single-model, single-file, one-shot work — but still run `scripts/check_env.py`.
+The only exemption is the user's, declared explicitly and recorded (`authority.py decide` at L1/L2,
+with `--approval-ref` pointing at their words). An exemption is never inferred from task size, and
+it survives only until the next mandate version. While the switch is OFF the plugin is not in force
+and only `scripts/check_env.py` still runs.
 
 ## Non-negotiables
 
@@ -32,21 +40,21 @@ Skip for single-model, single-file, one-shot work — but still run `scripts/che
 8. **Version is hash + mtime.** Reviewer must echo `artifact_mtime`; a mismatch means wrong version, discard the round.
 9. **Persist every call.** Production, review and plan calls go through `scripts/run_gpt.py`, without `--ephemeral`. An ephemeral call writes no rollout, blinds the quota reader and leaves nothing to audit; `--probe` is connectivity only.
 10. **Pin the contract and the root.** `scripts/session.py pin` at session start records the version, absolute workspace root, drive, volume id and git HEAD. Compare each turn, log drift, never switch mid-session. A pin from another root/disk, or a legacy pin without identity, blocks work until re-pinned. Read only the pinned root's `_work`; never scan or merge a same-named directory on another disk. Delivery states "pinned vX (drive), repository vY".
-11. **Quota before routing.** Read the 5 h pool (`scripts/quota.py`, live source) before choosing who produces; allocation follows remaining % **and** hours-to-reset, never a fixed split. An expired sample is "unknown", not 100%. Hold 8–12% for the visual gate when the artifact has one.
+11. **Quota before routing.** Read the 5 h pool before choosing GPT's work; it governs GPT planning and review allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the visual gate when the artifact has one.
 12. **Network before waiting.** TCP/proxy/short-call triage; report to the user instead of idling 20 minutes. Set `HTTPS_PROXY`/`HTTP_PROXY` for child processes when the host uses Clash: without it codex may retry WebSockets for minutes before falling back to HTTPS.
 13. **Resolve executables at runtime;** never hardcode a versioned `bin/<hash>/` path.
 14. **Stay in force.** Every turn starts with the status line (`session.py status`). If the skill stops being applied, say so in that turn, re-read, and redo the skipped gate — silent degradation is a defect.
 15. **Stop lines:** ≤3 formatting/restructure passes; ≤2 silent retries of the same operation; ≤2 review rounds per milestone (`budgets.review_calls`). A third round needs `--why-unclosed`; exceeding the budget needs `--budget-change` or `review_budget.py raise`; every override goes to `_work/gates/events.jsonl`.
 16. **Delete temp files** (logs, intermediate builds, exports) when a stage ends.
-17. **Two protected call paths, one semantic role each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session. `lead` and `mechanical` are fixed to `dsh:auto` — `use`, config and pins cannot switch them to codex/HTTP; a disabled dsh lane fails instead of substituting a model. Every runner call declares `plan|produce|review|plan-review|probe` (inferred if omitted); `probe` is text-only. `models.py` delegates the first and refuses the second. A GPT/DeepSeek model reached over HTTP needs `allowProtectedFamily: true` — an explicit second path, never a silent replacement.
+17. **Three protected call paths, one lane each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead` and `mechanical` are fixed to `dsh:*`, `plan` and `review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`; `plan-review` is dynamically independent. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute.
 18. **Credentials never leave the store.** `models.py key set` writes a 0600 file (ACL-hardened on Windows); status output is `hasKey` + `…last4`; provider errors are redacted before print/log; a read-only view (`list`/`route`/`doctor`) never executes a configured credential command.
 19. **Pin and independence are exact.** A `--pin` that is unusable fails routing instead of substituting another model. A review must be a different family from its producer; a family that cannot be established is not an independent reviewer, and a plan review has no override for it — declare `overrides.<model>.family`.
-20. **Team changes need a yes.** At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). A declined channel is not used for that task; the protected lanes and already-approved agents remain. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently.
+20. **Team changes need a yes.** At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). The protected lanes `dsh`/`codex`/`gemini` and the fixed role policy are never team members and are not affected by team approval. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently.
 21. **Planning ≠ dispatching.** The planner owns the executable plan; the lead/dispatcher owns the task board and assignments. Pick the planner by its **Reasoning / Design / Agentic / Coding** scores (`route --role plan`, config `overrides.<model>.scores`), never by quota tier or habit. The planner must independently understand the requirement, research the repo and comparable open source, compare trade-offs, design the architecture, choose the stack, and state milestones, acceptance and risks. It does not assign work to models and never signs off its own plan; the plan passes the independent review gate (different family) before dispatch.
 22. **Plan first, and gate it.** `scripts/plan_gate.py check` binds the current plan hash/mtime, its envelope, its result and its call record, then compares the reviewer's family with the planner's (or the lead's, for a lead-authored plan). **Every** `models.py call` with no explicit role is inferred as `produce` and runs this gate on every lane before credentials or network; `run_gpt.py --role produce` runs it too. No production waiver. Exit codes: 3 no review, 4 stale/mixed evidence, 5 an open high/medium finding, 6 not independent. A plan changes only by re-review.
 23. **Review budget is a budget, not a habit.** Defaults: 2 review calls and 30 minutes per milestone. The third call requires `--why-unclosed`; exceeding the call budget requires a one-off `--budget-change` or `review_budget.py raise --to N --reason ...`, which bumps the facts pack. Overtime requires a `note-minutes` row. Reservations are atomic (`_work/calls/pending/`), a request id can be used once, and the single decision log is `_work/gates/events.jsonl`.
 24. **A reviewer must see behaviour.** The lead records tests with `scripts/test_evidence.py record -- <command>`; `build_envelope.py --test-evidence` embeds the record and adds each log as a review unit. When evidence exists, `validate_result.py` requires `test_refs` with the log hash and a verbatim excerpt that is present in the log but absent from the envelope summary. A review with no evidence is static-only and must say so.
-25. **GPT produces at S/A.** A produce unit names a work package from the reviewed plan's work-package table, produces an artifact whose path matches that row's `output` and whose hash is recorded, and has an adoption event. `review_budget.py deliver` blocks an S/A delivery with no such unit unless a stored user approval is recorded; B/C/R/U are exempt; `probe` never counts.
+25. **GPT produces at S/A.** Production evidence is exact. Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT is not the default producer.
 26. **Facts are versioned.** The facts pack carries `facts_version`, `facts_hash`, `frozen_at`. `facts_pack.py freeze|bump|check` is the only writer; a stale or unversioned pack cannot build an envelope; the runner rehashes before launch and the validator after; the result echoes `facts_version`. Any scope or budget change bumps the version and appends a version-log row.
 27. **Stable drives candidate.** The released tag V(N) is the execution end; V(N+1) is developed in an independent git worktree created by `iteration.py init`. Never grow the next version by editing the stable tree in place, and never let a candidate release decide by itself that it is stable. One iteration has one manifest (`_work/iteration/iteration.json`) recording the stable tag/commit, capability list, config and tool snapshot.
 28. **Two identities, two roots.** `session.py pin` records the orchestrator (`stable`) and the target (`candidate`) roots/commits; envelopes, evidence and call records name their workspace and commit. Candidate writes only its own root; stable `_work` is read-only to it. Overlap, wrong branch, stale identity or a candidate path that is not a worktree of the same repository stops the work (exit 3) — never repair silently.
@@ -65,6 +73,10 @@ Skip for single-model, single-file, one-shot work — but still run `scripts/che
 
 ## Workflow
 
+No board, no task: step 0 also registers the task (`orchestration.py init`) and its nodes. The board
+is the only record of who owns a node, which review covered it and which commit was delivered; a
+delivery or publish without one has no receipt chain and is refused by the gates below.
+
 | # | Step | Gate | Read |
 |---|---|---|---|
 | 0 | Pin identity, environment, quota, team scan + approval; for a next-version goal also `iteration.py init` (stable tag → candidate worktree) | no pin / identity mismatch / no green / no team decision / overlapping roots, no routing | [references/environment.md](references/environment.md) → [references/model-access.md](references/model-access.md) → [references/iteration-bootstrap.md](references/iteration-bootstrap.md) |
@@ -80,10 +92,10 @@ Skip for single-model, single-file, one-shot work — but still run `scripts/che
 ## Session
 
 ```
-SKILL v3.0.0 (pinned 22:54, D:) | quota 5h 78% / week 96% | 阶段：评审
+SKILL v3.0.4 (pinned 22:54, D:) | quota 5h 78% / week 96% | 阶段：评审
 iteration: stable v2.4.0 @f26cdda -> candidate v3.0.0 @<commit> (development)
 governance: enforce v4 | open L1 1 / L2 0 | grants 2 | checkpoint: review
-plugin: switch ON (verified 3.0.0) | contract loaded | extensions 0/1 | logs I0 0 / I1 1
+plugin: switch ON (verified 3.0.4) | contract loaded | extensions 0/1 | logs I0 0 / I1 1
 ```
 
 - First turn: `python scripts/session.py pin`. Every turn after: `python scripts/session.py status --stage <stage>`.
@@ -114,8 +126,9 @@ desktop profile is managed by the Electron app. The plugin adds:
   dedupe, redaction, rotation and retention under `$DSH_HOME/coordination/`; no auto-fix, upload or
   git inclusion.
 
-Supported platform for v3.0.0: DSH **0.2.1-rc.3 Web profile on Windows 11 x64**. Desktop is
-expected but unverified; see `docs/desktop.md`. Enforcement covers the plugin's own controlled
+Supported platform: DSH **0.4.0-rc.1 desktop profile on Windows 11 x64** (plugin loading, the
+`coordination` tool and the `dsh-our-free-model` 3.2.8 extension verdict verified). The Web profile
+was not re-tested separately; see `docs/desktop.md`. Enforcement covers the plugin's own controlled
 paths only (rule 38).
 
 ## Scripts
@@ -126,6 +139,8 @@ paths only (rule 38).
 | `python scripts/session.py pin\|check\|status\|identity\|note` | Contract + root identity pin, drift, status line, round notes; with an iteration it pins both roles |
 | `python scripts/iteration.py init\|status\|guard\|baseline\|evidence\|compare\|decide\|approve\|promote\|rollback` | Stable V(N) → isolated candidate V(N+1), commit-bound evidence, baseline diff, decision log, user approval, gated promotion and independent rollback |
 | `python scripts/run_gpt.py --prompt-file <f> --cd <dir> --role produce\|review\|plan-review\|probe` | **The** GPT call path: persistent, role-aware, records thread/rollout/quota, gates, `--schema` + `--result-path` + `--envelope` for reviews |
+| `python scripts/run_gemini.py --prompt-file <f> --cd <dir> --role produce\|review\|plan-review\|probe` | **The** protected local Gemini (Antigravity) call path: live hub/process validation, persistent record/binding, schema capture, review/plan gates; no HTTP fallback |
+| `python scripts/antigravity_local.py` (imported helper) | Runtime discovery + Connect RPC + transcript parser for the Antigravity desktop app |
 | `python scripts/plan_gate.py check\|status` | Plan review gate: hash/mtime, envelope, result, call record, family, unclosed challenges |
 | `python scripts/authority.py <init\|mandate\|intake\|classify\|request\|pending\|resolve\|decide\|grant\|revoke\|register\|plugin\|usage\|guard\|mode\|checkpoint\|resume\|approve-file\|check\|report\|export\|status>` | Human-governed decision authority: mandate, L1/L2/L3, dedupe/rejection memory, scoped grants and atomic usage, execution guards, control mode, checkpoint, decision report |
 | `python scripts/review_budget.py check\|raise\|note-minutes\|adopt\|waive\|report\|deliver` | Review-call/minute budget, production adoption, tier-conditioned delivery gate |
@@ -134,17 +149,49 @@ paths only (rule 38).
 | `python scripts/check_docs.py --root . [--run-tests]` | Version/count/trigger/rule/path/script/asset consistency |
 | `python scripts/check_rules.py [--root .]` | Verify the 40-rule manifest matches `SKILL.md` paragraphs and the v2.4.0 baseline hash |
 | `python scripts/release.py --version X.Y.Z --note "..." [--dry-run] [--no-push]` | Check docs, run the real suite, update version/count/changelog, commit, tag, push |
+| `python scripts/agensi_publish.py <login\|status\|check\|package\|sync> [--yes]` | Agensi listing: one-time OAuth, version policy (minor/major only), submit or update; `check` is offline; `sync --yes` first passes the workflow gate (fresh pin + accepted L1 `publish` decision via `authority.py guard`) |
 | `python scripts/models.py <init\|providers\|add\|key\|account\|team\|list\|discover\|test\|use\|route\|chains\|call\|plan\|health\|budget\|doctor>` | Per-project model access; `call` infers `produce` when role is omitted |
 | `python scripts/quota.py [--source {auto,live,log}] [--json] [--remaining 62 --minutes 210]` | 5 h / weekly remaining, tier S/A/B/C/R/U, who produces, call shape |
 | `python scripts/validate_result.py --result <json> [--envelope <yaml>]` | Schema + echo + unit coverage + facts/test_refs validation; exit 1 blocks adoption |
+| `python scripts/orchestration.py <init\|plan\|assign\|pin\|start\|result\|review\|deliver\|state> --project .` | Deterministic collaboration board: T1–T11 transitions, manual model pins, independent review, rework attempts, delivery gate, receipt chain, JSON state for the side panel |
 | `python scripts/schema_for_codex.py --schema <json> --out <f>` | Derive the strict schema codex requires (run_gpt does it automatically) |
 | `python scripts/build_envelope.py --artifact <path> --out <yaml> --ledger <ledger> --unit "id::locator::expected"` | Envelope with facts, zero-write capture, units, schema path, prior findings, optional `--test-evidence` |
 | `python scripts/reap_turns.py [--older-than 30] [--apply]` | Close turns stuck in `inProgress`; backup first |
+| `python scripts/selftest_gemini.py` | Offline proof of v3.4.0 Gemini lane, role policy, model mapping, hub validation and rule anchors |
 | `python scripts/selftest_models.py` | Offline proof of the model + gate layer (mock providers; no key, no network) |
+| `python scripts/families.py --model <provider/model> [--json] \| --self-test` | Resolve a model's family: project `overrides.<model>.family` > shipped `assets/families.json` rules; unknown is never independent |
+| `python scripts/eligibility.py --kind review --producer <provider/model> --routes-json '<json>' --project .` | Per-route assignability for one node: `eligible`, rule number and a one-line reason (`same_family`, `family_unknown`, `same_model`, `team_declined`); used by the panel and by `pin`/`assign` |
 
 Helpers used by the commands above (not usually invoked directly): `scripts/gate_common.py`, `scripts/model_config.py`, `scripts/model_http.py`, `scripts/model_registry.py`, `scripts/model_route.py`.
 
 Contracts and templates: `assets/result.schema.json`, `assets/call.schema.json`, `assets/facts-pack.example.md`, `assets/envelope.example.yaml`, `assets/providers.registry.json`, `assets/models.config.example.json`, `assets/mandate.example.json`, `assets/decision-record.example.json`.
+
+
+
+## Model positioning (v3.4.0)
+
+- **DeepSeek — supervisor + production:** V4.1 Flash / Thinking (host session; raise reasoning depth for complex tasks). `lead` and `mechanical` are fixed to `dsh:*`; the DeepSeek lead may also produce directly and record that work on the orchestration board.
+- **Gemini — production:** local Antigravity app, default request model `gemini:auto` (medium/default → `gemini-4-hydrogen-medium`, low → `gemini-4-hydrogen-low`, high → `gemini-4-carbon-high`; explicit Carbon ids are valid upgrades). Only `scripts/run_gemini.py` calls it; no HTTP Google/Gemini second path.
+- **GPT — independent supervisor + strategic advisor:** default `gpt-6.2-sol` (Low/Medium; complex upgrade `gpt-6.3-astra`). `plan`/`review` are fixed to `codex:*`; GPT does not produce by default. `plan-review` is chosen dynamically from a different family than planner.json/call-record producer.
+- `gpt-5.6-sol` is no longer usable; defaults/examples use `gpt-6.2-sol`.
+- HTTP rows of openai/deepseek/google are always unusable for routing, calls, production, reviews or evidence in v3.4.0 (`allowProtectedFamily` unlocks nothing).
+- Gemini startup preflight (`antigravity_local.py --bootstrap` / `startup_check`): rejects CN-classified proxy egress (`location_cn`), fresh `Detected location: CN` Antigravity logs, and unverifiable egress (`egress_unverified`); switch Clash to a non-CN node (US LA verified) and restart Antigravity. Do not retry a CN-flagged node.
+
+
+## Agensi listing
+
+The portable protocol layer (`agensi/skill/`, bilingual, MIT) is listed free on
+<https://www.agensi.io>. `scripts/agensi_publish.py` keeps it in step with the release:
+
+- `check` is offline and read-only: it prints `submit` (first listing), `update` (major/minor
+  change), `skip` (patch-only) or `refuse` (lower than live).
+- Policy: **3.2.0 → 3.3.0 syncs; 3.3.0 → 3.3.1 does not.** `--force` overrides for one run.
+- `sync` needs `--yes`; the first run submits a preview and confirms it, later runs call
+  `update_skill` with the changelog section for that version.
+- Sign-in is OAuth 2.1 + PKCE (dynamic client registration, no API key): `login` opens the browser
+  once and stores a refreshable token in `_work/agensi/token.json`; `_work/` is never committed.
+- `agensi/publish-state.json` records the published slug and version, so every machine agrees on
+  what is live. Publishing is an L1 action: it runs only when the human asks for it.
 
 ## Scope
 

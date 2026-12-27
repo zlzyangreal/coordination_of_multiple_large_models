@@ -6,8 +6,8 @@ version is allowed to take effect. The plugin lives in the DSH right sidebar, so
 model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- Version: 3.2.0 (2026-11-17)
-- Offline self-test: 373 checks (mock providers, no network); Node tests: 94
+- Version: 3.4.0 (2026-12-27)
+- Offline self-test: 376 checks (mock providers, no network) plus 55 Gemini/role checks; Node tests: 112
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
 
 ## What it adds
@@ -21,6 +21,11 @@ model choice and the version review all happen in the UI.
 - **Independent review and delivery**: a producer never reaches done on its own result; rework
   attempts, verdicts and the receipt hash chain stay on the board, and delivery binds a resolvable
   commit.
+- **Protected local Gemini production**: `gemini:auto` runs through the local Google
+  Antigravity app and `scripts/run_gemini.py`; startup preflight rejects CN-classified
+  proxy egress, fresh CN refusal logs and unverifiable egress. There is no HTTP Gemini
+  second path. DeepSeek is supervisor + production; GPT is the independent supervisor and
+  strategic advisor.
 - **40-rule contract gate**, default OFF: ON injects the contract and registers a single
   `coordination` tool; until the session acknowledges it, every other tool call is denied by a
   host-level guard.
@@ -112,6 +117,8 @@ running. A fresh machine: `git clone https://github.com/zlzyangreal/coordination
 - `scripts/check_env.py`
 - `scripts/session.py`
 - `scripts/run_gpt.py`
+- `scripts/run_gemini.py`
+- `scripts/antigravity_local.py`
 - `scripts/authority.py`
 - `scripts/plan_gate.py`
 - `scripts/review_budget.py`
@@ -161,3 +168,9 @@ interception, OS sandbox or official certification is claimed.
 
 MIT licensed. The Python engine, references and schemas retain the project's v2.4.0 provenance;
 third-party plugins are never bundled.
+
+## v3.4.0 model positioning
+
+- DeepSeek: supervisor + production — V4.1 Flash / Thinking; `lead`/`mechanical` fixed to DSH.
+- Gemini: production — local Antigravity App; `gemini:auto` (Hydrogen Low/Medium, complex upgrade Carbon High); only `run_gemini.py`, no HTTP second path.
+- GPT: independent supervisor/strategic advisor — `gpt-6.2-sol` (Low/Medium), complex upgrade `gpt-6.3-astra`; GPT does not produce by default; `plan-review` is dynamically independent. GPT-5.6 is no longer used.

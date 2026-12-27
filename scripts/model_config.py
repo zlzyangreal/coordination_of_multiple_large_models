@@ -44,20 +44,36 @@ DEFAULT_CONFIG = {
                 "(models.py key set), not in this file."),
     "providers": {},
     "lanes": {
-        # `auto` means "whatever the host tool is configured with", which is what
-        # protects the existing call paths: codex resolves its model/effort from
-        # ~/.codex/config.toml, and dsh is the lead session itself.
-        "codex": {"enabled": True, "models": ["auto"], "effort": None,
-                  "sandbox": "read-only"},
+        "codex": {"enabled": True, "models": ["auto", "gpt-6.2-sol", "gpt-6.3-astra"],
+                  "effort": None, "sandbox": "read-only",
+                  "efforts": {"auto": "medium", "gpt-6.2-sol": "medium", "gpt-6.3-astra": "high"}},
         "dsh": {"enabled": True, "models": ["auto"]},
+        "gemini": {"enabled": True,
+                   "models": ["auto", "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium",
+                              "gemini-4-carbon-medium", "gemini-4-carbon-high"],
+                   "effort": None,
+                   "efforts": {"auto": "medium", "gemini-4-hydrogen-low": "low",
+                               "gemini-4-hydrogen-medium": "medium",
+                               "gemini-4-carbon-medium": "medium",
+                               "gemini-4-carbon-high": "high"}},
     },
     "roles": {
         "lead": {"model": "dsh:auto"},
-        "plan": {"model": "auto"},
-        "produce": {"model": "auto"},
-        "review": {"model": "codex:auto"},
-        "vision": {"model": "codex:auto"},
+        "plan": {"model": "codex:gpt-6.2-sol"},
+        "produce": {"model": "gemini:auto"},
+        "vision": {"model": "gemini:auto"},
+        "review": {"model": "codex:gpt-6.2-sol"},
+        "plan-review": {"model": "gemini:auto"},
         "mechanical": {"model": "dsh:auto"},
+    },
+    "model_profiles": {
+        "deepseek": {"role": "supervisor+production", "model": "deepseek-v4.1-flash",
+                     "host_alias": "deepseek-flash", "effort": "Thinking",
+                     "complex": "raise host reasoning depth by task"},
+        "gemini": {"role": "production", "default": "gemini:auto",
+                   "effort": "low|medium", "complex": "gemini-4-carbon-high"},
+        "gpt": {"role": "supervisor", "default": "codex:gpt-6.2-sol",
+                "effort": "low|medium", "complex": "codex:gpt-6.3-astra"},
     },
     "chains": {},
     "preference": [],
@@ -69,7 +85,29 @@ DEFAULT_CONFIG = {
     },
 }
 
-ROLE_NAMES = ("lead", "plan", "produce", "review", "vision", "mechanical")
+ROLE_NAMES = ("lead", "plan", "produce", "review", "vision", "mechanical", "plan-review")
+ROLE_LANES = {
+    "lead": ("dsh",),
+    "mechanical": ("dsh",),
+    "plan": ("codex",),
+    "review": ("codex",),
+    "produce": ("gemini", "dsh"),
+    "vision": ("gemini", "dsh"),
+}
+PROTECTED_FAMILIES = ("openai", "deepseek", "google")
+
+
+def role_lane_allowed(role, lane):
+    """Whether ``lane`` is allowed for a fixed role. ``plan-review`` is dynamic."""
+    allowed = ROLE_LANES.get(str(role or ""))
+    if allowed is None:
+        return True
+    return str(lane or "") in allowed
+
+
+def lane_of(model_id):
+    raw = str(model_id or "").strip()
+    return raw.split(":", 1)[0] if ":" in raw else ""
 
 
 # --------------------------------------------------------------------------- paths
@@ -300,8 +338,15 @@ def load_config(project="."):
         cfg = _merge(cfg, project_cfg)
         sources.append(paths(project)["config"])
     cfg.setdefault("providers", {})
-    cfg.setdefault("lanes", json.loads(json.dumps(DEFAULT_CONFIG["lanes"])))
-    cfg.setdefault("roles", json.loads(json.dumps(DEFAULT_CONFIG["roles"])))
+    lanes = cfg.setdefault("lanes", {})
+    for lane, defaults in DEFAULT_CONFIG["lanes"].items():
+        if isinstance(lanes, dict) and not isinstance(lanes.get(lane), dict):
+            lanes[lane] = json.loads(json.dumps(defaults))
+    roles = cfg.setdefault("roles", {})
+    for role, defaults in DEFAULT_CONFIG["roles"].items():
+        if isinstance(roles, dict) and not isinstance(roles.get(role), dict):
+            roles[role] = dict(defaults)
+    cfg.setdefault("model_profiles", json.loads(json.dumps(DEFAULT_CONFIG["model_profiles"])))
     cfg.setdefault("chains", {})
     cfg.setdefault("preference", [])
     cfg.setdefault("defaults", dict(DEFAULT_CONFIG["defaults"]))

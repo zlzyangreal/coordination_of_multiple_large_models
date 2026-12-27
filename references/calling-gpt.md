@@ -31,8 +31,8 @@ python scripts/run_gpt.py --prompt-file prompt.txt --cd _work --role produce \
 
 | Rule | Detail |
 |---|---|
-| Semantic role | `plan`, `produce`, `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce` |
-| Plan gate | `produce` requires `--work-package`, a reviewed plan, and passes `plan_gate.py` before launch |
+| Semantic role | `plan`, `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce`. v3.4.0 policy denies GPT `produce`: production belongs to local Gemini or the DSH lead |
+| Plan gate | `plan` uses the protected supervisor lane; production gates apply to Gemini/DSH and GPT `produce` is refused before launch in v3.4.0 |
 | Review gate | `review`/`plan-review` require `--schema`, `--envelope`, `--result-path` and `--milestone`; a third round needs `--why-unclosed` |
 | Persistent by default | no `--ephemeral`; `--probe`/`--role probe` is the only ephemeral path, text-only, never adoptable |
 | Runtime path | newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`; a `bin/<hash>/` literal is a defect |
@@ -141,3 +141,5 @@ scripts; if a `.ps1` is unavoidable, write the BOM and test with
 with open(path, "w", encoding="utf-8-sig", newline="\r\n") as fh:
     fh.write(script)
 ```
+
+> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).

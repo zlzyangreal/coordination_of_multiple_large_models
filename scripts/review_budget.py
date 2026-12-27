@@ -26,6 +26,7 @@ Exit codes:
     5  delivery gate blocked
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -381,6 +382,76 @@ def deliver(project, tier=None):
             problems.append(f"{request_id}: adoption is {decision or 'pending'}")
             continue
         valid.append(item)
+
+    def _adoption_event(request_id):
+        rows = [event for event in events if event.get("kind") == "adopt"
+                and event.get("request_id") == request_id
+                and event.get("decision") == "adopted"]
+        return rows[-1] if rows else None
+
+    def _review_ok(item):
+        """S/A independent-supervisor chain bound to this exact produce unit."""
+        review_id = item.get("produce_request_id") or ""
+        pid = item.get("request_id")
+        related = []
+        for attempt in attempts:
+            if attempt.get("role") != "review" or attempt.get("status") != "ok":
+                continue
+            if attempt.get("produce_request_id") != pid:
+                continue
+            if (attempt.get("work_package") or None) != (item.get("work_package") or None):
+                continue
+            if not attempt.get("schema_valid"):
+                continue
+            art = attempt.get("artifact")
+            if not art or not item.get("produce_artifact"):
+                continue
+            if os.path.normcase(os.path.realpath(art)) != os.path.normcase(os.path.realpath(item["produce_artifact"])):
+                continue
+            if attempt.get("artifact_sha256") != item.get("produce_artifact_hash"):
+                continue
+            if attempt.get("envelope_sha256") and not os.path.isfile(str(attempt.get("envelope_path") or "")):
+                continue
+            if attempt.get("lane") not in (None, "", "codex"):
+                continue
+            if not attempt.get("codex"):
+                continue
+            if common.family_of(attempt.get("model"), project).get("family") != "openai":
+                continue
+            if common.family_of(item.get("model"), project).get("family") == "openai":
+                continue
+            adoption = _adoption_event(attempt.get("request_id"))
+            if not adoption:
+                continue
+            try:
+                if str(item.get("finished_at") or "") > str(attempt.get("started_at") or ""):
+                    continue
+                if str(attempt.get("finished_at") or "") > str(adoption.get("at") or ""):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            binding_path = attempt.get("runner_binding_path")
+            recorded = attempt.get("runner_binding_sha256")
+            if binding_path and os.path.isfile(binding_path) and recorded:
+                try:
+                    payload = json.load(open(binding_path, encoding="utf-8"))
+                    body = {k: v for k, v in payload.items() if k != "binding_sha256"}
+                    digest = hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True,
+                                                       separators=(",", ":")).encode("utf-8")).hexdigest()
+                    if digest != payload.get("binding_sha256") or digest != recorded:
+                        continue
+                except (OSError, ValueError):
+                    continue
+            else:
+                continue
+            related.append(attempt)
+        return related[0] if related else None
+
+    if resolved in ("S", "A"):
+        for item in valid:
+            if not _review_ok(item):
+                problems.append(f"{item['request_id']}: no matching independent GPT review "
+                                f"adopted for this produced unit")
 
     if resolved in ("S", "A") and not valid:
         deviation = [event for event in events if event.get("kind") == "deviation"

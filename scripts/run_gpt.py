@@ -27,6 +27,7 @@ One quota-ledger row is appended per call; `--no-ledger` skips it.
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import random
@@ -37,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -67,6 +69,10 @@ try:
     import facts_pack
 except Exception:  # noqa: BLE001
     facts_pack = None
+try:
+    import model_config as model_cfg
+except Exception:  # noqa: BLE001
+    model_cfg = None
 try:
     from validate_result import load_envelope
 except Exception:  # noqa: BLE001
@@ -135,6 +141,21 @@ def new_request_id():
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     tail = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(4))
     return f"R{stamp}-{tail}"
+
+
+def canonical_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def role_policy_problem(role, probe=False):
+    if model_cfg is None or probe or role == "probe":
+        return None
+    if role in ("plan", "review", "plan-review"):
+        return None
+    if role == "produce":
+        return ("policy_denied: GPT is the independent supervisor/strategic advisor; "
+                "production belongs to Gemini or the DeepSeek host session")
+    return None
 
 
 def run(cmd, cwd, prompt, events_path, timeout, feed_prompt):
@@ -359,6 +380,8 @@ def main():
                     help="why the previous two review rounds did not close (round 3+)")
     ap.add_argument("--budget-change", default=None,
                     help="one-off reason for exceeding the review-call budget")
+    ap.add_argument("--produce-request-id", default=None,
+                    help="the produce call this review is bound to (required for S/A delivery)")
     ap.add_argument("--model", default=None,
                     help="default: model from ~/.codex/config.toml")
     ap.add_argument("--effort", default=None,
@@ -384,6 +407,10 @@ def main():
 
     project = os.path.abspath(os.getcwd())
     role, role_source = resolve_role(args)
+    policy_problem = role_policy_problem(role, args.probe)
+    if policy_problem:
+        print(f"[FAIL] {policy_problem}", file=sys.stderr)
+        return 2
 
     identity_problem = workspace_guard(project)
     if identity_problem:
@@ -443,13 +470,14 @@ def main():
         print("[FAIL] codex.exe not found under %LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\",
               file=sys.stderr)
         return 2
-    model = args.model or config_value("model", "gpt-5.6-sol")
+    model = args.model or config_value("model", "gpt-6.2-sol")
     effort = args.effort or config_value("model_reasoning_effort", "medium")
     if args.prompt_file:
         with open(args.prompt_file, encoding="utf-8-sig") as fh:
             prompt = fh.read()
     else:
         prompt = args.prompt
+    binding_nonce = None
     cwd = os.path.abspath(args.cd)
     if not os.path.isdir(cwd):
         print(f"[FAIL] --cd is not a directory: {cwd}", file=sys.stderr)
@@ -478,6 +506,12 @@ def main():
                   f"request_id {env_request}", file=sys.stderr)
             return 2
         request_id = env_request
+    if role in REVIEW_ROLES and not (args.probe or role == "probe"):
+        binding_nonce = uuid.uuid4().hex
+        trailer = (f"<!-- MMC-REVIEW-BINDING request_id={request_id} "
+                   f"produce_request_id={args.produce_request_id or ''} "
+                   f"work_package={args.work_package or ''} nonce={binding_nonce} -->")
+        prompt = prompt.rstrip() + "\n\n" + trailer + "\n"
     os.makedirs(args.calls_dir, exist_ok=True)
     events_path = os.path.join(args.calls_dir, f"{request_id}.events.jsonl")
     record_path = os.path.join(args.calls_dir, f"{request_id}.json")
@@ -703,6 +737,8 @@ def main():
         "role_source": role_source,
         "milestone": args.milestone,
         "work_package": args.work_package,
+        "produce_request_id": args.produce_request_id,
+        "binding_nonce": binding_nonce,
         "produce_artifact": produce_artifact,
         "produce_artifact_hash": produced_hash,
         "routing_tier": before.get("tier"),
@@ -749,6 +785,32 @@ def main():
         },
         "stderr_tail": info.get("stderr_tail")[-3:],
     }
+    if role in REVIEW_ROLES and not (args.probe or role == "probe") and common:
+        events_hash = common.sha256_file(events_path) if os.path.isfile(events_path) else None
+        raw_message = str(info.get("final_message") or "")
+        binding = {
+            "review_request_id": request_id,
+            "produce_request_id": args.produce_request_id,
+            "work_package": args.work_package,
+            "artifact": record.get("artifact"),
+            "artifact_sha256": record.get("artifact_sha256"),
+            "envelope_sha256": record.get("envelope_sha256"),
+            "result_sha256": record.get("result_sha256"),
+            "final_message_sha256": hashlib.sha256(raw_message.encode("utf-8")).hexdigest(),
+            "events_sha256": events_hash,
+            "rollout_path": record.get("rollout_path"),
+            "thread_id": record.get("thread_id"),
+            "model": model,
+            "nonce": binding_nonce,
+            "started_at": record.get("started_at"),
+            "finished_at": record.get("finished_at"),
+        }
+        binding["binding_sha256"] = hashlib.sha256(canonical_json(binding).encode("utf-8")).hexdigest()
+        binding_path = os.path.join(args.calls_dir, f"{request_id}.binding.json")
+        with open(binding_path, "w", encoding="utf-8") as fh:
+            json.dump(binding, fh, ensure_ascii=False, indent=2)
+        record["runner_binding_path"] = os.path.abspath(binding_path)
+        record["runner_binding_sha256"] = binding["binding_sha256"]
     with open(record_path, "w", encoding="utf-8") as fh:
         json.dump(record, fh, ensure_ascii=False, indent=2)
     if reserved and review_budget:

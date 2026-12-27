@@ -2,20 +2,23 @@
 
 ## Lanes
 
-The skill has two protected lanes and any number of optional HTTP lanes. The full
+The skill has three protected lanes and any number of optional HTTP lanes. The full
 grammar, credential rules and failure matrix live in
 [model-access.md](model-access.md); this page is the routing summary.
 
 | id | lane | role default | notes |
 |---|---|---|---|
-| `codex:auto` / `codex:<slug>` | GPT via `scripts/run_gpt.py` | review, vision | protected: one call path, persistent, quota-accounted |
+| `codex:auto` / `codex:<slug>` | GPT via `scripts/run_gpt.py` | plan, review | protected: one call path, persistent, quota-accounted; v3.4.0 defaults to `gpt-6.2-sol` |
 | `dsh:auto` / `dsh:<slug>` | DeepSeek via the DSH host session | lead, mechanical | protected: the lead session itself; scripts never spawn it |
-| `<provider>/<model>` | HTTP (registry or custom) | none | optional; free/keyless, API key, custom base URL, local, account token |
+| `gemini:auto` / `gemini:<slug>` | Gemini via the local Google Antigravity app | produce, vision | protected: one call path through `scripts/run_gemini.py`; v3.4.0 defaults to `gemini-4-hydrogen-medium` |
+| `<provider>/<model>` | HTTP (registry or custom) | none | optional; never a second protected path |
 | `chain:<name>` | ordered list of the above | none | virtual id for `models.py call --chain` |
 
-`auto` means "resolve from the host tool's own config": for codex that is
-`~/.codex/config.toml` (model + effort), for dsh it is the session running the skill.
-Do not bake a slug into the role when the host already configures one.
+`auto` means "resolve from the host tool's own configuration": for codex that is
+`~/.codex/config.toml` (model + effort), for DSH it is the session running the skill, and
+for Gemini it is the effort mapping (`low` → Hydrogen Low, default/medium → Hydrogen
+Medium, high → Carbon High). Do not bake a slug into the role when the host already
+configures one. `plan-review` is dynamic and must exclude the actual planner family.
 
 ## Registry
 
@@ -23,16 +26,17 @@ Model = `slug` (or `provider/model`) + reasoning. Never merge them.
 
 | id | reasoning | role | status | verified |
 |---|---|---|---|---|
-| `dsh:auto` | — | lead / execution | default | the session itself |
-| `codex:auto` | config (`medium`/`high`) | vision / review / production (quota-tiered) | default | `models.py test codex:auto` (runner probe) |
-| `<provider>/<model>` | provider default | opt-in | unverified until `models.py test` | `models.py discover` + `list` |
+| `dsh:auto` | — | lead / mechanical / allowed production | default | the session itself |
+| `codex:auto` | config (`medium`/`high`) | plan / review (fixed) | default | `models.py test codex:auto` (runner probe) |
+| `gemini:auto` | effort-mapped (`low`/`medium`/`high`) | produce / vision (fixed) | default | `models.py test gemini:auto` (Antigravity probe) |
+| `<provider>/<model>` | provider default | opt-in; dynamic plan-review only | unverified until `models.py test` | `models.py discover` + `list` |
 
 Unverified is not the same as callable-for-everything: an HTTP row with no successful
-probe or call is usable for ordinary work but is **not** eligible for the `review` role
-until `models.py test` or a successful call records health. A failed probe leaves the
-provider unverified (the router skips it for review) without banning it from ordinary
-calls; repeated call failures cool the model or provider. Every add/switch/remove is
-appended to `_work/models/model_changes.log`.
+probe or call is usable only for optional calls, and never for the fixed protected-lane
+roles. It may serve the dynamic `plan-review` role only after `models.py test` or a
+successful call records health. A failed probe leaves the provider unverified without
+banning it from ordinary optional calls; repeated call failures cool the model or
+provider. Every add/switch/remove is appended to `_work/models/model_changes.log`.
 
 ## Verification gate
 
@@ -109,3 +113,5 @@ GPT's share is not fixed. Read the pool, then allocate:
 - ≤3 formatting/restructure passes; afterwards log issues only.
 - Final report: 5 h and weekly used start→end, calls, tier path, wait time, wasted
   capacity, and (when HTTP lanes were used) which provider produced or reviewed.
+
+> **v3.4.0 update:** DeepSeek (V4.1 Flash / Thinking) is supervisor + production; Gemini (local Antigravity, `gemini:auto`, Hydrogen Low/Medium → Carbon) is production via `run_gemini.py`; GPT (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is independent supervisor/strategic advisor and not the default producer. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
