@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Offline self-test for the v3.4.0 Gemini lane and role/model policy."""
+"""Offline self-test for the v3.5.0 Gemini lane and role/model policy."""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,7 @@ import antigravity_local as ag  # noqa: E402
 import gate_common  # noqa: E402
 import model_config  # noqa: E402
 import model_route  # noqa: E402
+import role_policy  # noqa: E402
 import run_gemini  # noqa: E402
 import run_gpt  # noqa: E402
 
@@ -70,9 +71,9 @@ def main():
     check("identity: DeepSeek is supervisor plus specialist production engineer",
           profiles.get("deepseek", {}).get("role")
           == "executive_supervisor+secondary_production_engineer")
-    check("identity: Gemini is primary production plus test/debug engineer",
+    check("identity: Gemini is primary production plus technical research and solution design engineer",
           profiles.get("gemini", {}).get("role")
-          == "primary_production_engineer+test_and_debug_engineer")
+          == "primary_production_engineer+technical_research_and_solution_design_engineer")
     check("identity: GPT is independent supervisor plus strategic advisor",
           profiles.get("gpt", {}).get("role")
           == "independent_supervisor+strategic_advisor"
@@ -157,6 +158,12 @@ def main():
           and model_config.role_lane_allowed("review", "codex")
           and model_config.role_lane_allowed("plan-review", "codex")
           and not model_config.role_lane_allowed("plan-review", "gemini"))
+    check("role_policy.FALLBACK_REASONS has the 3 closed fallback reasons",
+          role_policy.FALLBACK_REASONS == ("unavailable", "quota_exhausted", "repeated_failure"))
+    check("role_policy forbids GPT remediation under all circumstances",
+          role_policy.ROLE_OWNERS["gpt"]["can_remediate"] is False
+          and not role_policy.can_remediate("gemini", "gpt")
+          and not role_policy.can_remediate("gemini", "codex:gpt-6.2-sol", "unavailable"))
 
     # Transcript parser: complete JSONL, nonce-bound, terminal PLANNER_RESPONSE only.
     tr = Path(tmp) / "transcript_full.jsonl"

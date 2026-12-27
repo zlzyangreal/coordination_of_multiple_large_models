@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
-test('v3.4.0 Gemini lane, role policy and parent-rule self-test passes', () => {
+test('v3.5.0 Gemini lane, role policy and parent-rule self-test passes', () => {
   const result = spawnSync(process.env.PYTHON || 'python', ['scripts/selftest_gemini.py'], {
     cwd: root, encoding: 'utf8',
   })
@@ -19,5 +19,5 @@ test('plugin bundle verification passes (version, digest, 40-rule contract)', ()
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   const out = JSON.parse(result.stdout)
   assert.equal(out.ok, true)
-  assert.equal(out.version, '3.4.0')
+  assert.equal(out.version, '3.5.0')
 })
