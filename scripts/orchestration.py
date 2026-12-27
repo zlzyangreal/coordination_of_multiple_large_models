@@ -18,13 +18,18 @@ import sys
 from datetime import datetime
 from typing import Any, NoReturn
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import role_policy  # noqa: E402
+
 
 SCHEMA = 1
 BOARD_DIR = os.path.join("_work", "orchestration")
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 NODE_KINDS = {"work", "review", "integrate"}
 NODE_STATUSES = {"pending", "ready", "running", "review", "rework", "done", "failed"}
-LANES = {"dsh", "codex", "http"}
+LANES = {"dsh", "codex", "gemini", "http"}
 BLOCKING_SEVERITIES = {"high", "medium"}
 CLOSED_FINDING_STATUSES = {"fixed", "accepted"}
 MUTATING_OPS = {"init", "plan", "assign", "pin", "start", "result", "review", "fail", "deliver"}
@@ -286,6 +291,8 @@ def _family(node: dict[str, Any]) -> str | None:
     lane = assignee.get("lane")
     if lane in {"codex", "dsh"}:
         return lane
+    if lane == "gemini":
+        return "google"
     if lane == "http":
         provider = assignee.get("provider")
         return f"http:{provider}" if isinstance(provider, str) and provider else None
@@ -457,6 +464,10 @@ def _validate_invariants(board: dict[str, Any]) -> None:
         # Unresolved assignments have no family yet; assign/pin will re-run this check.
         if reviewer_family is not None and producer_family is not None and reviewer_family == producer_family:
             raise BoardError(4, f"review node {reviewer['id']} is not family-independent")
+
+    for node in nodes.values():
+        if node.get("kind") in {"work", "integrate"} and role_policy.is_gpt_assignee(node.get("assignee")):
+            raise BoardError(4, f"work/integrate node {node['id']} cannot be assigned to GPT/codex")
 
     for node in nodes.values():
         if node.get("kind") not in {"work", "integrate"} or node.get("status") != "done":
@@ -820,6 +831,22 @@ def _apply_op(
             by = options.get("by") if op == "pin" else None
             if op == "pin" and (not isinstance(by, str) or not by):
                 raise BoardError(2, "--by must not be empty")
+            previous_assignee = copy.deepcopy(node.get("assignee"))
+            next_assignee = {
+                "lane": options.get("lane", ""),
+                "provider": options.get("provider", ""),
+                "model": options.get("model", ""),
+                "source": "manual" if op == "pin" else "auto",
+            }
+            fallback_reason = options.get("fallback_reason")
+            transition = role_policy.validate_transition(
+                node,
+                previous_assignee,
+                next_assignee,
+                fallback_reason=fallback_reason,
+            )
+            if not transition["ok"]:
+                raise BoardError(4, transition["message"])
             _set_assignment(
                 node,
                 options.get("lane", ""),
@@ -830,7 +857,30 @@ def _apply_op(
                 by,
             )
             note = options.get("note")
+            if transition["reassigned"]:
+                if (
+                    "original_producer" not in node
+                    and isinstance(previous_assignee, dict)
+                    and previous_assignee.get("lane")
+                ):
+                    node["original_producer"] = copy.deepcopy(previous_assignee)
+                if transition["fallback_reason"]:
+                    node.setdefault("fallback_history", []).append(
+                        {
+                            "at": at,
+                            "by": by or "auto",
+                            "from_assignee": copy.deepcopy(previous_assignee),
+                            "to_assignee": copy.deepcopy(node["assignee"]),
+                            "from_owner": transition["previous_owner"],
+                            "to_owner": transition["next_owner"],
+                            "reason": transition["fallback_reason"],
+                            "attempt": node.get("attempt", 1),
+                            "note": note,
+                        }
+                    )
             suffix = f" note={note}" if op == "pin" and note else ""
+            if transition["reassigned"] and transition["fallback_reason"]:
+                suffix += f" fallback_reason={transition['fallback_reason']}"
             _finish_mutation(board, op, f"node={node['id']}{suffix}", at)
 
         elif op == "start":
@@ -1042,6 +1092,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--lane", required=True, choices=sorted(LANES))
         command.add_argument("--provider", required=True)
         command.add_argument("--model", required=True)
+        command.add_argument("--fallback-reason", default=None)
         if name == "pin":
             command.add_argument("--by", required=True)
             command.add_argument("--note")
