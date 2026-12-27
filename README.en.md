@@ -7,7 +7,7 @@ model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
 - Version: 3.4.0 (2026-12-27)
-- Offline self-test: 375 checks (mock providers, no network) plus 64 Gemini/role checks; Node tests: 112
+- Offline self-test: 376 checks (mock providers, no network) plus 64 Gemini/role checks; Node tests: 112
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
 
 ## What it adds

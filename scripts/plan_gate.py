@@ -12,6 +12,9 @@ v2 binding in its call record (`protocol_version`, review role, envelope/result/
 hashes). Legacy records are accepted only for calls pinned below 2.2.0 with a v1 envelope.
 An unknown family never proves independence, and there is no override flag.
 
+When `--result` is omitted, the gate chooses whichever of
+`_work/plan/result.json` or `_work/plan/plan.review.json` the call record binds.
+
 Usage:
     python scripts/plan_gate.py check --envelope _work/plan/env_plan.yaml
     python scripts/plan_gate.py check --plan _work/plan/plan.md \
@@ -42,6 +45,7 @@ import validate_result  # noqa: E402
 
 DEFAULT_PLAN = os.path.join("_work", "plan", "plan.md")
 DEFAULT_RESULT = os.path.join("_work", "plan", "plan.review.json")
+DEFAULT_RESULT_CANDIDATES = (DEFAULT_RESULT, os.path.join("_work", "plan", "result.json"))
 DEFAULT_ENVELOPE = os.path.join("_work", "plan", "env_plan.yaml")
 DEFAULT_LEDGER = os.path.join("_work", "plan", "review_ledger.md")
 
@@ -54,11 +58,39 @@ def _as_text(value):
     return "" if value is None else str(value).strip()
 
 
+def _resolve_result(project, requested):
+    """Choose the review result the call record names when the caller omits --result.
+
+    Older reviews used plan.review.json while some runners write result.json. Both
+    names are accepted only if the file content's request_id has a call record whose
+    result_path points at that exact file. This keeps a default invocation bound to
+    the authoritative evidence instead of guessing by filename.
+    """
+    if requested:
+        return os.path.join(project, requested)
+    candidates = [os.path.join(project, relative) for relative in DEFAULT_RESULT_CANDIDATES]
+    for candidate in candidates:
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            data = json.load(open(candidate, encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        request_id = _as_text(data.get("request_id"))
+        attempt = common.find_attempt(project, request_id) if request_id else None
+        if attempt and _same(attempt.get("result_path"), candidate):
+            return candidate
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return candidates[0]
+
+
 def check_plan(project=".", plan=None, result=None, envelope=None, ledger=None):
     """Return (exit_code, report dict). `project` is the root holding _work/."""
     project = os.path.abspath(project)
     plan = os.path.join(project, plan or DEFAULT_PLAN)
-    result = os.path.join(project, result or DEFAULT_RESULT)
+    result = _resolve_result(project, result)
     envelope = os.path.join(project, envelope or DEFAULT_ENVELOPE)
     ledger = os.path.join(project, ledger or DEFAULT_LEDGER)
     report = {"project": project, "plan": plan, "result": result, "envelope": envelope,
@@ -274,7 +306,9 @@ def main():
         child = sub.add_parser(name)
         child.add_argument("--project", default=".")
         child.add_argument("--plan", default=DEFAULT_PLAN)
-        child.add_argument("--result", default=DEFAULT_RESULT)
+        child.add_argument("--result", default=None,
+                           help="review result path (default: follow the call record; "
+                                "plan.review.json or result.json)")
         child.add_argument("--envelope", default=DEFAULT_ENVELOPE)
         child.add_argument("--ledger", default=DEFAULT_LEDGER)
         child.add_argument("--json", action="store_true")

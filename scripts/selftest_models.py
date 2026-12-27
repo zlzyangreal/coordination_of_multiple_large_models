@@ -1707,6 +1707,14 @@ def gate_cases(env, work, port_a, port_b):
     check("plan gate: a result mixed from another request is rejected", code == 4,
           out + err)
 
+    # Default result resolution follows the call record across both historical names.
+    env_path, result_path, call = make_plan_review(
+        gate_project, "_work/plan/env_plan.yaml", "_work/plan/result.json",
+        "codex:gpt-6.2-sol")
+    code, out, err = script(gate_project, "plan_gate.py", [
+        "check", "--envelope", "_work/plan/env_plan.yaml"])
+    check("plan gate: default result follows the bound call record", code == 0, out + err)
+
     # Plan review is the GPT strategic advisor: HTTP is not a second reviewer path.
     code, out, err = script(gate_project, "build_envelope.py", [
         "--artifact", "_work/plan/plan.md", "--out", "_work/plan/env_http.yaml",

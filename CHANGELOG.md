@@ -8,7 +8,7 @@
 - Amended rules 1, 9, 11, 17, 20, 21, 22 and 25 under a trusted parent snapshot + approval hash + new baseline (`check_rules.py` and `lib/contract.js` enforce the same anchors).
 - Review results use a single atomic commit (`result.json` with embedded `_final_message`); `payload.json` is a derived view. S/A delivery verifies runner bindings and independent GPT review chains.
 - Gemini startup preflight (`antigravity_local.startup_check`, invoked by `run_gemini.py` and `antigravity_local.py --bootstrap`) rejects CN-classified proxy egress, fresh Antigravity `Detected location: CN` / `User location is not supported` logs and unverifiable egress. This excludes the issue solved in session-8c514429 (JP exit IP classified CN; US Los Angeles node worked).
-- Verification: 375 model/role cases in `selftest_models.py`, 64 Gemini/role cases in `selftest_gemini.py`, 112 Node tests, `check_docs`, `check_rules`, `verify.mjs` and a live Antigravity bootstrap probe passed; stable promotion remains for user verification.
+- Verification: 376 model/role cases in `selftest_models.py`, 64 Gemini/role cases in `selftest_gemini.py`, 112 Node tests, `check_docs`, `check_rules`, `verify.mjs` and a live Antigravity bootstrap probe passed.
 
 
 ## 3.3.0 - 2026-11-18
