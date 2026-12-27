@@ -7,7 +7,7 @@ model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
 - Version: 3.5.0 (2026-12-27)
-- Offline self-test: 376 checks plus 58 hotpatch checks (`selftest_hotpatch.py`, mock providers, no network) and 66 Gemini/role checks; Node tests recorded in verification
+- Offline self-test: 376 checks plus 59 hotpatch checks (`selftest_hotpatch.py`, mock providers, no network) and 66 Gemini/role checks; Node tests recorded in verification
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
 
 ## What's new in 3.5.0 (coordination hotpatch)
@@ -39,7 +39,7 @@ model choice and the version review all happen in the UI.
   Gemini before coding. Candidate-only delivery; no push/release/promotion/activation.
   New helpers: `scripts/agent_sessions.py` (context workspaces, persistent sessions and context
   capsules), `scripts/role_policy.py` (role/remediation ownership) and
-  `scripts/selftest_hotpatch.py` (58 offline hotpatch checks).
+  `scripts/selftest_hotpatch.py` (59 offline hotpatch checks).
 
 ## What it adds
 
