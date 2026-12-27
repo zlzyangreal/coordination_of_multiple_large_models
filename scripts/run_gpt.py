@@ -932,9 +932,11 @@ def main():
             status = "incomplete"
 
         rollout_path_after = None
+        resume_thread_mismatch = False
         if not is_probe:
             if resume_thread_id:
                 if not thread_id or thread_id != resume_thread_id:
+                    resume_thread_mismatch = True
                     if status == "ok":
                         status = "failed"
                     info["stderr_tail"].append(
@@ -959,7 +961,16 @@ def main():
 
         cleanup = None
         if status in ("timeout", "failed", "incomplete", "model-mismatch") and not is_probe:
-            cleanup = close_turn(thread_id, started, os.path.dirname(os.path.abspath(record_path)))
+            if resume_thread_mismatch:
+                cleanup = {
+                    "thread_id": thread_id,
+                    "expected_thread_id": resume_thread_id,
+                    "reaped": False,
+                    "close_turn_skipped": True,
+                    "reason": "resume_thread_mismatch",
+                }
+            else:
+                cleanup = close_turn(thread_id, started, os.path.dirname(os.path.abspath(record_path)))
 
         # Result capture + contract check (BUG-1 / BUG-3): the reviewer writes nothing,
         # the runner copies the captured payload and validates it before the lead adopts it.
