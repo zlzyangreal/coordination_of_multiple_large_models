@@ -77,6 +77,7 @@ try:
     from validate_result import load_envelope
 except Exception:  # noqa: BLE001
     load_envelope = None
+import agent_sessions  # noqa: E402
 
 SKILL_VERSION = "2.2.0"
 CALL_DIR = os.path.join("_work", "calls")
@@ -135,6 +136,109 @@ def find_rollout(thread_id):
                            f"*{thread_id}*.jsonl")
     hits = glob.glob(pattern, recursive=True)
     return hits[0] if hits else None
+
+
+def verify_rollout_existing_model(rollout_path, expected_model):
+    """Verify an existing rollout file has at least one turn_context and all match expected_model."""
+    if not rollout_path or not os.path.isfile(rollout_path):
+        return False, "rollout file missing"
+    try:
+        with open(rollout_path, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return False, f"cannot read rollout: {exc}"
+    if not raw or not raw.endswith(b"\n"):
+        return False, "existing rollout empty or unterminated"
+    models = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, "malformed JSONL in existing rollout"
+        if obj.get("type") == "turn_context":
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                return False, "turn_context missing payload"
+            m = payload.get("model")
+            if not isinstance(m, str) or not m.strip():
+                return False, "turn_context.payload.model missing or empty"
+            models.append(m.strip())
+    if not models:
+        return False, "no turn_context.model found in existing rollout"
+    unique = set(models)
+    if len(unique) != 1 or models[0] != expected_model:
+        return False, f"existing rollout models {sorted(unique)} != {expected_model!r}"
+    return True, "ok"
+
+
+def verify_rollout_turn_model(rollout_path, offset, expected_model, expected_thread_id=None):
+    """Verify ONLY newly appended complete lines from offset for turn_context.payload.model.
+
+    Never falls back to session_meta, token_usage_record, obj.get('model'), or prior turns.
+    Returns (verified: bool, actual_model: str | None, error_detail: str | None).
+    """
+    if not rollout_path or not os.path.isfile(rollout_path):
+        return False, None, "rollout file missing after call"
+    try:
+        with open(rollout_path, "rb") as fh:
+            fh.seek(max(0, int(offset)))
+            raw = fh.read()
+    except OSError as exc:
+        return False, None, f"cannot read rollout from offset {offset}: {exc}"
+    if not raw:
+        return False, None, "no new rollout bytes written in current turn"
+    if not raw.endswith(b"\n"):
+        return False, None, "rollout has unterminated trailing line in current turn"
+    models = []
+    for line_no, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return False, None, f"malformed JSONL in current turn line {line_no}: {exc}"
+        if expected_thread_id and offset == 0 and obj.get("type") == "session_meta":
+            meta_id = (obj.get("payload") or {}).get("id")
+            if meta_id and str(meta_id) != str(expected_thread_id):
+                return False, None, f"rollout session_meta.id {meta_id!r} != thread_id {expected_thread_id!r}"
+        if obj.get("type") == "turn_context":
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                return False, None, "turn_context missing payload in current turn"
+            m = payload.get("model")
+            if not isinstance(m, str) or not m.strip():
+                return False, None, "turn_context.payload.model missing or empty in current turn"
+            models.append(m.strip())
+    if not models:
+        return False, None, "no turn_context.payload.model recorded in current turn"
+    unique = set(models)
+    if len(unique) != 1:
+        return False, None, f"conflicting turn_context.payload.model values in current turn: {sorted(unique)}"
+    actual = models[0]
+    if actual != expected_model:
+        return False, actual, f"actual_model {actual!r} != requested {expected_model!r}"
+    return True, actual, None
+
+
+def build_codex_cmd(codex, cwd, model, effort, sandbox, *, resume_thread_id=None,
+                    output_path=None, codex_schema=None, ephemeral=False,
+                    prompt=None, feed_prompt=False):
+    cmd = [codex, "-a", "never", "exec", "--json", "--skip-git-repo-check",
+           "-C", cwd, "-m", model, "-c", f"model_reasoning_effort={effort}",
+           "-s", sandbox]
+    if resume_thread_id:
+        cmd += ["resume", resume_thread_id]
+    if output_path:
+        cmd += ["-o", output_path]
+    if codex_schema:
+        cmd += ["--output-schema", codex_schema]
+    if ephemeral:
+        cmd += ["--ephemeral"]
+    if not feed_prompt and prompt is not None:
+        cmd.append(prompt)
+    return cmd
 
 
 def new_request_id():
@@ -398,6 +502,9 @@ def main():
     ap.add_argument("--timeout", type=int, default=1200, help="seconds (default 1200)")
     ap.add_argument("--probe", action="store_true",
                     help="ephemeral connectivity test only; never for production")
+    ap.add_argument("--new-session-reason", default=None,
+                    choices=agent_sessions.NEW_SESSION_REASONS,
+                    help="explicit reason to start a new persistent GPT thread")
     ap.add_argument("--allow-stable-produce", action="store_true",
                     help="allow a produce call to run in the stable root during an iteration")
     ap.add_argument("--calls-dir", default=CALL_DIR)
@@ -471,7 +578,8 @@ def main():
         print("[FAIL] codex.exe not found under %LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\",
               file=sys.stderr)
         return 2
-    model = args.model or config_value("model", "gpt-6.2-sol")
+    requested_model = args.model or config_value("model", "gpt-6.2-sol")
+    model = requested_model
     effort = args.effort or config_value("model_reasoning_effort", "medium")
     if args.prompt_file:
         with open(args.prompt_file, encoding="utf-8-sig") as fh:
@@ -483,6 +591,7 @@ def main():
     if not os.path.isdir(cwd):
         print(f"[FAIL] --cd is not a directory: {cwd}", file=sys.stderr)
         return 2
+    is_probe = bool(args.probe or role == "probe")
     if common and cwd != project:
         cd_problem = workspace_guard(cwd)
         if cd_problem:
@@ -499,6 +608,44 @@ def main():
                   "workspace (--cd <candidate>); stable stays the execution end", file=sys.stderr)
             return 4
 
+    resume_thread_id = None
+    rollout_offset = 0
+    session_reused = False
+    new_session_reason = None
+    session_key = None
+    session_file = None
+    task_owner = "probe" if is_probe else agent_sessions.task_owner_for(role, agent="gpt")
+    if not is_probe:
+        def _rollout_checker(tid, expected_m):
+            return verify_rollout_existing_model(find_rollout(tid), expected_m)
+
+        try:
+            selection = agent_sessions.select_session(
+                project, "gpt", model=model, effort=effort, workspace=cwd,
+                explicit_reason=args.new_session_reason, rollout_checker=_rollout_checker)
+        except agent_sessions.AgentSessionError as exc:
+            print(f"[FAIL] session state error ({exc.code}): {exc.message}", file=sys.stderr)
+            return 2
+        session_key = selection.session_key
+        session_file = selection.session_file
+        if selection.mode == "resume" and selection.session_id:
+            rollout_before = find_rollout(selection.session_id)
+            if not rollout_before or not os.path.isfile(rollout_before):
+                print("[FAIL] selected resume thread rollout missing", file=sys.stderr)
+                return 2
+            try:
+                rollout_offset = os.path.getsize(rollout_before)
+            except OSError as exc:
+                print(f"[FAIL] cannot stat rollout before resume: {exc}", file=sys.stderr)
+                return 2
+            resume_thread_id = selection.session_id
+            session_reused = True
+        else:
+            new_session_reason = selection.new_session_reason
+            capsule = agent_sessions.context_capsule(project, "gpt")
+            if capsule:
+                prompt = capsule + "\n\n" + prompt.lstrip()
+
     request_id = args.request_id or new_request_id()
     env_request = str(env_info.get("request_id") or "").strip() if env_info else ""
     if role in REVIEW_ROLES and env_request:
@@ -507,7 +654,7 @@ def main():
                   f"request_id {env_request}", file=sys.stderr)
             return 2
         request_id = env_request
-    if role in REVIEW_ROLES and not (args.probe or role == "probe"):
+    if role in REVIEW_ROLES and not is_probe:
         binding_nonce = uuid.uuid4().hex
         trailer = (f"<!-- MMC-REVIEW-BINDING request_id={request_id} "
                    f"produce_request_id={args.produce_request_id or ''} "
@@ -527,11 +674,6 @@ def main():
         args.result_path = os.path.abspath(args.result_path)
         os.makedirs(os.path.dirname(args.result_path) or ".", exist_ok=True)
 
-    cmd = [codex, "exec", "--json", "--skip-git-repo-check", "-C", cwd,
-           "-m", model, "-c", f"model_reasoning_effort={effort}",
-           "-s", args.sandbox]
-    if args.output:
-        cmd += ["-o", args.output]
     codex_schema = None
     if args.schema:
         # codex forwards --output-schema to the Responses API with strict=true; plain
@@ -549,12 +691,16 @@ def main():
             except Exception as exc:  # noqa: BLE001
                 print(f"[FAIL] cannot derive strict schema: {exc}", file=sys.stderr)
                 return 2
-        cmd += ["--output-schema", codex_schema]
-    if args.probe or role == "probe":
-        cmd += ["--ephemeral"]
     feed_prompt = len(prompt) > 6000
-    if not feed_prompt:
-        cmd.append(prompt)
+    cmd = build_codex_cmd(
+        codex, cwd, model, effort, args.sandbox,
+        resume_thread_id=resume_thread_id,
+        output_path=args.output,
+        codex_schema=codex_schema,
+        ephemeral=is_probe,
+        prompt=prompt,
+        feed_prompt=feed_prompt,
+    )
 
     head_before = None
     scope_changes = []
@@ -661,8 +807,22 @@ def main():
     elif not info.get("usage"):
         status = "incomplete"
 
+    rollout_path_after = None if is_probe else find_rollout(thread_id)
+    actual_model = None
+    model_verified = None if is_probe else False
+    model_verify_error = None
+    if not is_probe and status == "ok":
+        ok_m, got_m, err_m = verify_rollout_turn_model(
+            rollout_path_after, rollout_offset, model, expected_thread_id=thread_id)
+        model_verified = ok_m
+        actual_model = got_m
+        if not ok_m:
+            status = "model-mismatch"
+            model_verify_error = err_m
+            info["stderr_tail"].append(f"model-mismatch: {err_m}")
+
     cleanup = None
-    if status in ("timeout", "failed", "incomplete") and not (args.probe or role == "probe"):
+    if status in ("timeout", "failed", "incomplete", "model-mismatch") and not is_probe:
         cleanup = close_turn(thread_id, started, os.path.dirname(os.path.abspath(record_path)))
 
     # Result capture + contract check (BUG-1 / BUG-3): the reviewer writes nothing,
@@ -733,9 +893,10 @@ def main():
         "request_id": request_id,
         "protocol_version": 2,
         "status": status,
-        "ephemeral": bool(args.probe or role == "probe"),
+        "ephemeral": is_probe,
         "role": role,
         "role_source": role_source,
+        "task_owner": task_owner,
         "milestone": args.milestone,
         "work_package": args.work_package,
         "produce_request_id": args.produce_request_id,
@@ -749,19 +910,33 @@ def main():
         "duration_s": call_duration,
         "cwd": cwd,
         "model": model,
+        "requested_model": requested_model,
+        "resolved_model": model,
+        "actual_model": actual_model,
+        "model_verified": model_verified,
         "effort": effort,
         "sandbox": args.sandbox,
+        "permissions": {
+            "approval_policy": "never",
+            "sandbox": args.sandbox,
+            "workspace_scope": cwd,
+        },
+        "session_reused": session_reused,
+        "reuse_supported": True,
+        "new_session_reason": new_session_reason,
+        "session_key": session_key,
+        "session_file": session_file,
         "codex": {"path": codex, "version": codex_version(codex)},
         "contract": contract,
         "workspace": workspace,
         "caller_workspace": caller_workspace,
         "iteration": iteration,
         "thread_id": thread_id,
-        "rollout_path": find_rollout(thread_id),
+        "rollout_path": rollout_path_after,
         "events_path": os.path.abspath(events_path),
         "output_path": args.output,
-        "result_path": args.result_path,
-        "result_sha256": result_hash,
+        "result_path": args.result_path if status == "ok" else None,
+        "result_sha256": result_hash if status == "ok" else None,
         "envelope_path": os.path.abspath(args.envelope) if args.envelope else None,
         "envelope_sha256": envelope_sha,
         "artifact": artifact_path,
@@ -771,7 +946,7 @@ def main():
         "codex_schema_path": codex_schema,
         "schema_valid": schema_valid,
         "schema_errors": schema_errors[:20],
-        "exit_code": info.get("exit_code"),
+        "exit_code": info.get("exit_code") if status != "model-mismatch" else 4,
         "usage": info.get("usage"),
         "final_message": info.get("final_message"),
         "quota_before": before,
@@ -786,7 +961,7 @@ def main():
         },
         "stderr_tail": info.get("stderr_tail")[-3:],
     }
-    if role in REVIEW_ROLES and not (args.probe or role == "probe") and common:
+    if role in REVIEW_ROLES and not is_probe and common and status == "ok":
         events_hash = common.sha256_file(events_path) if os.path.isfile(events_path) else None
         raw_message = str(info.get("final_message") or "")
         binding = {
@@ -812,6 +987,29 @@ def main():
             json.dump(binding, fh, ensure_ascii=False, indent=2)
         record["runner_binding_path"] = os.path.abspath(binding_path)
         record["runner_binding_sha256"] = binding["binding_sha256"]
+    if not is_probe:
+        try:
+            agent_sessions.update_session(
+                project,
+                "gpt",
+                request_id=request_id,
+                role=role,
+                requested_model=requested_model,
+                resolved_model=model,
+                actual_model=actual_model,
+                model_verified=bool(model_verified),
+                effort=effort,
+                workspace=cwd,
+                session_id=thread_id,
+                session_reused=session_reused,
+                new_session_reason=new_session_reason,
+                status=status,
+                started_at=started_iso,
+                finished_at=finished_iso,
+                summary=info.get("final_message"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
     with open(record_path, "w", encoding="utf-8") as fh:
         json.dump(record, fh, ensure_ascii=False, indent=2)
     if reserved and review_budget:
@@ -824,6 +1022,9 @@ def main():
         print(f"[WARN] contract drift: repo is v{contract['current']}, session pinned "
               f"v{contract['pinned']}; this call used the pinned contract - record the deviation",
               file=sys.stderr)
+    if status == "model-mismatch":
+        print(f"[FAIL] model verification failed: {model_verify_error}", file=sys.stderr)
+        return 4
     if status == "timeout":
         return 124
     if status == "schema-invalid":

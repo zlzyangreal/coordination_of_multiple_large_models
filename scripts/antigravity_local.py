@@ -17,6 +17,7 @@ import re
 import socket
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -364,7 +365,7 @@ def find_project_id(cwd):
         for item in resources:
             folder = (item.get("gitFolder") or {}).get("folderUri") or ""
             if folder.startswith("file:///"):
-                raw = folder[len("file:///"):]
+                raw = urllib.parse.unquote(folder[len("file:///"):])
                 candidate = "/" + raw if not re.match(r"^[A-Za-z]:/", raw) else raw
                 if os.path.normcase(os.path.realpath(candidate)) == target:
                     return data.get("id") or path.stem
@@ -430,7 +431,16 @@ def parse_transcript_full(path, nonce=None, max_bytes=64 * 1024 * 1024):
         raise AntigravityError("incomplete", "no final PLANNER_RESPONSE content")
     if "<truncated" in final:
         raise AntigravityError("protocol_mismatch", "transcript response carries a truncation marker")
-    return final.strip(), steps, {"mtime": path.stat().st_mtime, "size": path.stat().st_size}
+    planner_models = [
+        s.get("model")
+        for s in steps
+        if s.get("type") == "PLANNER_RESPONSE"
+    ]
+    return final.strip(), steps, {
+        "mtime": path.stat().st_mtime,
+        "size": path.stat().st_size,
+        "planner_models": planner_models,
+    }
 
 
 def wait_for_result(runtime, client, conversation_id, nonce, timeout=1200, poll_interval=0.5):
@@ -446,7 +456,8 @@ def wait_for_result(runtime, client, conversation_id, nonce, timeout=1200, poll_
             try:
                 final, steps, meta = parse_transcript_full(transcript, nonce=nonce)
                 return {"status": "ok", "final_message": final, "transcript_path": str(transcript),
-                        "events": steps, "meta": meta, "run_state": state}
+                        "events": steps, "meta": meta, "run_state": state,
+                        "planner_models": meta.get("planner_models", [])}
             except AntigravityError as exc:
                 if exc.code != "incomplete":
                     raise

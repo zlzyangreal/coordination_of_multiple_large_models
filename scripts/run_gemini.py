@@ -26,6 +26,7 @@ if hasattr(sys.stderr, "reconfigure"):
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import antigravity_local as ag  # noqa: E402
+import agent_sessions  # noqa: E402
 import gate_common as common  # noqa: E402
 import run_gpt  # noqa: E402
 import validate_result  # noqa: E402
@@ -103,6 +104,18 @@ def role_policy_problem(role, probe=False):
     return None
 
 
+def verify_gemini_planner_models(planner_models, resolved_model):
+    """Verify every PLANNER_RESPONSE.model in the current turn matches resolved_model."""
+    if not isinstance(planner_models, list) or not planner_models:
+        return False, None, "model_mismatch: no PLANNER_RESPONSE.model recorded in transcript"
+    for item in planner_models:
+        if not isinstance(item, str) or not item.strip():
+            return False, None, "model_mismatch: empty or missing PLANNER_RESPONSE.model in transcript step"
+        if item.strip() != resolved_model:
+            return False, item.strip(), f"model_mismatch: expected {resolved_model!r}, got {item.strip()!r} in {planner_models!r}"
+    return True, resolved_model, None
+
+
 def build_binding(kind, record, raw_message):
     binding = {
         "kind": kind,
@@ -156,6 +169,9 @@ def main():
     ap.add_argument("--envelope", default=None)
     ap.add_argument("--timeout", type=int, default=1200)
     ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--new-session-reason", default=None,
+                    choices=agent_sessions.NEW_SESSION_REASONS,
+                    help="explicit reason recorded for new conversation")
     ap.add_argument("--allow-stable-produce", action="store_true")
     ap.add_argument("--calls-dir", default=os.path.join("_work", "calls"))
     ap.add_argument("--ledger", default=os.path.join("_work", "quota_ledger.md"))
@@ -319,9 +335,31 @@ def main():
             return 2
         reserved = True
 
+    is_probe = bool(role == "probe" or args.probe)
+    session_mode = "ephemeral_probe"
+    session_key = None
+    session_file = None
+    new_session_reason = None
+    task_owner = "probe" if is_probe else agent_sessions.task_owner_for(role, agent="gemini")
+    if not is_probe:
+        try:
+            selection = agent_sessions.select_session(
+                project, "gemini", model=resolved_model, effort=resolved_effort,
+                workspace=cwd, explicit_reason=args.new_session_reason)
+        except agent_sessions.AgentSessionError as exc:
+            print(f"[FAIL] session state error ({exc.code}): {exc.message}", file=sys.stderr)
+            return 2
+        session_mode = selection.session_mode
+        session_key = selection.session_key
+        session_file = selection.session_file
+        new_session_reason = selection.new_session_reason
+        capsule = agent_sessions.context_capsule(project, "gemini")
+        if capsule:
+            prompt = capsule + "\n\n" + prompt.lstrip()
+
     nonce = uuid.uuid4().hex
     kind = "review" if role in REVIEW_ROLES else ("plan" if role == "plan" else "produce")
-    if role == "probe":
+    if is_probe:
         wire_prompt = prompt.rstrip() + f"\n\n<!-- MMC-PROBE-BINDING request_id={request_id} nonce={nonce} -->\n"
     else:
         wire_prompt, trailer = ag.inject_trailer(prompt, kind, request_id, nonce,
@@ -338,6 +376,7 @@ def main():
     transcript_path = None
     transcript_hash = None
     events_hash = None
+    planner_models = []
     try:
         conv_id, _conv = client.create_conversation(wire_prompt, title, resolved_model, project_id=project_id,
                                                     tags=[ag.TAG, role, request_id])
@@ -346,6 +385,7 @@ def main():
         raw_message = result["final_message"]
         transcript_path = result["transcript_path"]
         transcript_hash = ag.sha256_file(transcript_path)
+        planner_models = result.get("planner_models") or []
         event_log.append({"type": "finished", "at": now_iso(), "run_state": result.get("run_state"),
                           "transcript_path": transcript_path})
         status = "ok"
@@ -353,6 +393,17 @@ def main():
         status = "timeout" if exc.code == "timeout" else "failed"
         err = f"{exc.code}: {exc.message}"
         event_log.append({"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message})
+
+    actual_model = None
+    model_verified = None if is_probe else False
+    if not is_probe and status == "ok":
+        ok_m, got_m, err_m = verify_gemini_planner_models(planner_models, resolved_model)
+        model_verified = ok_m
+        actual_model = got_m
+        if not ok_m:
+            status = "model-mismatch"
+            err = err_m
+            event_log.append({"type": "error", "at": now_iso(), "code": "model_mismatch", "message": err_m})
     if conv_id:
         transcript_candidate = os.path.join(runtime["transcript_root"], conv_id, ".system_generated", "logs", "transcript_full.jsonl")
         if os.path.isfile(transcript_candidate):
@@ -424,9 +475,10 @@ def main():
         "request_id": request_id,
         "protocol_version": 2,
         "status": status,
-        "ephemeral": bool(args.probe or role == "probe"),
+        "ephemeral": is_probe,
         "role": role,
         "role_source": role_source,
+        "task_owner": task_owner,
         "milestone": args.milestone,
         "work_package": args.work_package,
         "produce_request_id": args.produce_request_id,
@@ -439,14 +491,29 @@ def main():
         "model": model,
         "requested_model": args.model or "auto",
         "resolved_model": resolved_model,
+        "actual_model": actual_model,
+        "model_verified": model_verified,
         "effort": resolved_effort,
         "effort_source": effort_source,
         "sandbox": args.sandbox,
+        "permissions": {
+            "scope": "workspace",
+            "grant": "authority",
+            "app_owned": True,
+            "sandbox": args.sandbox,
+        },
         "lane": "gemini",
         "antigravity": {"version": runtime.get("version"), "language_server": runtime.get("language_server"),
                         "pid": runtime.get("pid"), "port": runtime.get("port"),
                         "hub_path": runtime.get("hub_path"), "isolation": "detected-not-prevented"},
         "conversation_id": conv_id,
+        "reuse_supported": False,
+        "session_reused": False,
+        "session_mode": session_mode,
+        "reuse_limitation": agent_sessions.GEMINI_REUSE_LIMITATION,
+        "new_session_reason": new_session_reason,
+        "session_key": session_key,
+        "session_file": session_file,
         "transcript_path": transcript_path,
         "transcript_sha256": transcript_hash,
         "events_sha256": events_hash,
@@ -462,7 +529,7 @@ def main():
         "schema_path": os.path.abspath(args.schema) if args.schema else None,
         "schema_valid": schema_valid,
         "schema_errors": schema_errors[:20],
-        "exit_code": None if status == "ok" else 1,
+        "exit_code": None if status == "ok" else (4 if status == "model-mismatch" else 1),
         "final_message": raw_message,
         "binding_nonce": nonce,
         "contract": run_gpt.contract_info(),
@@ -499,6 +566,29 @@ def main():
     if role == "produce" and head_before and common:
         after = common.git_output(cwd, "rev-parse", "HEAD")
         record["authority"]["head_after"] = after
+    if not is_probe:
+        try:
+            agent_sessions.update_session(
+                project,
+                "gemini",
+                request_id=request_id,
+                role=role,
+                requested_model=args.model or "auto",
+                resolved_model=resolved_model,
+                actual_model=actual_model,
+                model_verified=bool(model_verified),
+                effort=resolved_effort,
+                workspace=cwd,
+                session_id=conv_id,
+                session_reused=False,
+                new_session_reason=new_session_reason,
+                status=status,
+                started_at=started_iso,
+                finished_at=finished_iso,
+                summary=raw_message,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
     with open(record_path, "w", encoding="utf-8") as fh:
         json.dump(record, fh, ensure_ascii=False, indent=2)
     if reserved and review_budget:
@@ -510,6 +600,8 @@ def main():
         return 124
     if status == "schema-invalid":
         return 3
+    if status == "model-mismatch":
+        return 4
     if scope_violation:
         return 4
     return 0 if status == "ok" else 1

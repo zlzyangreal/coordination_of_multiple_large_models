@@ -134,7 +134,8 @@
         "failed",
         "timeout",
         "incomplete",
-        "schema-invalid"
+        "schema-invalid",
+        "model-mismatch"
       ]
     },
     "ephemeral": {
@@ -425,6 +426,72 @@
     "requested_model": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "actual_model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model_verified": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "session_reused": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "reuse_supported": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "session_mode": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reuse_limitation": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "new_session_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "task_owner": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "permissions": {
+      "type": [
+        "object",
         "null"
       ]
     }
