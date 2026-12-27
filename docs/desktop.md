@@ -1,6 +1,6 @@
-# 桌面版（Electron）验证清单 — 本版本未实测
+# 桌面版（Electron）验证清单
 
-v3.0.0 的发布声明只覆盖 **DSH 0.2.1-rc.3 Web Profile / Windows 11 x64**。桌面版没有在本次交付中执行真实安装与 UI 验证，因此**不作支持声明**。下面是给用户的验证清单；全部通过后可按同样方式启用。
+当前版本已在 **DSH 0.4.0-rc.1 Desktop Profile / Windows 11 x64** 实测：插件加载、`coordination` 工具调用与 `dsh-our-free-model` 3.2.8 的扩展判定（`enabled`）均通过。下面是完整的手工验证清单，其余界面项仍建议按清单逐项确认。
 
 ## 为什么不能由 CLI 安装桌面 Profile
 

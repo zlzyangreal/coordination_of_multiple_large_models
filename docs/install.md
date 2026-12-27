@@ -1,6 +1,6 @@
 # 安装、验证、升级与卸载
 
-支持范围：**DSH 0.2.1-rc.3 Web Profile，Windows 11 x64**。桌面（Electron）Profile 预期可用，但本版本**未实测**，见 [desktop.md](desktop.md)。
+支持范围：**DSH 0.4.0-rc.1，Windows 11 x64**。已在 Desktop（Electron）Profile 实测插件加载、`coordination` 工具与 `dsh-our-free-model` 3.2.8 的扩展判定（`enabled`）；Web Profile 未单独复测，见 [desktop.md](desktop.md)。
 
 ## 1. 安装到独立验证 Profile（推荐）
 

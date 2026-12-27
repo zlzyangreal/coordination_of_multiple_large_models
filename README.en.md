@@ -93,8 +93,9 @@ dsh --profile coordination-verify --port 0 --no-open
 Open the printed URL, go to **Settings → Multi-model coordination**, press **pass and enable**
 once, and only then turn the switch ON. See `docs/install.md` and `docs/workflow.md`.
 
-Supported platform: **DSH 0.2.1-rc.3, Web profile and desktop, Windows 11 x64**. The desktop app
-was verified end to end for 3.2.0 (restart, one-click review, workspace board).
+Supported platform: **DSH 0.4.0-rc.1, desktop profile, Windows 11 x64**. The desktop app was
+verified for plugin loading, the `coordination` tool and the `dsh-our-free-model` extension verdict
+(upgraded to 3.2.8: `enabled`); the Web profile was not re-tested separately.
 
 ## Sync
 

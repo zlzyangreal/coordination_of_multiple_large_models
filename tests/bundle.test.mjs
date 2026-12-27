@@ -14,7 +14,7 @@ test('bundle manifest is complete and dependency-free', () => {
   assert.equal(pkg.name, 'dsh-multimodel-coordination')
   assert.equal(pkg.version, skillVersion, 'package.json and SKILL.md versions must agree')
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
-  assert.equal(pkg.engines.dsh, '0.2.1-rc.3')
+  assert.equal(pkg.engines.dsh, '^0.4.0-rc.1')
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(pkg.dsh.client.platform, 'web')
   assert.equal(pkg.dependencies, undefined)

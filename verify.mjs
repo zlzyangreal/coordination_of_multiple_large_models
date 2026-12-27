@@ -14,7 +14,7 @@ const contract = await loadContract(root)
 const digest = await packageDigest(root)
 const checks = [
   { id: 'version', ok: pkg.version === skillVersion, detail: pkg.version },
-  { id: 'engines.dsh', ok: pkg.engines?.dsh === '0.2.1-rc.3', detail: pkg.engines?.dsh },
+  { id: 'engines.dsh', ok: pkg.engines?.dsh === '^0.4.0-rc.1', detail: pkg.engines?.dsh },
   { id: 'bundle', ok: pkg.dsh?.bundle?.patch === './cordis.patch.yml', detail: pkg.dsh?.bundle?.patch },
   { id: 'client', ok: pkg.dsh?.client?.platform === 'web', detail: pkg.dsh?.client?.platform },
   { id: 'contract', ok: contract.ok, detail: contract.ok ? `${contract.ruleCount} rules` : contract.errors.join('; ') },

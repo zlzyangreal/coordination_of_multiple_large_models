@@ -126,8 +126,9 @@ desktop profile is managed by the Electron app. The plugin adds:
   dedupe, redaction, rotation and retention under `$DSH_HOME/coordination/`; no auto-fix, upload or
   git inclusion.
 
-Supported platform for v3.0.4: DSH **0.2.1-rc.3 Web profile on Windows 11 x64**. Desktop is
-expected but unverified; see `docs/desktop.md`. Enforcement covers the plugin's own controlled
+Supported platform: DSH **0.4.0-rc.1 desktop profile on Windows 11 x64** (plugin loading, the
+`coordination` tool and the `dsh-our-free-model` 3.2.8 extension verdict verified). The Web profile
+was not re-tested separately; see `docs/desktop.md`. Enforcement covers the plugin's own controlled
 paths only (rule 38).
 
 ## Scripts

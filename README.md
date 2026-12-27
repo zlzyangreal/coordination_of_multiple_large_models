@@ -43,7 +43,7 @@
 
 ### 3.0.0 DSH 原生多模型协作插件
 
-同一个仓库现在也是可安装的 DSH Bundle（`package.json` → `dsh.bundle`、`cordis.patch.yml`、`lib/`）。新增：默认 **OFF** 的全局总开关；开关 ON 时宿主注入 **40 条规则契约**，会话确认前拒绝其他工具（规则先行，不依赖 agent 主动读 SKILL.md）；**版本锁定 + 用户验证后激活**（运行版本与包摘要都匹配上次验证值才可启用，新版本在独立验证 Profile 暂存）；设置页按维护者声明列出可选扩展，安装需确认且先装为禁用、再单独验证启用；本地 I0–I3 JSONL 日志（按日轮转、去重、脱敏、留存，不自动修复/上传/进 Git）。支持范围为 **DSH 0.2.1-rc.3 Web Profile / Windows 11 x64**；桌面版预期可用但本版未实测，见 `docs/desktop.md`。
+同一个仓库现在也是可安装的 DSH Bundle（`package.json` → `dsh.bundle`、`cordis.patch.yml`、`lib/`）。新增：默认 **OFF** 的全局总开关；开关 ON 时宿主注入 **40 条规则契约**，会话确认前拒绝其他工具（规则先行，不依赖 agent 主动读 SKILL.md）；**版本锁定 + 用户验证后激活**（运行版本与包摘要都匹配上次验证值才可启用，新版本在独立验证 Profile 暂存）；设置页按维护者声明列出可选扩展，安装需确认且先装为禁用、再单独验证启用；本地 I0–I3 JSONL 日志（按日轮转、去重、脱敏、留存，不自动修复/上传/进 Git）。当前支持范围：**DSH 0.4.0-rc.1 / Windows 11 x64**。已在 Desktop Profile 实测插件加载、`coordination` 工具与 `dsh-our-free-model` 扩展判定（升级至 3.2.8 后为 `enabled`）；Web Profile 未单独复测，见 `docs/desktop.md`。
 
 ### 2.4.0 人类治理的决策权
 

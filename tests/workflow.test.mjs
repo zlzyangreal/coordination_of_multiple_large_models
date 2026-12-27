@@ -35,6 +35,37 @@ async function workspace() {
   return root
 }
 
+function sessionQueryMock({ parent = [{ id: 'c1' }], child = { provider: 'p', model: 'm1' }, disposed = [] } = {}) {
+  return {
+    async observeSession(id) {
+      if (String(id) === 's1') {
+        return {
+          projections: { values: { subagentCatalog: parent } },
+          [Symbol.dispose]() { disposed.push('parent') },
+        }
+      }
+      const values = child
+        ? { modelSelection: { lastUsed: null, next: { provider: child.provider, model: child.model } } }
+        : {}
+      return {
+        projections: { values },
+        [Symbol.dispose]() { disposed.push(`child:${id}`) },
+      }
+    },
+  }
+}
+
+function ctxWith({ parent, child, disposed = [], subagents = false } = {}) {
+  const query = sessionQueryMock({ parent, child, disposed })
+  return {
+    get(name) {
+      if (name === 'sessionQuery') return query
+      if (name === 'subagents' && subagents) return { listDescendants: async () => [] }
+      return undefined
+    },
+  }
+}
+
 function fakeResponse() {
   const chunks = []
   const headers = {}
@@ -244,59 +275,64 @@ test('workflow: verifyChild reports an unavailable service as unverified', async
 
 test('workflow: verifyChild refuses a child outside the session catalog', async () => {
   const root = await workspace()
-  const subagent = { listChildren: async () => [{ childId: 'other', model: 'm1' }] }
+  const disposed = []
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith({ parent: [{ id: 'other' }], disposed }),
     engine: engineReturning({ ok: true }), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.verifyChild('s1', 'c1', 'm1')
   assert.equal(value.ok, false)
   assert.equal(value.verified, true)
   assert.match(value.reason, /not in this session/)
+  assert.deepEqual(disposed, ['parent'])
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
 
 test('workflow: verifyChild refuses a child that ran a different model', async () => {
   const root = await workspace()
-  const subagent = { listChildren: async () => [{ childId: 'c1', model: 'other-model' }] }
+  const disposed = []
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith({ child: { provider: 'p', model: 'other-model' }, disposed }),
     engine: engineReturning({ ok: true }), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.verifyChild('s1', 'c1', 'm1')
   assert.equal(value.ok, false)
   assert.equal(value.verified, true)
   assert.match(value.reason, /other-model/)
+  assert.deepEqual(disposed, ['parent', 'child:c1'])
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
 
 test('workflow: verifyChild accepts the assigned model', async () => {
   const root = await workspace()
-  const subagent = { listChildren: async () => [{ childId: 'c1', model: 'm1' }] }
+  const disposed = []
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith({ disposed }),
     engine: engineReturning({ ok: true }), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.verifyChild('s1', 'c1', 'm1')
   assert.equal(value.ok, true)
   assert.equal(value.verified, true)
+  assert.equal(value.model, 'm1')
+  assert.deepEqual(disposed, ['parent', 'child:c1'])
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
 
 test('workflow: verifyChild treats a child without a reported model as unverified', async () => {
   const root = await workspace()
-  const subagent = { listChildren: async () => [{ childId: 'c1' }] }
+  const disposed = []
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith({ child: null, disposed }),
     engine: engineReturning({ ok: true }), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.verifyChild('s1', 'c1', 'm1')
   assert.equal(value.ok, false)
   assert.equal(value.verified, false)
   assert.match(value.reason, /no model/)
+  assert.deepEqual(disposed, ['parent', 'child:c1'])
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
@@ -304,9 +340,8 @@ test('workflow: verifyChild treats a child without a reported model as unverifie
 test('workflow: a result without a parent session is refused before python runs', async () => {
   const root = await workspace()
   const calls = []
-  const subagent = { listChildren: async () => [{ childId: 'c1', model: 'm1' }] }
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith(),
     engine: engineReturning({ ok: true }, calls), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.run('result', { task: 't1', node: 'n1', child_session: 'c1', child_model: 'm1' })
@@ -320,9 +355,8 @@ test('workflow: a result without a parent session is refused before python runs'
 test('workflow: the artifact path is refused while a subagent service exists', async () => {
   const root = await workspace()
   const calls = []
-  const subagent = { listChildren: async () => [] }
   const bridge = new WorkflowBridge({
-    ctx: { get: (name) => (name === 'subagent' ? subagent : undefined) },
+    ctx: ctxWith({ subagents: true }),
     engine: engineReturning({ ok: true }, calls), projectRoot: root, homeRoot: root, root,
   })
   const value = await bridge.run('result', { task: 't1', node: 'n1', artifact: 'a.md', no_subagent: true })
