@@ -630,6 +630,121 @@ def test_gpt_helpers(work: Path) -> None:
         f"rc={busy_proc.returncode} event_files={busy_event_files} output_exists={busy_output.exists()} result_exists={busy_result.exists()} stderr={busy_proc.stderr.strip()}",
     )
 
+    # Resume thread mismatch in run_gpt.main() fails closed (status=failed, no result/binding/ok, lock released)
+    mismatch_proj = work / "resume_mismatch_proj"
+    (mismatch_proj / "_work").mkdir(parents=True, exist_ok=True)
+    (mismatch_proj / "_work" / "facts_pack.md").write_text("# Facts Pack\n\n- item: ok\n", encoding="utf-8")
+    mismatch_rollout = mismatch_proj / "thr-expected.jsonl"
+    mismatch_rollout.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "thr-expected"}}) + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\n",
+        encoding="utf-8",
+    )
+    agent_sessions.update_session(
+        str(mismatch_proj),
+        "gpt",
+        request_id="R-GPT-MISMATCH-PRIOR",
+        role="review",
+        requested_model="gpt-6.2-sol",
+        resolved_model="gpt-6.2-sol",
+        actual_model="gpt-6.2-sol",
+        model_verified=True,
+        effort="medium",
+        workspace=str(mismatch_proj),
+        session_id="thr-expected",
+        session_reused=False,
+        new_session_reason="initial",
+        status="ok",
+        started_at="2026-12-27T20:00:00+08:00",
+        finished_at="2026-12-27T20:00:05+08:00",
+        summary="Prior session before resume thread mismatch test.",
+    )
+    mismatch_calls_dir = mismatch_proj / "_work" / "calls"
+    mismatch_schema = mismatch_proj / "review_schema.json"
+    mismatch_schema.write_text(
+        json.dumps(
+            {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"],
+                "additionalProperties": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mismatch_envelope = mismatch_proj / "envelope.md"
+    mismatch_envelope.write_text("# review envelope\n", encoding="utf-8")
+    mismatch_output = mismatch_proj / "review_output.json"
+    mismatch_result = mismatch_proj / "review_result.json"
+    mismatch_stub = work / "resume_mismatch_stub.py"
+    mismatch_stub.write_text(
+        "import json, os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import run_gpt\n"
+        "proj = sys.argv[2]\n"
+        "rollout_p = sys.argv[3]\n"
+        "output_p = sys.argv[4]\n"
+        "os.chdir(proj)\n"
+        "def fake_run(cmd, cwd, prompt, events_path, timeout, feed_prompt):\n"
+        "    assert 'resume' in cmd and 'thr-expected' in cmd, cmd\n"
+        "    open(events_path, 'w', encoding='utf-8').write('')\n"
+        "    with open(output_p, 'w', encoding='utf-8') as fh:\n"
+        "        json.dump({'ok': True}, fh)\n"
+        "    return {'thread_id': 'thr-other', 'usage': {'in': 1, 'out': 1}, 'exit_code': 0, 'final_message': '{\"ok\": true}', 'timed_out': False, 'stderr_tail': []}\n"
+        "run_gpt.resolve_codex = lambda: 'stub-codex.exe'\n"
+        "run_gpt.codex_version = lambda _p: '0.180.0-stub'\n"
+        "run_gpt.quota_snapshot = lambda: {'source': 'stub', 'used': 0, 'tier': 'green'}\n"
+        "run_gpt.facts_guard = lambda _env: None\n"
+        "run_gpt.authority_guard = lambda *_a, **_kw: None\n"
+        "if run_gpt.review_budget:\n"
+        "    run_gpt.review_budget.preflight = lambda *_a, **_kw: (0, {'prior_attempts': 0, 'review_calls': 5, 'prior_minutes': 0, 'review_minutes': 30})\n"
+        "    run_gpt.review_budget.finalize = lambda *_a, **_kw: None\n"
+        "run_gpt.find_rollout = lambda tid: rollout_p if tid == 'thr-expected' else None\n"
+        "run_gpt.run = fake_run\n"
+        "sys.argv = ['run_gpt.py', '--role', 'review', '--model', 'gpt-6.2-sol', '--effort', 'medium', '--cd', proj, '--prompt', 'hi', '--no-ledger', "
+        "'--schema', os.path.join(proj, 'review_schema.json'), '--envelope', os.path.join(proj, 'envelope.md'), "
+        "'--output', output_p, "
+        "'--result-path', os.path.join(proj, 'review_result.json'), '--milestone', 'M1', "
+        "'--calls-dir', os.path.join(proj, '_work', 'calls')]\n"
+        "raise SystemExit(run_gpt.main())\n",
+        encoding="utf-8",
+    )
+    mismatch_proc = subprocess.run(
+        [sys.executable, str(mismatch_stub), HERE, str(mismatch_proj), str(mismatch_rollout), str(mismatch_output)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    mismatch_bindings = list(mismatch_calls_dir.glob("*.binding.json")) if mismatch_calls_dir.exists() else []
+    mismatch_records = [
+        p for p in (mismatch_calls_dir.glob("*.json") if mismatch_calls_dir.exists() else [])
+        if not p.name.endswith(".binding.json") and not p.name.endswith(".codex-schema.json")
+    ]
+    mismatch_rec = json.loads(mismatch_records[0].read_text(encoding="utf-8")) if mismatch_records else {}
+    mismatch_sess = agent_sessions.load_session(str(mismatch_proj), "gpt")
+    reacquired_after_mismatch = False
+    with run_gpt.acquire_thread_lock(str(mismatch_proj), "thr-expected", timeout=0.0):
+        reacquired_after_mismatch = True
+    check(
+        "gpt: run_gpt.main fails closed on resume thread_id mismatch without result/binding/ok and releases lock",
+        mismatch_proc.returncode != 0
+        and not mismatch_result.exists()
+        and not mismatch_bindings
+        and mismatch_rec.get("status") == "failed"
+        and mismatch_rec.get("status") != "ok"
+        and mismatch_rec.get("result_path") is None
+        and "runner_binding_path" not in mismatch_rec
+        and any("resume-thread-mismatch" in str(line) for line in mismatch_rec.get("stderr_tail", []))
+        and mismatch_sess.get("status") != "ok"
+        and reacquired_after_mismatch,
+        f"rc={mismatch_proc.returncode} status={mismatch_rec.get('status')} "
+        f"result_exists={mismatch_result.exists()} bindings={mismatch_bindings} "
+        f"stderr_tail={mismatch_rec.get('stderr_tail')} sess_status={mismatch_sess.get('status')} "
+        f"reacquired={reacquired_after_mismatch} stderr={mismatch_proc.stderr.strip()}",
+    )
+
 
 def test_gemini_helpers(work: Path) -> None:
     # verify_gemini_planner_models
