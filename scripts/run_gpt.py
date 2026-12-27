@@ -713,6 +713,7 @@ def main():
             return 4
 
     resume_thread_id = None
+    rollout_before = None
     rollout_offset = 0
     session_reused = False
     new_session_reason = None
@@ -930,7 +931,19 @@ def main():
         elif not info.get("usage"):
             status = "incomplete"
 
-        rollout_path_after = None if is_probe else find_rollout(thread_id)
+        rollout_path_after = None
+        if not is_probe:
+            if resume_thread_id:
+                if not thread_id or thread_id != resume_thread_id:
+                    if status == "ok":
+                        status = "failed"
+                    info["stderr_tail"].append(
+                        f"resume-thread-mismatch: expected {resume_thread_id}, got {thread_id!r}"
+                    )
+                else:
+                    rollout_path_after = rollout_before
+            else:
+                rollout_path_after = find_rollout(thread_id)
         actual_model = None
         model_verified = None if is_probe else False
         model_verify_error = None
