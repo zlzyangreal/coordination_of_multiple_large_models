@@ -101,9 +101,19 @@ RESPONSIBILITIES: dict[str, dict[str, str | None]] = {
     for owner, spec in ROLE_OWNERS.items()
 }
 
-_GPT_RE = re.compile(r"(?:^|[:/_-])(codex|gpt|openai|astra|sol)(?:$|[:/_-])", re.IGNORECASE)
-_GEMINI_RE = re.compile(r"(?:^|[:/_-])(gemini|google|hydrogen|carbon)(?:$|[:/_-])", re.IGNORECASE)
-_DEEPSEEK_RE = re.compile(r"(?:^|[:/_-])(dsh|deepseek)(?:$|[:/_-])", re.IGNORECASE)
+_GPT_RE = re.compile(r"(?:^|[:/_\s.-])(codex|gpt|openai|astra|sol)(?:$|[:/_\s.-])", re.IGNORECASE)
+_GEMINI_RE = re.compile(r"(?:^|[:/_\s.-])(gemini|google|hydrogen|carbon)(?:$|[:/_\s.-])", re.IGNORECASE)
+_DEEPSEEK_RE = re.compile(r"(?:^|[:/_\s.-])(dsh|deepseek)(?:$|[:/_\s.-])", re.IGNORECASE)
+
+_PROTECTED_LANE_OWNERS: dict[str, str] = {
+    "codex": "gpt",
+    "gpt": "gpt",
+    "openai": "gpt",
+    "gemini": "gemini",
+    "google": "gemini",
+    "dsh": "deepseek",
+    "deepseek": "deepseek",
+}
 
 
 def _extract_fields(assignee: Any) -> tuple[str, str, str]:
@@ -122,34 +132,76 @@ def _extract_fields(assignee: Any) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def normalize_owner(assignee: Any) -> str | None:
-    """Normalize an assignee dict or string into 'gpt', 'gemini', 'deepseek', or None."""
+def _detect_token_owners(token: str) -> set[str]:
+    owners: set[str] = set()
+    if not token:
+        return owners
+    if _GPT_RE.search(token):
+        owners.add("gpt")
+    if _GEMINI_RE.search(token):
+        owners.add("gemini")
+    if _DEEPSEEK_RE.search(token):
+        owners.add("deepseek")
+    return owners
+
+
+def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
+    """Resolve assignee into (owner, conflict_code, conflict_message, lane_lower).
+
+    Explicit protected lanes take precedence and must not be overridden by
+    conflicting provider/model names. Explicit non-protected lanes (e.g. 'http')
+    cannot be promoted to a protected role via provider/model labels.
+    """
     lane, provider, model = _extract_fields(assignee)
     lane_l = lane.lower()
     provider_l = provider.lower()
     model_l = model.lower()
 
     if not (lane_l or provider_l or model_l):
-        return None
+        return None, None, "", ""
 
-    if lane_l == "codex":
-        return "gpt"
-    if lane_l == "gemini":
-        return "gemini"
+    provider_owners = _detect_token_owners(provider_l)
+    model_owners = _detect_token_owners(model_l)
+    field_owners = provider_owners | model_owners
 
-    for token in (provider_l, model_l):
-        if token and _GPT_RE.search(token):
-            return "gpt"
-    for token in (provider_l, model_l):
-        if token and _GEMINI_RE.search(token):
-            return "gemini"
-    for token in (lane_l, provider_l, model_l):
-        if token and _DEEPSEEK_RE.search(token):
-            return "deepseek"
+    if len(provider_owners) > 1 or len(model_owners) > 1 or len(field_owners) > 1:
+        return (
+            None,
+            "assignee_identity_conflict",
+            f"conflicting provider/model identities {sorted(field_owners)} in assignee",
+            lane_l,
+        )
 
-    if lane_l == "dsh":
-        return "deepseek"
-    return None
+    if lane_l:
+        lane_owner = _PROTECTED_LANE_OWNERS.get(lane_l)
+        if lane_owner is None:
+            if field_owners:
+                return (
+                    None,
+                    "unprotected_lane_spoof",
+                    f"non-protected lane {lane!r} cannot claim protected role {sorted(field_owners)}",
+                    lane_l,
+                )
+            return None, None, "", lane_l
+
+        if field_owners and field_owners != {lane_owner}:
+            return (
+                None,
+                "assignee_identity_conflict",
+                f"explicit lane {lane!r} ({lane_owner}) conflicts with provider/model identity {sorted(field_owners)}",
+                lane_l,
+            )
+        return lane_owner, None, "", lane_l
+
+    if len(field_owners) == 1:
+        return next(iter(field_owners)), None, "", ""
+    return None, None, "", ""
+
+
+def normalize_owner(assignee: Any) -> str | None:
+    """Normalize an assignee dict or string into 'gpt', 'gemini', 'deepseek', or None."""
+    owner, _, _, _ = _resolve_assignee(assignee)
+    return owner
 
 
 def is_gpt_assignee(assignee: Any) -> bool:
@@ -188,19 +240,22 @@ def validate_fallback_reason(reason: Any) -> tuple[bool, str | None, str]:
 
 
 def can_remediate(producer: Any, actor: Any, fallback_reason: str | None = None) -> bool:
-    """Return True iff `actor` may remediate a finding on work produced by `producer`."""
-    actor_owner = normalize_owner(actor)
-    producer_owner = normalize_owner(producer)
-    if actor_owner in ("gpt", "deepseek"):
+    """Return True iff `actor` may remediate a finding on work produced by `producer`.
+
+    Only explicit Gemini-owned work may be remediated by Gemini.
+    Unknown/missing producers, non-Gemini producers, and fallback reasons
+    never grant remediation permission.
+    """
+    del fallback_reason  # Audit-only parameter; never authorizes remediation.
+    actor_owner, actor_conflict, _, _ = _resolve_assignee(actor)
+    producer_owner, producer_conflict, _, _ = _resolve_assignee(producer)
+    if actor_conflict is not None or producer_conflict is not None:
         return False
     if actor_owner not in PRODUCTION_OWNERS:
         return False
-    if producer_owner is None:
-        return True
-    if actor_owner == producer_owner:
-        return True
-    ok, valid_reason, _ = validate_fallback_reason(fallback_reason)
-    return bool(ok and valid_reason in FALLBACK_REASONS)
+    if producer_owner is None or producer_owner not in PRODUCTION_OWNERS:
+        return False
+    return actor_owner == producer_owner
 
 
 def validate_transition(
@@ -217,8 +272,8 @@ def validate_transition(
     except (TypeError, ValueError):
         attempt = 1
 
-    prev_owner = normalize_owner(previous_assignee)
-    next_owner = normalize_owner(next_assignee)
+    prev_owner, prev_conflict_code, prev_conflict_msg, _ = _resolve_assignee(previous_assignee)
+    next_owner, next_conflict_code, next_conflict_msg, next_lane_l = _resolve_assignee(next_assignee)
 
     reason_ok, clean_reason, reason_msg = validate_fallback_reason(fallback_reason)
     if not reason_ok:
@@ -234,12 +289,15 @@ def validate_transition(
         }
 
     if kind == "review":
-        if next_owner != "gpt":
+        if next_conflict_code is not None or next_owner != "gpt":
+            msg = "review node must be assigned to independent GPT/codex supervisor"
+            if next_conflict_msg:
+                msg = f"{msg} ({next_conflict_msg})"
             return {
                 "ok": False,
                 "allowed": False,
                 "code": "review_requires_gpt",
-                "message": "review node must be assigned to independent GPT/codex supervisor",
+                "message": msg,
                 "reassigned": bool(prev_owner and next_owner and prev_owner != next_owner),
                 "previous_owner": prev_owner,
                 "next_owner": next_owner,
@@ -284,6 +342,24 @@ def validate_transition(
                 "fallback_reason": clean_reason,
             }
 
+        if next_conflict_code is not None:
+            if next_lane_l in {"dsh", "deepseek"}:
+                code = "deepseek_production_forbidden"
+            elif next_lane_l in {"codex", "gpt", "openai"}:
+                code = "gpt_production_forbidden"
+            else:
+                code = next_conflict_code
+            return {
+                "ok": False,
+                "allowed": False,
+                "code": code,
+                "message": next_conflict_msg,
+                "reassigned": bool(prev_owner is not None),
+                "previous_owner": prev_owner,
+                "next_owner": next_owner,
+                "fallback_reason": clean_reason,
+            }
+
         if next_owner not in PRODUCTION_OWNERS:
             return {
                 "ok": False,
@@ -298,20 +374,38 @@ def validate_transition(
 
         owner_changed = bool(prev_owner is not None and prev_owner != next_owner)
         is_rework = status == "rework" or attempt > 1
-        if is_rework and owner_changed and clean_reason is None:
-            return {
-                "ok": False,
-                "allowed": False,
-                "code": "rework_reason_required",
-                "message": (
-                    "rework/retry node cannot be reassigned to a different owner without "
-                    f"a valid --fallback-reason ({', '.join(FALLBACK_REASONS)})"
-                ),
-                "reassigned": True,
-                "previous_owner": prev_owner,
-                "next_owner": next_owner,
-                "fallback_reason": None,
-            }
+        if is_rework:
+            if prev_conflict_code is not None or prev_owner is None:
+                msg = (
+                    "rework/retry node cannot proceed because the original producer is missing or "
+                    "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
+                )
+                if prev_conflict_msg:
+                    msg = f"{msg} ({prev_conflict_msg})"
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "code": "rework_owner_unconfirmed",
+                    "message": msg,
+                    "reassigned": False,
+                    "previous_owner": prev_owner,
+                    "next_owner": next_owner,
+                    "fallback_reason": clean_reason,
+                }
+            if prev_owner not in PRODUCTION_OWNERS or prev_owner != next_owner:
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "code": "rework_cross_owner_forbidden",
+                    "message": (
+                        f"rework/retry node owned by {prev_owner!r} cannot be reassigned to {next_owner!r}; "
+                        "fallback_reason is audit-only and does not authorize cross-owner remediation"
+                    ),
+                    "reassigned": True,
+                    "previous_owner": prev_owner,
+                    "next_owner": next_owner,
+                    "fallback_reason": clean_reason,
+                }
 
         return {
             "ok": True,
@@ -319,6 +413,18 @@ def validate_transition(
             "code": "ok",
             "message": "ok",
             "reassigned": owner_changed,
+            "previous_owner": prev_owner,
+            "next_owner": next_owner,
+            "fallback_reason": clean_reason,
+        }
+
+    if next_conflict_code is not None:
+        return {
+            "ok": False,
+            "allowed": False,
+            "code": next_conflict_code,
+            "message": next_conflict_msg,
+            "reassigned": bool(prev_owner is not None),
             "previous_owner": prev_owner,
             "next_owner": next_owner,
             "fallback_reason": clean_reason,
@@ -334,3 +440,131 @@ def validate_transition(
         "next_owner": next_owner,
         "fallback_reason": clean_reason,
     }
+
+
+def _run_self_tests() -> None:
+    import unittest
+
+    class RolePolicySelfTests(unittest.TestCase):
+        def test_lane_precedence_and_conflict_rejection(self) -> None:
+            # Explicit protected lane with conflicting provider/model must fail closed.
+            conflicts = [
+                {"lane": "gemini", "provider": "deepseek", "model": "deepseek-v4.1-flash"},
+                {"lane": "gemini", "provider": "", "model": "gpt-6.2-sol"},
+                {"lane": "gemini", "provider": "openai", "model": "codex:gpt-6.2-sol"},
+                {"lane": "dsh", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                {"lane": "codex", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                {"provider": "google", "model": "deepseek-v4.1-flash"},
+                "dsh:gemini-4-hydrogen-medium",
+                "gemini:deepseek-v4.1-flash",
+            ]
+            work_node = {"id": "w1", "kind": "work", "status": "pending", "attempt": 1}
+            review_node = {"id": "r1", "kind": "review", "status": "pending", "attempt": 1}
+            for item in conflicts:
+                self.assertIsNone(normalize_owner(item), f"expected None for conflict {item!r}")
+                self.assertFalse(validate_transition(work_node, None, item)["ok"])
+                self.assertFalse(validate_transition(review_node, None, item)["ok"])
+                self.assertFalse(can_remediate("gemini", item))
+
+        def test_unprotected_http_lane_cannot_spoof_protected_roles(self) -> None:
+            http_gpt = {"lane": "http", "provider": "openai", "model": "gpt-6.2-sol"}
+            http_gemini = {"lane": "http", "provider": "google", "model": "gemini-4-hydrogen-medium"}
+            http_dsh = {"lane": "http", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
+            self.assertIsNone(normalize_owner(http_gpt))
+            self.assertIsNone(normalize_owner(http_gemini))
+            self.assertIsNone(normalize_owner(http_dsh))
+
+            review_res = validate_transition({"id": "r1", "kind": "review", "status": "pending"}, None, http_gpt)
+            self.assertFalse(review_res["ok"])
+            self.assertEqual(review_res["code"], "review_requires_gpt")
+
+            work_res = validate_transition({"id": "w1", "kind": "work", "status": "pending"}, None, http_gemini)
+            self.assertFalse(work_res["ok"])
+            self.assertEqual(work_res["code"], "unprotected_lane_spoof")
+
+        def test_deepseek_and_gpt_variants_always_denied_for_production(self) -> None:
+            denied_assignees = [
+                "deepseek",
+                "DeepSeek",
+                "DSH",
+                "dsh:auto",
+                "deepseek-flash",
+                "DeepSeek V4.1 Flash",
+                {"lane": "dsh", "provider": "", "model": "V4.1 Flash"},
+                {"lane": "dsh", "provider": "deepseek", "model": "deepseek-v4.1-flash"},
+                "gpt",
+                "GPT",
+                "codex",
+                "Codex",
+                "OpenAI",
+                "codex:gpt-6.2-sol",
+                "GPT 6.2 Sol",
+                {"lane": "codex", "provider": "openai", "model": "gpt-6.3-astra"},
+            ]
+            for kind in WORK_NODE_KINDS:
+                node = {"id": "n1", "kind": kind, "status": "pending", "attempt": 1}
+                for assignee in denied_assignees:
+                    for reason in (None, *FALLBACK_REASONS):
+                        res = validate_transition(node, None, assignee, fallback_reason=reason)
+                        self.assertFalse(res["ok"], f"expected deny for {kind} {assignee!r} reason={reason!r}")
+
+        def test_compat_aliases_and_valid_lanes(self) -> None:
+            self.assertEqual(normalize_owner("gemini"), "gemini")
+            self.assertEqual(normalize_owner("gemini:auto"), "gemini")
+            self.assertEqual(normalize_owner("gemini-4-hydrogen-medium"), "gemini")
+            self.assertEqual(normalize_owner({"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}), "gemini")
+            self.assertEqual(normalize_owner("codex:gpt-6.2-sol"), "gpt")
+            self.assertEqual(normalize_owner("gpt-6.2-sol"), "gpt")
+            self.assertEqual(normalize_owner("dsh:V4.1 Flash"), "deepseek")
+            self.assertEqual(normalize_owner("deepseek-v4.1-flash"), "deepseek")
+
+        def test_remediation_requires_explicit_gemini_producer_and_ignores_fallback(self) -> None:
+            self.assertTrue(can_remediate("gemini", "gemini"))
+            self.assertTrue(can_remediate("gemini:auto", {"lane": "gemini", "model": "gemini-4-hydrogen-medium"}))
+            self.assertTrue(can_remediate("gemini", "gemini", "unavailable"))
+
+            for unknown_producer in (None, "", "unknown", {"lane": "http", "model": "gemini-4-hydrogen-medium"}):
+                for reason in (None, *FALLBACK_REASONS):
+                    self.assertFalse(can_remediate(unknown_producer, "gemini", reason))
+
+            for non_gemini_producer in ("deepseek", "dsh:auto", "gpt", "codex:gpt-6.2-sol"):
+                for reason in (None, *FALLBACK_REASONS):
+                    self.assertFalse(can_remediate(non_gemini_producer, "gemini", reason))
+
+            for bad_actor in ("deepseek", "dsh", "gpt", "codex:gpt-6.2-sol", "unknown", None):
+                for reason in (None, *FALLBACK_REASONS):
+                    self.assertFalse(can_remediate("gemini", bad_actor, reason))
+
+        def test_rework_transition_blocks_unknown_or_cross_owner_even_with_fallback(self) -> None:
+            rework_node = {"id": "w1", "kind": "work", "status": "rework", "attempt": 2}
+            gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
+            deepseek = {"lane": "dsh", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
+            gpt = {"lane": "codex", "provider": "openai", "model": "gpt-6.2-sol"}
+
+            self.assertTrue(validate_transition(rework_node, gemini, gemini)["ok"])
+
+            for prev in (None, "", "unknown", {"lane": "http", "model": "gemini"}):
+                for reason in (None, *FALLBACK_REASONS):
+                    res = validate_transition(rework_node, prev, gemini, fallback_reason=reason)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "rework_owner_unconfirmed")
+
+            for prev in (deepseek, gpt):
+                for reason in (None, *FALLBACK_REASONS):
+                    res = validate_transition(rework_node, prev, gemini, fallback_reason=reason)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "rework_cross_owner_forbidden")
+                    self.assertEqual(res["fallback_reason"], reason)
+
+            bad_reason = validate_transition(rework_node, gemini, gemini, fallback_reason="user_override")
+            self.assertFalse(bad_reason["ok"])
+            self.assertEqual(bad_reason["code"], "invalid_fallback_reason")
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicySelfTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    _run_self_tests()
