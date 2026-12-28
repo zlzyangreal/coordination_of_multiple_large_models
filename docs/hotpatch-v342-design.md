@@ -146,9 +146,10 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 - **允许字段白名单**：`schema`、`verdict`（`"pass" | "fail"`，**由服务端推导**）、`checked_by`（必须恒为 `"deepseek"`）、`checked_at`、`supervisor_session`（经校验的当前主管会话 ID）、`task_id`、`node_id`、`attempt`、`artifact`、`artifact_sha256`、`commit`、`evidence_id`、`evidence_sha256`、`checks`（**必填**，必须且仅包含上述 4 个布尔键）、`note`（长度 ≤ 300 字符的简短事实说明）。
 - **严格禁止字段黑名单**（出现任一即以 exit 4 拒绝）：`findings`、`severity`、`severity_basis`、`units_confirmed`、`challenges`、`architecture_review`、`code_review`、`quality_assessment`、`review_verdict`、`origin`、`reviewer_family`。
-- **受控入口授权校验与直接 CLI 信任边界**：
-  - **受控入口（`lib/tools.js` → `lib/workflow.js` → `orchestration.py`）**：`lib/tools.js`（L66-100）不能仅检查 `sid` 是否在本地 `ackContract` 登记过，还必须核验 `sid` 为当前活跃的**主管会话凭据**（在 `contract` / 宿主治理初始化时绑定 `supervisor_session_id` 与治理凭据/令牌，拒绝非主管会话或未授权会话）；`lib/workflow.js` 将已验明的 `--supervisor-session <sid>` 与治理凭据透传给 `orchestration.py`。
-  - **直接 CLI 信任边界**：直接运行 `python scripts/orchestration.py delivery-check` 属于**本地操作员/CLI 信任边界**；若 board 已记录 `supervisor_session` 或启用受控模式，直接 CLI 必须提供匹配的 `--supervisor-session` / 治理凭据，且无论何种入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。
+- **主管绑定建立与缺省拒绝（`lib/tools.js` → `lib/workflow.js` → `orchestration.py`）**：
+  - **主管绑定只能由可信宿主或现有治理授权建立**：主管会话与凭据只能由可信宿主（如 DSH 宿主在插件初始化/会话创建时注入的主管身份与签名凭据）或现有治理授权（如 `authority.py` 签发的治理授权记录）建立；**普通会话调用 `coordination({action:"contract"})` 仅确认规则契约，绝不得自行绑定或取得主管身份**。
+  - **全入口缺省拒绝（Fail-Closed）**：所有能写入 `delivery_check` 或生成 `verdict == "pass"` 的入口（包括 `lib/tools.js`、`lib/workflow.js` 与 `orchestration.py delivery-check`）均执行缺省拒绝——只要项目/看板的主管绑定缺失（含未绑定主管会话的旧看板）、治理凭据缺失或失效、或会话与当前绑定不匹配，**一律以 exit 4 拒绝**，绝不因看板尚无主管记录而放行。
+  - **直接 CLI 信任边界**：直接运行 `python scripts/orchestration.py delivery-check` 同样受主管绑定与治理凭据约束，不再因为是直接 CLI 或看板未绑定而豁免；必须显式提供与可信宿主/治理授权绑定一致的 `--supervisor-session` 与 `--supervisor-token`（或等效治理凭据），且任何入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。
   - **不可伪造与隔离**：`validate_result.py` 与 `review_budget.py adopt` 永远不读取 `delivery_check` 作为评审记录；`review` 节点的 `assignee` 仍强制要求 `family != producer_family`（即 GPT/`codex`），DeepSeek 永远无法成为 `review` 节点 owner。
 
 ### 2.3 服务端推导通过、版本绑定与 GPT 串联门禁（V342-D02 & V342-D03）
@@ -162,8 +163,11 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
      - 纯文档/设计/静态配置等无测试日志的工作包：必须提交**实际存在的替代验证证据**（如绑定当前 `artifact_sha256` 与 `status == "ok"` 的生产调用记录 `_work/calls/<request_id>.json`，或 `check_docs.py` / `check_rules.py` / `plan_gate.py` 的实际校验输出文件及哈希）。**严禁仅凭口头/参数声明“无测试日志”而跳过证据核验**。
 3. **四重版本绑定与全链路贯通（`delivery_check` → `run_gpt.py` → `review` 回写）**：
    - `delivery_check` 绑定：`task_id` + `node_id` + `attempt` + `artifact` 实时 `artifact_sha256` + `commit` + `evidence_id`/`evidence_sha256`。
-   - **GPT 信封与 `run_gpt.py` 派发校验（V342-D03）**：GPT `review` 信封（`--envelope`）须携带该交付的 `artifact_sha256`、`evidence_sha256` 与看板节点绑定（`board_task` / `board_node` / `attempt`）；`run_gpt.py --role review` 在实际派发 Codex 前，必须核验对应看板工作节点持有有效且未失效的 `delivery_check == "pass"`，且信封中的产物哈希、证据哈希与磁盘实时一致，否则拒绝启动 GPT。
-   - **看板结论回写校验（`orchestration.py:968-999`）**：`orchestration.py review` 回写结论时，除核对 `attempt` 外，**必须消费已验证的独立 GPT 调用记录**（校验 `--request-id` 对应的 `_work/calls/<request_id>.json` 为 `task_owner == "gpt"`、`role == "review"`、`status == "ok"`，且其绑定的 `artifact_hash` / `evidence_sha256` 与 `producer["delivery_check"]` 及磁盘实时文件一致），否则以 exit 4 拒绝。
+   - **GPT 信封与 `run_gpt.py` 派发校验（V342-D03）**：GPT `review` 信封（`--envelope`）须携带该交付的 `artifact_sha256`、`evidence_sha256` 与看板节点绑定（`board_task` / `board_node` / `attempt` / `produce_request_id`）；`run_gpt.py --role review` 在实际派发 Codex 前，必须核验对应看板工作节点持有有效且未失效的 `delivery_check == "pass"`，且信封中的产物哈希、证据哈希与磁盘实时一致，否则拒绝启动 GPT。
+   - **看板结论回写校验与服务端推导（`orchestration.py:968-999`，V342-D03）**：
+     - `orchestration.py review` 回写结论时，**禁止调用方独立给定 `--verdict` 决定通过与否**（若传入 `--verdict` 与服务端推导结果不一致直接 exit 4 拒绝）；
+     - 必须强制消费 `--request-id <gpt_call_id>` 对应的独立 GPT 调用记录（`_work/calls/<gpt_call_id>.json`），核验：(a) `task_owner == "gpt"`、`role == "review"`、`status == "ok"`；(b) 该调用产出**通过 `validate_result.py` 校验的 schema-valid 结构化评审结果**及其**信封绑定**；(c) 精确核对看板节点（`board_task` / `board_node`）、**当前 `attempt` 与原生产请求（`produce_request_id`）**，以及 `artifact_hash` / `evidence_sha256` 与 `producer["delivery_check"]` 及磁盘实时文件一致（防止旧 `attempt` 沿用同哈希顶替）；
+     - **由已验证结构化评审结果推导 `pass` / `fail`**：仅当已验证结构化结果判定通过且不存在未关闭的阻塞性 `findings`（如 `blocker`/`high`/`critical` 或未解决 `blocking` 项）时，服务端才推导为 `pass`；若结构化结果为失败或存在任一未关闭阻塞 `finding`，即使 GPT 调用本身 `status == "ok"`，也必须推导为 `fail`（退回 Gemini `rework`）。缺结果绑定或任一核对不匹配一律以 exit 4 拒绝。
 4. **自动失效规则**：
    - 节点进入 `rework` 并 `start` 下一轮（`attempt` 递增，清空旧 `delivery_check` 与 `result`）；
    - 磁盘产物 `artifact_sha256` 与 `delivery_check.artifact_sha256` 不一致；
@@ -190,15 +194,15 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 - **`scripts/orchestration.py`**：
   - `MUTATING_OPS` 新增 `"delivery-check"`；
-  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> [--supervisor-session <sid>] [--note <str>] --expected-revision <n> --receipts <path>`（服务端依据四项检查与实时证据推导 `verdict`）；
-  - `review` 回写操作新增 `--request-id <gpt_call_id>`（或从 `node["review"]["request_id"]` 校验），强制核验独立 GPT 调用记录及产物/证据哈希绑定；
+  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> --supervisor-token <token> [--note <str>] --expected-revision <n> --receipts <path>`（强制校验主管绑定与凭据，服务端依据四项检查与实时证据推导 `verdict`）；
+  - `review` 回写操作强制 `--request-id <gpt_call_id>`，校验 schema-valid 结构化评审结果、信封绑定、看板节点、当前 `attempt`、原生产请求及产物/证据哈希，并由结构化结果与未关闭阻塞 `findings` 推导 `pass`/`fail`（禁止调用方独立给 verdict）；
   - `_ready_condition()` 与 `start` 校验 `_delivery_check_valid(root, producer)`；
   - `_validate_invariants()` 校验若存在 `delivery_check`，其不能包含任何评审黑名单字段、`checked_by == "deepseek"` 且四项检查与 `verdict` 一致。
 - **`scripts/run_gpt.py`**：
-  - `--role review` 派发受看板管辖的交付物时，校验关联工作节点已通过 `delivery-check` 且 `envelope` / 磁盘产物哈希 / 证据哈希一致。
+  - `--role review` 派发受看板管辖的交付物时，校验关联工作节点已通过 `delivery-check` 且 `envelope`（含 `board_task` / `board_node` / `attempt` / `produce_request_id`）/ 磁盘产物哈希 / 证据哈希一致。
 - **`lib/tools.js` & `lib/workflow.js`**：
-  - `lib/tools.js` 在 `contract` 阶段绑定并校验当前主管会话凭据；`TOOL_PARAMETERS.properties.op.enum` 新增 `'delivery-check'`；新增参数 `evidence_id`、`evidence_sha256`、`checks`（必填 4 项布尔对象）；
-  - `workflow.js` 透传 `delivery-check` 与已验明的主管会话标识到 `orchestration.py`（不透传独立 `--verdict`）。
+  - `lib/tools.js` 仅允许可信宿主或治理授权建立主管绑定（`contract` 仅确认契约不授予主管身份）；`TOOL_PARAMETERS.properties.op.enum` 新增 `'delivery-check'`；新增参数 `evidence_id`、`evidence_sha256`、`checks`（必填 4 项布尔对象）；
+  - `workflow.js` 透传 `delivery-check` 与已验明的主管会话标识/凭据到 `orchestration.py`（不透传独立 `--verdict`）。
 
 ---
 
@@ -218,14 +222,15 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 在 `scripts/antigravity_local.py` 中新增受控后台启动与状态管理能力，并在 `scripts/run_gemini.py` 中自动接入（支持 `--no-auto-launch` 开关用于纯探测或测试阻断）：
 
-1. **优先复用已有健康 Hub，严格区分“无活实例”与“无效/不可验证实例”（V342-D07）**：
+1. **优先复用已有健康 Hub，启动锁内联合核对进程、安装/Profile 与 Hub 状态（V342-D07）**：
    - 修正 `scripts/antigravity_local.py:209-248` 的 `discover_runtime()`：现有实现将解析/进程/版本/端口/时效异常汇总后统一抛出 `not_running`，导致混杂或无效 hub 仍可能触发自动启动。
-   - 改造后必须明确区分：
-     - **真正无活实例（`not_running`）**：`daemon/hub_*.json` 不存在，或所有 hub 对应的 PID 均已退出；**仅此情况允许触发受控自动启动**。
-     - **存在无效/无法验证实例（`instance_invalid`）**：存在任一活进程或异常 hub（如文件名端口与 payload `httpPort` 不一致、非 `language_server.exe`、版本不匹配、存活 PID 端口不匹配、reparse 链异常或时间错位），`discover_runtime()` **必须保留并直接抛出 `instance_invalid`**，不得折叠为 `not_running`。
+   - 改造后必须在**跨进程启动互斥锁（`launch.lock`）**内同时核对三项事实：**(a) 目标应用进程**（`Antigravity.exe` 与 `language_server.exe`）、**(b) 安装版本与 profile/`app_root` 身份**、**(c) `daemon/hub_*.json` 状态**，明确区分三类状态：
+     - **真正无活实例（`not_running`）**：**同时满足**“无匹配当前安装与 `app_root` 的存活 `Antigravity.exe`/`language_server.exe` 进程”且“无有效 hub（hub 文件不存在或对应 PID 均已退出）”。**仅此情况允许触发一次受控冷启动**；
+     - **启动中实例（`starting`）**：检测到匹配当前安装与 `app_root` 的存活 `Antigravity.exe`（外部已启动或正在启动）但 `daemon/hub_*.json` 尚未生成时，**严禁再次启动新实例**，进入有界等待轮询（最多 30s）直至有效 hub 出现（超时仍未生成或出现异常则阻断）；
+     - **存在无效/无法验证实例（`instance_invalid`）**：存在异常 hub（文件名端口与 `httpPort` 不一致、非 `language_server.exe`、版本不匹配、存活 PID 端口不匹配、reparse 链异常或时间错位）或无法验证身份的冲突进程时，`discover_runtime()` **必须保留并直接抛出 `instance_invalid`**，不得折叠为 `not_running`。
    - 先调用 `discover_runtime()` + `startup_check()` + `client.handshake()`；若已有活实例且认证、出口（非 CN）均健康，直接复用，不重复启动进程。
 2. **受控自动后台启动（`ensure_background_runtime()`）**：
-   - **仅当 `discover_runtime()` 精确返回 `not_running` 时**，获取跨进程启动互斥锁（防止并发启动竞争）并再次确认 `not_running` 后触发启动；若错误为 `location_cn`、`egress_unverified`、`auth_required` 或 `instance_invalid`，**立即阻断**，严禁重复拉起。
+   - 获取跨进程启动互斥锁 `launch.lock` 后，按上述三项联合核对再次确认仍为 `not_running` 后方可执行**唯一一次**冷启动（并发请求在锁内等待首次启动完成并直接复用生成的健康 hub，确保并发真正冷启动仅拉起一次）；若状态为 `starting` 则等待而不重复启动，若为 `location_cn`、`egress_unverified`、`auth_required` 或 `instance_invalid` 则**立即阻断**。
    - **启动前安全前置校验**：
      - 确认 OS 为 Windows 且运行时定位到合法的 `Antigravity.exe`（严禁硬编码版本路径）；
      - 确认本地代理出口非 CN（`egress_probe()` 返回非 `CN`）；
@@ -269,19 +274,23 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 ├── recover.lock                            # 整个工作流恢复的跨进程互斥锁
 └── <task_id>/
     ├── <node_id>.lock                      # 单节点尝试的跨进程互斥认领锁
-    └── <node_id>.intent.json               # 当前最新尝试的持久化派发意图
+    ├── <node_id>.intent.json               # 当前最新尝试的持久化派发意图
+    └── history/                            # 已证实终结的旧意图归档（保留审计与关联）
+        └── <request_id>.intent.json
 ```
 
-#### `<node_id>.intent.json` 核心字段
+#### `<node_id>.intent.json` 核心字段（区分 `attempt` 与 `request_id`，V342-D04）
 
 | 字段 | 说明 |
 |---|---|
 | `schema` | `1` |
 | `intent_id` | 唯一意图 ID（如 `I20261228-wp1-a1`） |
-| `task_id` / `node_id` / `attempt` | 绑定的看板任务、节点与尝试次数 |
+| `task_id` / `node_id` / `attempt` | 绑定的看板任务、节点与工作节点轮次（`rework` 递增 `attempt`；同轮中断后重启保持原 `attempt`） |
 | `owner` | 合法责任模型（`"gemini"` 或 `"gpt"`，与 `node.assignee` 一致） |
 | `lane` / `model` / `effort` | 精确通道与解析型号 |
-| `request_id` / `binding_nonce` | 唯一请求 ID 与全局唯一 nonce（同时注入远端 prompt trailer 与 title） |
+| `request_id` / `binding_nonce` | **单次实际派发调用**的唯一请求 ID 与全局唯一 nonce（同时注入远端 prompt trailer 与 title） |
+| `supersedes_intent_id` / `supersedes_request_id` | 若为整改重提或确认中断后迁移的新请求，关联被替代的旧意图与旧 `request_id` |
+| `termination_proof` | 旧调用被证实终结的依据（如 `rework_reset` / `remote_idle_failed` / `process_dead_unrecoverable`），无证明不得归档替代 |
 | `phase` | `"claimed"` → `"submitting"` → `"dispatched"` → `"completed"` → `"recorded"` \| `"interrupted"` \| `"failed"` \| `"blocked"` |
 | `remote_session_id` | GPT 为 `thread_id`，Gemini 为 `conversation_id`（获取后立即原子落盘） |
 | `rollout_path` / `rollout_offset` | **GPT 当前 turn 专属边界**（继承 `run_gpt.py:727-745` 行边界字节偏移，避免将复用线程上的历史 turn 当成本轮证据，V342-D04） |
@@ -291,10 +300,12 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | `error_code` / `blocked_reason` | 阻塞或失败时的机器可读原因 |
 | `updated_at` | ISO-8601 更新时间 |
 
-**共享认领协议（首次派发、重试、恢复统一执行）**：
+**共享认领协议（首次派发、整改重提、中断迁移统一执行）**：
 `run_gemini.py`、`run_gpt.py` 与 `recovery.py` 共享同一套原子认领协议：
 1. 获取 `<node_id>.lock`；
-2. 检查现有 `intent.json`（若已有 `remote_session_id` 或处于 `submitting`/`dispatched`/`completed`，严禁重提）；
+2. 检查现有 `intent.json`：
+   - 若旧调用**可能仍在执行或状态不明**（如 `phase in {"submitting", "dispatched"}` 且未证实远端终结，或已有 `remote_session_id` 但未确认终结），**继续严格阻断**，绝不重提；
+   - **仅当旧调用已被证实终结且允许重试时**（如看板节点经 `rework` 进入新 `attempt` 整改重提，或恢复对账已证实原远端调用/进程已彻底终结且不可续接），在锁内将旧 `intent.json` 原子归档至 `history/<old_request_id>.intent.json`，并创建新 `intent_id` + 新 `request_id`（写入 `supersedes_intent_id`、`supersedes_request_id` 与 `termination_proof`）；
 3. 先原子写入 `phase = "claimed"`（此时尚未发起任何远端请求，**可证明尚未发送**）；
 4. 若复用 GPT 线程，在锁内记录 `rollout_path` 与行边界 `rollout_offset`；
 5. 紧接着在发起远端创建/进程调用前原子更新 `phase = "submitting"`；
@@ -335,9 +346,13 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
      4. **可信归属证明（禁止仅凭同 HEAD + 路径白名单直接将现场当前哈希记为已知产物）**：
         - 必须使用可归因于原 `owner` 与原 `attempt` 的**可信检查点或隔离证据**核对实际差异——例如：(a) 原尝试运行期间由受控调度/工具轨迹或 `intent.checkpoint_files` 记录的先前部分文件哈希/补丁快照，或 (b) 专属于该 `attempt` 的隔离工作树/分支；
         - 核对当前磁盘文件实际内容与可信检查点是否一致（或确认在中断前由原 `attempt` 写入）；若**缺少可信检查点/隔离证据**，或**同路径上存在与检查点不一致的外部修改**，视为归属不明。
-     5. **完整写入范围检查（修复 `run_gemini.py:467-473` 仅检查声明产物是否缺失的缺陷）**：
-        - 续做启动前记录所有 `known_partial_files` 基线哈希；
-        - 续做调用结束后，对工作区执行**全量 `git status --porcelain` 差异核对**：除 `allowed_paths` 内的合法修改外，若出现任何越界文件写入、非预期重命名或删除（含目标产物被重命名/删除），立即标记 `scope_violation` 并以非 0 退出。
+     5. **续做前后可信快照与完整写入范围核验（修复仅检查 `git status --porcelain` 与声明产物的缺陷，V342-D05）**：
+        - **续做前基线快照**：记录 `pre_head = git rev-parse HEAD`、工作区与暂存区状态（`git status --porcelain=v1 -uall` + `git diff HEAD`）、`known_partial_files` 哈希快照，以及授权范围内须监控的被忽略路径（如 `.gitignore` 覆盖的 `_work/` 受治理监控路径）的基线文件清单与 SHA-256 快照；
+        - **续做后完整差异来源核对**：
+          1. **HEAD 移动与新提交核对**：对比 `post_head = git rev-parse HEAD` 与 `pre_head`；若 `post_head != pre_head`，必须通过 `git diff --name-status <pre_head>..<post_head>` 核对新增提交的全部改动路径——未经当前工作包授权的 `HEAD` 移动或新提交包含越界改动，立即判定为 `scope_violation`（不得因工作区看似干净而放行）；
+          2. **暂存、工作区与未跟踪文件核对**：通过 `git status --porcelain=v1 -uall` 与 `git diff --cached --name-status` 核对全部已暂存、未暂存、未跟踪、重命名与删除路径；
+          3. **授权范围内须监控的忽略路径核对**：通过 `git status --ignored --porcelain=v1` 及对比续做前忽略路径 SHA-256 快照，检出被忽略路径（如 `_work/`）上的未经授权新增、修改或删除；
+          4. **范围合规才生成成功证据**：仅当上述全部差异来源均确认落在 `allowed_paths` 与授权范围内后，才允许生成 `status == "ok"` 的成功证据与 `runner_binding`；任何范围违规立即以非 0 退出并标记 `scope_violation`。
      6. **归属不明或冲突阻断**：若存在 `HEAD != base_head`、任何越界改动、缺少可信归属证据、同路径外部修改、或冲突标记（`UU`/`AA`），**立即阻断**（`exit 4`, `unknown_dirty_workspace` / `ambiguous_dirty_attribution`），**绝不执行 `git checkout`、`git reset` 或 `git stash`**，完整保留现场供用户排查。
 
 ### 4.5 一次“继续”的公开受控入口、宿主交接与调度闭环（V342-05 & V342-D06）
@@ -349,10 +364,11 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 - **工具调用 Schema（`lib/tools.js`）**：
   - `action: "workflow"`, `op: "recover"`
   - 可选参数：`project`（默认当前工程）、`task`（指定单个 `task_id`，省略则扫描当前项目所有未交付活跃 board）
-- **状态交接与结束条件（`status` 字段）**：
+- **状态交接、暂时等待与真正终止条件（`status` 字段，V342-D06）**：
   - `"needs_delivery_check"`：存在已产出待检工作节点（`pending_checks` 列表）。DeepSeek 宿主在**同一用户轮次**内对这些节点执行 `coordination({action: "workflow", op: "delivery-check", ...})`，随后**立即再次调用 `op: "recover"`** 继续推进依赖它的 GPT `review` 节点与后续解锁分支；
   - `"progressed"`：本轮已推进新节点或尚有可继续推进的已就绪分支；
-  - `"completed"` / `"blocked"`：**结束条件**——当前所有活跃分支均已交付、全部处于等待/运行中、或明确进入 `blocked`（无任何可继续推进或待检查的就绪节点），由 DeepSeek 向用户一次汇报结果。
+  - `"waiting_in_flight"`：**暂时等待（非终态）**——当前无立即可执行或待 `delivery-check` 的节点，但**仍有在途（`running`）任务，且其完成后会解锁后续依赖节点**。不得在此状态下直接返回 `completed` 或 `blocked`；约定由**同一主管轮次继续受控监听等待**（或受控后台机制在结果到达后重新进入调度），一旦最后一个在途任务完成即自动推进新解锁任务，**用户无需再发第二条“继续”指令**；
+  - `"completed"` / `"blocked"`：**真正终止条件**——仅当所有活跃分支均已交付（`completed`），或剩余未交付节点全部处于明确 `blocked`（且无任何可解锁后续节点的在途任务；若等待超时仍未完成则持久化 `recover_state.json` 并报超时阻塞），才返回终态并由 DeepSeek 向用户一次汇报。
   - 为防止异常循环，单次用户“继续”轮次内宿主交接设置安全上限（如 `max_handoffs = max(8, len(nodes) * 2)`）。
 - **返回值 Schema**：
   ```json
@@ -360,9 +376,10 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
     "ok": true,
     "code": 0,
     "op": "recover",
-    "status": "needs_delivery_check | progressed | completed | blocked",
+    "status": "needs_delivery_check | progressed | waiting_in_flight | completed | blocked",
     "recovered_tasks": ["v342-impl"],
     "pending_checks": [{"task_id": "...", "node_id": "...", "artifact": "..."}],
+    "in_flight_nodes": [{"task_id": "...", "node_id": "...", "owner": "gpt", "unlocks": ["..."]}],
     "actions": {
       "waited": [{"task_id": "...", "node_id": "...", "owner": "gpt", "result": "collected"}],
       "skipped": [{"task_id": "...", "node_id": "...", "reason": "already_done"}],
@@ -382,9 +399,10 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
    - **阶段 A（非阻塞对账与优先放行）**：扫描活跃 board 与 `_work/dispatch/`，使用**单节点锁**分别对账；对 `done` 节点跳过；对 `interrupted` 节点恢复 GPT 会话或迁移上下文后以原 owner 重启 Gemini 任务；对 `running` 节点做短时轮询/状态检查，**等待中的慢分支绝不持有全局锁阻塞其他已就绪且已获授权的分支前进**。
    - **阶段 B（依赖重算与同轮交接循环）**：收取在途/恢复结果后，调用 `orchestration.py` 重算依赖：
      - 若解锁的是 `work`/`integrate` 节点且通过 `plan_gate`、`facts_pack`、`authority.py guard`、`workspace_guard`，自动派发给 Gemini；
-     - 若解锁的是待检查的 `review` 前置工作节点，返回 `status: "needs_delivery_check"` 与 `pending_checks`，由 DeepSeek 在**同一用户轮次**完成轻量 `delivery-check` 后再次调用 `op: "recover"`，进而立即派发就绪的 GPT `review` 节点（受 `review_budget` 与 `authority.py guard` 约束），直至多级依赖全部推进到稳定态（`completed` / `blocked`）。
+     - 若解锁的是待检查的 `review` 前置工作节点，返回 `status: "needs_delivery_check"` 与 `pending_checks`，由 DeepSeek 在**同一用户轮次**完成轻量 `delivery-check` 后再次调用 `op: "recover"`，进而立即派发就绪的 GPT `review` 节点（受 `review_budget` 与 `authority.py guard` 约束），直至多级依赖全部推进到稳定态（`completed` / `blocked`）；
+     - 若当前已无就绪节点但仍有在途任务可解锁后续依赖，返回 `status: "waiting_in_flight"`，由同一主管轮次继续监听等待直至该在途任务完成并自动重新进入调度推进新解锁任务。
    - **阶段 C（局部阻塞不拖垮全局）**：若某分支因缺少 L1/L2 授权（`authority.py guard` 拒绝）、配额耗尽、或存在 `unknown` 状态/未知脏文件而阻塞，**保留该节点原 owner 与当前进度**并写入 `blocked` 列表，同时继续推进其他依赖就绪且已获授权的分支。
-3. 当 `recover` 返回终态（`completed` / `blocked`）后，DeepSeek 将完整结构化结果向用户一次汇报（含已恢复、已新推进与被阻塞项）。
+3. 当且仅当 `recover` 返回真正终态（`completed` / `blocked`，无未完成的可解锁在途任务）后，DeepSeek 将完整结构化结果向用户一次汇报（含已恢复、已新推进与被阻塞项）。
 
 ---
 
@@ -392,52 +410,55 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 
 ### 5.1 建议后续实现工作包（WP）规划（V342-02 & V342-D08）
 
-为严格满足 `review_budget.py:289-301` 的精确表头解析（必须包含 `id`、`output`、`DoD`，且每个 `output` 仅对应**单一精确文件路径**）与单责任人原则，WP0 之后的编码、测试与契约/文档迁移拆分为以下按依赖顺序执行的单文件 WP（**全部由 Gemini 生产**）：
+为严格满足 `gate_common.parse_table`、`authority.py:1586-1593` 与 `review_budget.py:289-301` 的精确表头及 ID 解析（必须包含 `id`、`output`、`DoD`，`id` **禁止使用任何 Markdown 加粗/反引号装饰**，每个 `output` 仅对应**单一精确文件路径**，且 `deps` 仅引用本表已定义精确 ID 或明确阶段门禁 `WP0`），WP0 之后的编码、测试与契约/文档迁移拆分为以下按依赖顺序执行的单文件 WP（**全部由 Gemini 生产**）：
 
 | id | output | owner | deps | DoD |
 |---|---|---|---|---|
-| **WP1a** | `scripts/role_policy.py` | Gemini | WP0 | 收紧 `PRODUCTION_OWNERS=("gemini",)`，移除 DeepSeek 生产/整改/回退权限，新增 `deepseek_production_forbidden`，保留 `FALLBACK_REASONS` 仅作审计 |
-| **WP1b** | `scripts/model_config.py` | Gemini | WP1a | 收紧 `model_profiles["deepseek"]` 为纯主管（`production_share=0.0`），`ROLE_LANES["produce"]=("gemini",)`、`ROLE_LANES["vision"]=("gemini",)` |
-| **WP1c** | `scripts/model_route.py` | Gemini | WP1b | 阻塞旧配置/显式 pin/fallback 将 `produce` 路由到 `dsh`；Gemini 不可用时保持原 owner 并报错阻塞 |
-| **WP1d** | `scripts/models.py` | Gemini | WP1c | 移除 L2105 lead 生产分支，任何 `dsh` 生产/fallback 请求一律 `policy_denied` 拒绝 |
-| **WP1e** | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check` 服务端推导、主管会话校验、4 重绑定与失效、review 回写校验 GPT 调用与产物/证据哈希、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
-| **WP1f** | `scripts/agent_sessions.py` | Gemini | WP1a | `task_owner_for` 禁止 `produce` 回退 `deepseek`；新增恢复上下文胶囊生成辅助 |
-| **WP2a** | `scripts/antigravity_local.py` | Gemini | WP0 | `discover_runtime()` 区分真无活实例 `not_running` 与 `instance_invalid`；新增 `ensure_background_runtime()`（清理 `ELECTRON_RUN_AS_NODE`、隐藏窗口、禁 `--no-sandbox`/headless、启动锁）、`--status` 与 `nonce` 反查 |
-| **WP2b** | `scripts/run_gemini.py` | Gemini | WP1f, WP2a | 接入自动后台启动、共享认领意图落盘 `conversation_id`、`--poll-conversation`、可信检查点脏工作区核对与全量范围检查、真实受控任务验收 |
-| **WP2c** | `scripts/run_gpt.py` | Gemini | WP1e, WP1f | 更新 R4 提示词；`--role review` 校验 `delivery_check` 与信封绑定；接入共享认领意图与 `rollout_offset` 当前 turn 边界 |
-| **WP3** | `scripts/recovery.py` | Gemini | WP1e, WP2b, WP2c | 新增中断恢复引擎：区分可证明未发送与可能已发送、互斥认领、可信检查点归属核对、`recover` 多步交接与非阻塞局部推进 |
-| **WP4a** | `lib/workflow.js` | Gemini | WP1e, WP3 | 桥接 `delivery-check`（透传已验明主管会话）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
-| **WP4b** | `lib/tools.js` | Gemini | WP4a | 校验主管会话/治理凭据；更新 `coordination` 描述与 schema（新增 `delivery-check`、`recover` 及对应参数） |
-| **WP4c** | `scripts/review_budget.py` | Gemini | WP1e | 实现当前迭代证据选择条件（排除旧迭代如 `candidate-v35` 调用但保留审计记录）及阶段切换后按原请求/哈希/评审/采纳验证 WP0 |
-| **WP5a-1** | `assets/rule-parent-v341.json` | Gemini | WP1a | 固定受信任父快照（由已批准的 v3.4.1/v3.4.0 规则快照生成） |
-| **WP5a-2** | `assets/rule-baseline.v341.sha256` | Gemini | WP5a-1 | 记录并锁定受信任父基线 `rule-parent-v341.json` 的 SHA-256 摘要 |
-| **WP5a-3** | `assets/rule-amendments.v342.json` | Gemini | WP5a-2 | 定义 v3.4.2 仅允许修订规则 `[1, 9, 11, 17, 21, 25]`，其余规则哈希与父基线 100% 一致 |
-| **WP5a-4** | `assets/rule-amendment-approval.v342.md` | Gemini | WP5a-3 | 归档引用 `_work/governance/approvals/v342-role-supervisor-request.md` 的规则修订审批说明 |
-| **WP5a-5** | `scripts/check_rules.py` | Gemini | WP5a-4 | 同步 Python 端规则与父基线锚点校验，验证拒绝未经批准的规则改动 |
-| **WP5a-6** | `lib/contract.js` | Gemini | WP5a-4 | 同步 JS 端规则与父基线锚点校验，验证拒绝未经批准的规则改动 |
-| **WP5b-1** | `SKILL.md` | Gemini | WP5a-5, WP5a-6 | 同步 40 条规则正文 `[1, 9, 11, 17, 21, 25]` 与 `3.4.2` 纯主管角色边界 |
-| **WP5b-2** | `lib/rules.md` | Gemini | WP5b-1 | 同步插件内规则正文与 v3.4.2 锚点 |
-| **WP5b-3** | `lib/rule-manifest.json` | Gemini | WP5b-2 | 更新规则清单摘要与 v3.4.2 契约哈希 |
-| **WP5b-4** | `README.md` | Gemini | WP5b-3 | 更新角色矩阵、`delivery-check` / `recover` 命令说明与版本文档 |
-| **WP5b-5** | `package.json` | Gemini | WP5b-4 | 更新版本号至 `3.4.2` 与相关元数据（**严禁修改 `docs/hotpatch-v342-design.md`**） |
-| **WP6-1** | `scripts/selftest_hotpatch.py` | Gemini | WP1-WP5 | 覆盖 R1–R4、路由边界、轻量检查、后台失败闭合与交付门回归的 Python 自测 |
-| **WP6-2** | `scripts/selftest_gemini.py` | Gemini | WP2b, WP5 | 覆盖 Gemini 隐藏窗口后台启动、精确模型与真实受控任务验收测试 |
-| **WP6-3** | `tests/v342_recovery.test.mjs` | Gemini | WP3, WP4b | 覆盖 5 类崩溃窗口、列表延迟/断连/旧 turn、多级解锁交接、可信检查点与局部阻塞 |
-| **WP6-4** | `tests/workflow.test.mjs` | Gemini | WP4a | 覆盖 `delivery-check`、`recover` 桥接与纯主管分配拒绝逻辑 |
-| **WP6-5** | `tests/tools.test.mjs` | Gemini | WP4b | 覆盖主管会话凭据校验、越权会话拒绝与 `coordination` 工具 schema |
-| **WP6-6** | `tests/contract.test.mjs` | Gemini | WP5a-5, WP5a-6, WP5b-3 | 验证 Python 与 JS 双端规则校验均拒绝未经批准的规则改动及版本号一致性 |
+| WP1a | `scripts/role_policy.py` | Gemini | WP0 | 收紧 `PRODUCTION_OWNERS=("gemini",)`，移除 DeepSeek 生产/整改/回退权限，新增 `deepseek_production_forbidden`，保留 `FALLBACK_REASONS` 仅作审计 |
+| WP1b | `scripts/model_config.py` | Gemini | WP1a | 收紧 `model_profiles["deepseek"]` 为纯主管（`production_share=0.0`），`ROLE_LANES["produce"]=("gemini",)`、`ROLE_LANES["vision"]=("gemini",)` |
+| WP1c | `scripts/model_route.py` | Gemini | WP1b | 阻塞旧配置/显式 pin/fallback 将 `produce` 路由到 `dsh`；Gemini 不可用时保持原 owner 并报错阻塞 |
+| WP1d | `scripts/models.py` | Gemini | WP1c | 移除 L2105 lead 生产分支，任何 `dsh` 生产/fallback 请求一律 `policy_denied` 拒绝 |
+| WP1e | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check` 服务端推导与缺省拒绝主管授权、4 重绑定与失效、review 回写校验 schema-valid 结果与信封绑定并推导 verdict、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
+| WP1f | `scripts/agent_sessions.py` | Gemini | WP1a | `task_owner_for` 禁止 `produce` 回退 `deepseek`；新增恢复上下文胶囊生成辅助 |
+| WP2a | `scripts/antigravity_local.py` | Gemini | WP0 | 启动锁内联合核对进程、安装/profile 与 hub 状态，区分 `not_running`/`starting`/`instance_invalid`；新增 `ensure_background_runtime()`（清理 `ELECTRON_RUN_AS_NODE`、隐藏窗口、禁 `--no-sandbox`/headless）、`--status` 与 `nonce` 反查 |
+| WP2b | `scripts/run_gemini.py` | Gemini | WP1f, WP2a | 接入自动后台启动、共享认领意图落盘与归档替代、可信检查点与前后完整范围核对（含 HEAD/暂存/未跟踪/忽略路径）、真实受控任务验收 |
+| WP2c | `scripts/run_gpt.py` | Gemini | WP1e, WP1f | 更新 R4 提示词；`--role review` 校验 `delivery_check` 与信封绑定；接入共享认领意图与 `rollout_offset` 当前 turn 边界 |
+| WP3 | `scripts/recovery.py` | Gemini | WP1e, WP2b, WP2c | 新增中断恢复引擎：区分可证明未发送与可能已发送、归档终结意图与关联新请求、可信检查点归属核对、`waiting_in_flight` 监听续推与非阻塞局部推进 |
+| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3 | 桥接 `delivery-check`（透传已验明主管会话与凭据）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
+| WP4b | `lib/tools.js` | Gemini | WP4a | 仅允许可信宿主/治理授权建立主管绑定（`contract` 不授主管权）；更新 `coordination` 描述与 schema（新增 `delivery-check`、`recover` 及对应参数） |
+| WP4c | `scripts/review_budget.py` | Gemini | WP1e | 实现当前迭代与同迭代替代关系证据选择（保留被替代/旧迭代审计记录但不计入当前交付），及阶段切换后按冻结 WP0 请求/哈希/评审/采纳验证 |
+| WP5a-1 | `assets/rule-parent-v341.json` | Gemini | WP1a | 固定受信任父快照（由已批准的 v3.4.1/v3.4.0 规则快照生成） |
+| WP5a-2 | `assets/rule-baseline.v341.sha256` | Gemini | WP5a-1 | 记录并锁定受信任父基线 `rule-parent-v341.json` 的 SHA-256 摘要 |
+| WP5a-3 | `assets/rule-amendments.v342.json` | Gemini | WP5a-2 | 定义 v3.4.2 仅允许修订规则 `[1, 9, 11, 17, 21, 25]`，其余规则哈希与父基线 100% 一致 |
+| WP5a-4 | `assets/rule-amendment-approval.v342.md` | Gemini | WP5a-3 | 归档引用 `_work/governance/approvals/v342-role-supervisor-request.md` 的规则修订审批说明 |
+| WP5a-5 | `scripts/check_rules.py` | Gemini | WP5a-4 | 同步 Python 端规则与父基线锚点校验，验证拒绝未经批准的规则改动 |
+| WP5a-6 | `lib/contract.js` | Gemini | WP5a-4 | 同步 JS 端规则与父基线锚点校验，验证拒绝未经批准的规则改动 |
+| WP5b-1 | `SKILL.md` | Gemini | WP5a-5, WP5a-6 | 同步 40 条规则正文 `[1, 9, 11, 17, 21, 25]` 与 `3.4.2` 纯主管角色边界 |
+| WP5b-2 | `lib/rules.md` | Gemini | WP5b-1 | 同步插件内规则正文与 v3.4.2 锚点 |
+| WP5b-3 | `lib/rule-manifest.json` | Gemini | WP5b-2 | 更新规则清单摘要与 v3.4.2 契约哈希 |
+| WP5b-4 | `README.md` | Gemini | WP5b-3 | 更新角色矩阵、`delivery-check` / `recover` 命令说明与版本文档 |
+| WP5b-5 | `package.json` | Gemini | WP5b-4 | 更新版本号至 `3.4.2` 与相关元数据（**严禁修改 `docs/hotpatch-v342-design.md`**） |
+| WP6-1 | `scripts/selftest_hotpatch.py` | Gemini | WP1d, WP1e, WP1f, WP2b, WP2c, WP3, WP4a, WP4b, WP4c, WP5b-5 | 覆盖 R1–R4、路由边界、轻量检查、后台失败闭合与交付门回归的 Python 自测 |
+| WP6-2 | `scripts/selftest_gemini.py` | Gemini | WP2b, WP5b-5 | 覆盖 Gemini 隐藏窗口后台启动、精确模型与真实受控任务验收测试 |
+| WP6-3 | `tests/v342_recovery.test.mjs` | Gemini | WP3, WP4b | 覆盖 5 类崩溃窗口、列表延迟/断连/旧 turn、多级解锁与最后在途延迟续推、可信检查点与完整范围核对 |
+| WP6-4 | `tests/workflow.test.mjs` | Gemini | WP4a | 覆盖 `delivery-check`、`recover` 桥接与纯主管分配拒绝逻辑 |
+| WP6-5 | `tests/tools.test.mjs` | Gemini | WP4b | 覆盖主管会话凭据校验、未绑定/非主管先确认契约拒绝与 `coordination` 工具 schema |
+| WP6-6 | `tests/contract.test.mjs` | Gemini | WP5a-5, WP5a-6, WP5b-3 | 验证 Python 与 JS 双端规则校验均拒绝未经批准的规则改动及版本号一致性 |
+
+> **实施计划表生成前置校验（V342-D08）**：将上述 WP 表写入实施计划 `_work/plan/plan.md` 后，必须使用现有 `gate_common.parse_table()` 与 `review_budget._plan_work_packages()` 双入口实测解析全部 30 行 `id` 与 `output` 路径，并执行**依赖完整性校验**（每条 `deps` 项必须为本表已定义精确 `id` 或已冻结阶段门禁 `WP0`）与**有向无环图（DAG）无环校验**。
 
 ### 5.2 门禁、历史证据隔离与 WP0 跨阶段绑定（V342-01 & V342-D09）
 
 为确保 v3.4.2 的计划门与交付门既不会被旧迭代（如 v3.5.0 / `candidate-v35` / `R20261227-221603`）记录误放行，也不会在切换至实施计划后丢失 WP0 验证：
 
 1. **计划门默认路径强绑定**：`plan_gate.py check`、`run_gpt.py`、`run_gemini.py` 默认读取 `<project>/_work/plan/plan.md`、`_work/plan/env_plan.yaml`、`_work/plan/result.json`、`_work/plan/review_ledger.md` 与 `_work/facts_pack.md`。`plan_gate.py` 校验 `plan.md` 实时 SHA-256/`mtime` 与 `facts_version`（v27+），旧迭代 `R20261227-221603`（v24 事实与旧 plan 哈希）必然以 exit 4 拒绝。
-2. **交付门（`review_budget.py deliver`）当前迭代证据选择条件（V342-D09）**：
-   - **保留历史审计记录**：`_work/calls/` 与 `_work/gates/events.jsonl` 中的旧迭代记录（包括指向 `candidate-v35` 的成功生产调用）**完整保留、绝不删除或改写**；
-   - **迭代作用域过滤**：`review_budget.py deliver`（L352-384, L471-485）在收集有效生产/评审调用时，必须依据当前活跃迭代元数据（`_work/iteration/` / `iteration_summary()` 中的 `iteration_id`、`target.root` 或 `started_at` 及调用记录上的 `iteration_id` / `produce_artifact` 归属工作树）进行过滤——凡指向非当前工作树（如 `candidate-v35`）或早于当前迭代起点的历史记录，**仅保留审计不计入当前 v3.4.2 交付门集合**。
-3. **阶段切换后的 WP0 跨阶段验证绑定（V342-D09）**：
-   - 当 `_work/plan/plan.md` 从阶段 0 设计计划切换为实施调度计划（含 `WP1a..WP6-6`）后，WP0 不再位于当前实施 `plan.md` 表中；
-   - `review_budget.py` 通过**阶段交接冻结记录 / 历史 WP0 溯源验证**继续承认 WP0：依据 (a) 原 `WP0` 生产调用记录（`work_package == "WP0"`、`produce_artifact == docs/hotpatch-v342-design.md`、`produce_artifact_hash`）；(b) 绑定该 `artifact_hash` 的独立 GPT 设计评审结果；(c) `_work/gates/events.jsonl` 中对应的 `adopt`（`decision == "adopted"`）记录。只要上述四重证据链完整且当前磁盘 `docs/hotpatch-v342-design.md` 哈希未漂移，WP0 在实施阶段交付门中继续判定为已验证通过；若设计文档被篡改或缺少采纳记录，则交付门阻断。
+2. **交付门（`review_budget.py deliver`）当前迭代与同迭代重提证据选择（V342-D09）**：
+   - **保留历史审计记录**：`_work/calls/` 与 `_work/gates/events.jsonl` 中的旧迭代记录（包括指向 `candidate-v35` 的成功生产调用）及同迭代内被替代的旧尝试记录**完整保留、绝不删除或改写**；
+   - **迭代作用域过滤**：`review_budget.py deliver`（L352-384, L471-485）依据当前活跃迭代元数据（`iteration_id`、`target.root`、`started_at` 及 `produce_artifact` 归属工作树）过滤，凡指向非当前工作树（如 `candidate-v35`）的历史记录仅保留审计不计入当前交付门集合；
+   - **同迭代内重提产物的当前交付尝试与可审计替代关系**：当同一迭代内同一 WP 存在多次 `status == "ok"` 的生产提交（例如 `R20261228-WP0-001`、`R20261228-WP0-002` 与后续被采纳请求）时，由独立评审与 `events.jsonl` 中的 `adopt` 采纳记录确定该 WP **唯一的当前交付尝试（`current_request_id`）**，并在事件/索引中记录可审计替代关系（`superseded_by` / `supersedes`）。**被替代的调用保留历史审计但不计入当前交付证据集合**（不因旧修订哈希已过时而阻断交付）；**当前有效交付尝试**仍须 100% 通过完整磁盘哈希、独立 GPT 评审与采纳门禁。
+3. **阶段切换后的 WP0 跨阶段绑定与冻结（V342-D09）**：
+   - 当 `_work/plan/plan.md` 从阶段 0 设计计划切换为实施调度计划（含 `WP1a..WP6-6`）后，阶段交接记录（如 `_work/plan/wp0_handoff.json` 或 `events.jsonl` 冻结事件）**明确冻结唯一被采纳的 WP0 生产请求 ID**（`frozen_wp0_request_id`）及其 `produce_artifact_hash`、绑定该哈希的独立 GPT 评审与 `adopt`（`decision == "adopted"`）记录；
+   - 实施阶段交付门仅对该被冻结的 WP0 请求执行完整哈希、评审与采纳四重校验，被替代的早期 WP0 调用（如 `R20261228-WP0-001` / `R20261228-WP0-002`）保留历史但不再参与当前交付门哈希比对；若冻结请求对应的 `docs/hotpatch-v342-design.md` 哈希漂移或缺少采纳记录，则交付门阻断。
 
 ### 5.3 代码强制 vs 调度/治理边界（规则 38）
 
@@ -458,16 +479,16 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 
 | 用例 ID | 覆盖项 | 类型 | 测试场景与输入 | 预期结果 |
 |---|---|---|---|---|
-| **T-V01** | V342-01 / V342-D09 / 门禁与交付门回归 | 负例+正例 | 默认路径保留旧迭代 `R20261227-221603`（v24 事实）过 `plan_gate.py`；混合 `candidate-v35` 历史调用 + v3.4.2 WP0 调用 + 切换至实施计划后的实现调用执行 `review_budget.py deliver` | 旧计划记录以 exit 4 拒绝；`deliver` 保留历史审计但不计入 `candidate-v35`，且在切换至实施计划后仍能按原生产请求/哈希/评审/采纳记录正确验证 WP0 |
-| **T-V02** | V342-02 / V342-D08 / 产物与双端契约 | 正例+负例 | 声明多文件到同一 WP 产物 vs 单一精确路径；在 Python（`check_rules.py`）与 JS（`contract.js`）两端尝试未批准规则改动 | 多文件聚合路径被 `review_budget.py` 拒绝；单文件精确路径与最终哈希采纳通过；双端均拒绝未批准规则改动 |
-| **T-R1-01** | R1 / V342-07 / V342-D02 / D03 | 正例 | 主管会话通过受控入口提交 4 项均为 true 的 `--checks-json` 及有效磁盘证据，服务端推导 `pass` 并绑定信封与 GPT 调用记录、最终回写 `review` | `review` 节点立即就绪，`run_gpt.py` 与 `orchestration.py review` 核验绑定后 `done`，无二次 DeepSeek 审核 |
-| **T-R1-02** | R1 / V342-07 / V342-D02 | 负例（攻击性） | (a) 非主管/未授权会话调用；(b) 缺少检查项或未提供适用证据；(c) `--verdict` 与四项检查值不一致；(d) 传入 `findings`/`severity` 等评审字段 | 全部以 exit 4 拒绝；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论 |
-| **T-R1-03** | R1 / V342-07 / V342-D03 | 负例 | (a) 未做 `delivery-check` 直接 `start` 或 `run_gpt.py --role review`；(b) 产物/证据哈希变化；(c) `review` 回写缺少或错配独立 GPT 调用记录；(d) 旧 board 无切换前 GPT 调用/收据却试图走 `legacy_exempt` | 全部被拦截（exit 4，`delivery_check_required` / `delivery_check_stale` / `gpt_call_unverified`）；仅带切换前有效调用与收据的旧已完结/已启动评审保持兼容 |
-| **T-R2-01** | R2 / V342-03 | 正例（真实受控） | 无活 hub 时清除 `ELECTRON_RUN_AS_NODE` 后台隐藏窗口启动 Antigravity，执行真实候选内开发任务（编辑文件+跑测试） | `MainWindowHandle == 0`，无人工输入，模型精确等于 `gemini-4-hydrogen-medium`，`tool_calls` 与产物哈希核验通过，`reuse_supported: false` |
-| **T-R2-02** | R2 / V342-03 / V342-D07 | 负例 | 模拟：(a) `headless` / `--no-sandbox` / `location_cn` / `auth_required` / 模型不匹配；(b) 混杂或无效 hub（`instance_invalid` 不得折叠为 `not_running`）；(c) 并发启动竞争；(d) 运行中出现交互窗口或授权失效 | 全部 fail-closed 阻断（非 0 退出），不拉起新实例、不产生 `ok` 证据，绝不降级到 headless |
-| **T-R3-01** | R3 / V342-04 / V342-D04 | 故障注入 | 分别注入：(a) `claimed` 提交前崩溃；(b) `submitting` 连接中断或列表/rollout 延迟（可能已发送）；(c) 复用 GPT 线程且 `rollout_offset` 前已有旧 turn 完成；(d) 远端已 idle 但 call record / board 未写；(e) 并发两次 `recover` | (a) 安全重提；(b) 仅对账/等待/转 `ambiguous_submission` 阻断，绝不重提；(c) 仅检查 `>= rollout_offset`，不误认旧 turn；(d) 补写不重跑；(e) 互斥锁拦截并发 |
-| **T-R3-02** | R3 / V342-05 / V342-D06 | 端到端 | 用户发一次“继续”触发 `recover`：包含多级解锁链（A→review→B→review）、1 个慢分支运行中、1 个已完结节点、1 个中断 Gemini work、1 个受 L1 阻塞节点 | 慢分支不阻塞其他就绪分支；`recover` 返回 `needs_delivery_check` 后 DeepSeek 在同一用户轮次完成轻量检查并继续调 `recover` 推进多级解锁，保留 L1 阻塞进度并汇报 |
-| **T-R3-03** | R3 / V342-06 / V342-D05 | 正例+负例 | (a) 带可信检查点与 `--resume-intent` 续做部分产物；(b) 同路径存在外部修改（与检查点不符）；(c) 部分产物被重命名/删除；(d) 越界写入其他文件或无归属检查点 | (a) 核对可信检查点与全量范围后成功续做；(b)(c)(d) 以 `unknown_dirty_workspace` / `ambiguous_dirty_attribution` / `scope_violation` 阻断并完整保留现场 |
+| **T-V01** | V342-01 / V342-D09 / 门禁与交付门回归 | 负例+正例 | 默认路径保留旧迭代 `R20261227-221603`（v24 事实）过 `plan_gate.py`；混合 `candidate-v35` 历史调用 + **同迭代两次 WP0 提交（`R20261228-WP0-001` / `R20261228-WP0-002` 与最新被采纳冻结 WP0 请求）** + 切换至实施计划后的实现调用执行 `review_budget.py deliver` | 旧计划记录以 exit 4 拒绝；`deliver` 保留历史审计但不计入 `candidate-v35` 与被替代的旧 WP0 调用，且在切换至实施计划后按冻结的 WP0 生产请求/哈希/评审/采纳记录正确验证 WP0 |
+| **T-V02** | V342-02 / V342-D08 / 产物与双端契约 | 正例+负例 | 声明多文件到同一 WP 产物 vs 单一精确路径；用 `gate_common.parse_table` 与 `review_budget` 解析入口校验 WP 表（含 Markdown 装饰 ID、未定义依赖 `WP1-WP5`/`WP5`、依赖环负例）；在 Python 与 JS 双端尝试未批准规则改动 | 多文件聚合路径、装饰性 ID、未定义依赖及依赖环均被拒绝；精确无装饰单文件表与最终哈希采纳通过；双端均拒绝未批准规则改动 |
+| **T-R1-01** | R1 / V342-07 / V342-D02 / D03 | 正例 | 可信宿主/治理授权建立主管绑定后，提交 4 项均为 true 的 `--checks-json` 及有效磁盘证据，服务端推导 `pass` 并绑定信封与 GPT 调用记录、由已验证结构化评审结果推导并回写 `review` | `review` 节点立即就绪，`run_gpt.py` 与 `orchestration.py review` 核验绑定后 `done`，无二次 DeepSeek 审核 |
+| **T-R1-02** | R1 / V342-07 / V342-D02 | 负例（攻击性） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 凭据失效/会话不匹配或缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段 | 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论 |
+| **T-R1-03** | R1 / V342-07 / V342-D03 | 负例 | (a) 未做 `delivery-check` 直接 `start` 或 `run_gpt.py --role review`；(b) **GPT 调用 `status == "ok"` 但结构化结果附有未关闭阻塞 `finding`**；(c) **旧 `attempt` 沿用同一 `artifact_sha256`/`evidence_sha256` 试图回写当前 `attempt`**；(d) **缺少 schema-valid 结果或信封/原生产请求绑定**；(e) 无切换前 GPT 调用/收据的旧 board 试图走 `legacy_exempt` | (b) 推导为 `fail`（绝不置 `done`），其余全部以 exit 4 拒绝；仅带切换前有效调用与收据的旧已完结/已启动评审保持兼容 |
+| **T-R2-01** | R2 / V342-03 | 正例（真实受控） | 无活实例时清除 `ELECTRON_RUN_AS_NODE` 后台隐藏窗口启动 Antigravity，执行真实候选内开发任务（编辑文件+跑测试） | `MainWindowHandle == 0`，无人工输入，模型精确等于 `gemini-4-hydrogen-medium`，`tool_calls` 与产物哈希核验通过，`reuse_supported: false` |
+| **T-R2-02** | R2 / V342-03 / V342-D07 | 负例+并发 | 模拟：(a) `headless` / `--no-sandbox` / `location_cn` / `auth_required` / 模型不匹配；(b) **外部已启动 `Antigravity.exe` 但 hub 尚未生成**；(c) 混杂或无效 hub（`instance_invalid` 不折叠为 `not_running`）；(d) **并发真正冷启动**；(e) 运行中出现交互窗口或授权失效 | 外部已启动但无 hub 时等待而不重复启动（超时阻断）；并发真正冷启动在锁内仅执行一次启动；异常场景全部 fail-closed 阻断 |
+| **T-R3-01** | R3 / V342-04 / V342-D04 | 故障注入 | 分别注入：(a) `claimed` 提交前崩溃；(b) `submitting` 连接中断或列表/rollout 延迟；(c) 复用 GPT 线程且 `rollout_offset` 前已有旧 turn；(d) **整改重提**（`rework` 归档旧意图创建新 `request_id`）；(e) **已确认中断后迁移**（保留 `supersedes_*`）；(f) **旧状态不明时试图重提**；(g) 并发两次 `recover` | (a) 安全重提；(b)(f) 仅对账/阻断，绝不重提；(c) 仅检查 `>= rollout_offset`；(d)(e) 归档旧意图并关联新请求；(g) 互斥锁拦截并发 |
+| **T-R3-02** | R3 / V342-05 / V342-D06 | 端到端 | 用户发一次“继续”触发 `recover`：(a) 多级解锁链（A→review→B→review）、1 个慢分支、1 个已完结、1 个中断 Gemini work、1 个 L1 阻塞；(b) **仅剩最后一个在途任务在本轮无就绪工作后延迟完成并解锁新依赖节点** | 慢分支不阻塞就绪分支；仅剩可解锁在途任务时返回 `waiting_in_flight` 由同一主管轮次持续监听，完成后无需第二条用户“继续”指令即自动推进新解锁任务 |
+| **T-R3-03** | R3 / V342-06 / V342-D05 | 正例+负例 | (a) 带可信检查点与 `--resume-intent` 续做部分产物；(b) 同路径存在外部修改；(c) **工作区看似干净但新增 `HEAD` 提交含越界改动**；(d) **被忽略路径（如 `_work/` 受监控路径）被越界改动**；(e) 无归属检查点或部分产物被重命名/删除 | (a) 核对前后完整快照与范围后成功续做；(b)(c)(d)(e) 全部阻断（`scope_violation` / `unknown_dirty_workspace`），绝不生成成功证据并保留现场 |
 | **T-R4-01** | R4 / V342-D01 / 角色边界 | 负例+正例 | 尝试将 `work`/`integrate`/rework 指派给 `dsh`/`deepseek` 或 `codex`/`gpt`（含 `--fallback-reason`）；在 `model_config.py`/`model_route.py`/`models.py` 中测试旧配置 `roles.produce=dsh:auto`、显式 `--pin dsh:...` 与 Gemini 不可用 fallback；运行 `check_rules.py` 与 `check_docs.py` | 全部被拒绝且无法选择 DeepSeek 生产（Gemini 不可用时保持原 owner 并报阻塞）；规则锚点与 `3.4.2` 文档检查全过 |
 
 ### 6.2 被否决的替代方案说明
@@ -502,11 +523,11 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | Finding ID | 问题主题 | 本设计文档关闭位置 |
 |---|---|---|
 | **V342-D01** | Gemini 唯一生产者的路由与模型元数据约束（`model_config.py`/`model_route.py`/`models.py`） | 第 **1.2.2** 节第 5 条、第 **5.1** 节（`WP1b`–`WP1d`）、第 **6.1** 节 `T-R4-01` |
-| **V342-D02** | 轻量交付检查的主管会话/凭据授权、CLI 信任边界、服务端推导通过与适用证据定义 | 第 **2.2.2** 节、第 **2.3** 节（第 1–2 条）、第 **2.5** 节、第 **6.1** 节 `T-R1-01` / `T-R1-02` |
-| **V342-D03** | `delivery_check` 到 GPT 信封、`run_gpt.py` 派发与 `orchestration.py review` 回写的版本绑定及紧缩旧评审豁免 | 第 **2.3** 节（第 3–4 条）、第 **2.4** 节、第 **2.5** 节、第 **6.1** 节 `T-R1-03` |
-| **V342-D04** | 区分可证明未发送与可能已发送（`submitting` 不重提）、共享认领协议与 GPT `rollout_offset` 当前 turn 边界 | 第 **4.1** 节（含共享认领协议）、第 **4.2** 节（窗口 1a/1b/2/3/4）、第 **6.1** 节 `T-R3-01` |
-| **V342-D05** | 部分改动续做的可信检查点/隔离证据归属核对与 `run_gemini.py` 完整前后写入范围检查 | 第 **4.4** 节、第 **6.1** 节 `T-R3-03` |
-| **V342-D06** | 一次“继续”中宿主与 `recovery.py` 的同轮 `delivery-check` 交接、持久化进度、结束条件与慢分支非阻塞 | 第 **4.5.1** 节、第 **4.5.2** 节、第 **6.1** 节 `T-R3-02` |
-| **V342-D07** | `discover_runtime()` 区分真正无活实例 `not_running` 与 `instance_invalid` 失败闭合、启动锁与运行中授权/窗口失效 | 第 **3.2** 节（第 1–2 条）、第 **6.1** 节 `T-R2-02` |
-| **V342-D08** | 门禁可解析的 `id \| output \| DoD` 单文件 WP 表（含 `WP1b`–`WP1d`、`WP5a-1`–`WP5a-6`、`assets/rule-baseline.v341.sha256`、`WP5b-1`–`WP5b-5`、`WP6-1`–`WP6-6`） | 第 **5.1** 节、第 **6.1** 节 `T-V02` |
-| **V342-D09** | `review_budget.py deliver` 当前迭代证据选择条件（保留旧审计、排除 `candidate-v35`）与切换实施计划后的 WP0 跨阶段绑定 | 第 **5.1** 节（`WP4c`）、第 **5.2** 节（第 2–3 条）、第 **6.1** 节 `T-V01` |
+| **V342-D02** | 轻量交付检查的可信宿主/治理授权绑定、缺省拒绝、CLI 信任边界与未绑定/非主管负例 | 第 **2.2.2** 节、第 **2.3** 节（第 1–2 条）、第 **2.5** 节、第 **6.1** 节 `T-R1-01` / `T-R1-02` |
+| **V342-D03** | `delivery_check` 到 GPT 信封、`run_gpt.py` 派发与 `orchestration.py review` 回写的 schema-valid 结果/信封核对及服务端 verdict 推导 | 第 **2.3** 节（第 3–4 条）、第 **2.4** 节、第 **2.5** 节、第 **6.1** 节 `T-R1-03` |
+| **V342-D04** | 区分节点 `attempt` 与派发 `request_id`、已证实终结旧意图的归档替代与关联、状态不明继续阻断及 GPT `rollout_offset` | 第 **4.1** 节（含 `history/` 与共享认领协议）、第 **4.2** 节、第 **6.1** 节 `T-R3-01` |
+| **V342-D05** | 续做前后可信快照与完整写入范围核对（覆盖 `HEAD` 移动/新提交、暂存、未跟踪及受监控忽略路径） | 第 **4.4** 节（第 5 条）、第 **6.1** 节 `T-R3-03` |
+| **V342-D06** | 区分 `waiting_in_flight` 暂时等待与 `completed`/`blocked` 真正终止、最后在途任务延迟完成后同轮自动重入调度 | 第 **4.5.1** 节、第 **4.5.2** 节、第 **6.1** 节 `T-R3-02` |
+| **V342-D07** | 启动锁内联合核对目标进程、安装/profile 与 hub 状态（`not_running`/`starting`/`instance_invalid`）、并发冷启动仅一次 | 第 **3.2** 节（第 1–2 条）、第 **6.1** 节 `T-R2-02` |
+| **V342-D08** | 无 Markdown 装饰的精确 WP ID、已定义依赖与阶段门禁展开、`gate_common.parse_table` 与 `review_budget` 双入口及 DAG 无环校验 | 第 **5.1** 节、第 **6.1** 节 `T-V02` |
+| **V342-D09** | 同迭代重提产物的当前交付尝试与可审计替代关系、阶段交接冻结 WP0 请求及 `R20261228-WP0-001/002` 切换回归 | 第 **5.1** 节（`WP4c`）、第 **5.2** 节（第 2–3 条）、第 **6.1** 节 `T-V01` |
