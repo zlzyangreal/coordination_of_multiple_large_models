@@ -3,10 +3,14 @@
 """Fixed three-role ownership and rework remediation policy.
 
 Standard-library only. Enforces:
-1. Fixed role boundaries for DeepSeek, Gemini, and GPT.
-2. Closed fallback reason allowlist: ("unavailable", "quota_exhausted", "repeated_failure").
-3. Producer-owned remediation on rework/retry nodes (attempt > 1 or status == "rework").
-4. Unconditional ban on GPT/codex owning work or integrate nodes under any reason.
+1. Fixed role boundaries:
+   - DeepSeek: pure execution supervisor (planning, governance, coordination, delivery_check).
+   - Gemini: sole production & technical research/design engineer (work, integrate, remediation).
+   - GPT: independent supervisor & strategic advisor (review only).
+2. Closed fallback reason allowlist: ("unavailable", "quota_exhausted", "repeated_failure")
+   retained for audit/error classification only (never to reassign production/remediation).
+3. Sole-producer ownership on work, integrate, and rework/retry nodes (Gemini only).
+4. Unconditional ban on DeepSeek/dsh and GPT/codex owning work, integrate, or remediation nodes.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ FALLBACK_REASONS: tuple[str, ...] = (
     "repeated_failure",
 )
 
-PRODUCTION_OWNERS: tuple[str, ...] = ("gemini", "deepseek")
+PRODUCTION_OWNERS: tuple[str, ...] = ("gemini",)
 SUPERVISOR_OWNERS: tuple[str, ...] = ("gpt",)
 WORK_NODE_KINDS: tuple[str, ...] = ("work", "integrate")
 
@@ -33,13 +37,14 @@ ROLE_OWNERS: dict[str, dict[str, Any]] = {
         "host_alias": "deepseek-flash",
         "upgrade_model": "Thinking",
         "primary_role": "execution_supervisor",
-        "secondary_role": "specialist_development_and_integration_engineer",
+        "secondary_role": None,
         "primary_role_zh": "执行主管",
-        "secondary_role_zh": "专项开发与集成工程师",
+        "secondary_role_zh": None,
         "can_plan": True,
-        "can_produce": True,
-        "can_remediate": True,
+        "can_produce": False,
+        "can_remediate": False,
         "can_review": False,
+        "can_delivery_check": True,
     },
     "gemini": {
         "name": "Gemini",
@@ -57,6 +62,7 @@ ROLE_OWNERS: dict[str, dict[str, Any]] = {
         "can_produce": True,
         "can_remediate": True,
         "can_review": False,
+        "can_delivery_check": False,
     },
     "gpt": {
         "name": "GPT",
@@ -74,18 +80,23 @@ ROLE_OWNERS: dict[str, dict[str, Any]] = {
         "can_produce": False,
         "can_remediate": False,
         "can_review": True,
+        "can_delivery_check": False,
     },
 }
 
 ROLES = ROLE_OWNERS
 
-RESPONSIBILITIES: dict[str, dict[str, str]] = {
+RESPONSIBILITIES: dict[str, dict[str, str | None]] = {
     owner: {
         "primary": spec["primary_role"],
         "secondary": spec["secondary_role"],
         "primary_zh": spec["primary_role_zh"],
         "secondary_zh": spec["secondary_role_zh"],
-        "summary": f"{spec['primary_role_zh']} + {spec['secondary_role_zh']}",
+        "summary": (
+            f"{spec['primary_role_zh']} + {spec['secondary_role_zh']}"
+            if spec.get("secondary_role_zh")
+            else spec["primary_role_zh"]
+        ),
     }
     for owner, spec in ROLE_OWNERS.items()
 }
@@ -146,12 +157,17 @@ def is_gpt_assignee(assignee: Any) -> bool:
     return normalize_owner(assignee) == "gpt"
 
 
+def is_deepseek_assignee(assignee: Any) -> bool:
+    """Return True if the assignee resolves to DeepSeek/dsh."""
+    return normalize_owner(assignee) == "deepseek"
+
+
 def role_for_task(kind: str | None) -> str:
     """Return the canonical role category for a task/node kind."""
     k = str(kind or "").strip().lower()
     if k in {"review", "plan-review"}:
         return "independent_supervisor"
-    if k in {"plan", "lead"}:
+    if k in {"plan", "lead", "delivery-check", "delivery_check"}:
         return "execution_supervisor"
     if k in {"work", "integrate", "produce"}:
         return "primary_production_engineer"
@@ -175,7 +191,7 @@ def can_remediate(producer: Any, actor: Any, fallback_reason: str | None = None)
     """Return True iff `actor` may remediate a finding on work produced by `producer`."""
     actor_owner = normalize_owner(actor)
     producer_owner = normalize_owner(producer)
-    if actor_owner == "gpt":
+    if actor_owner in ("gpt", "deepseek"):
         return False
     if actor_owner not in PRODUCTION_OWNERS:
         return False
@@ -253,12 +269,27 @@ def validate_transition(
                 "fallback_reason": clean_reason,
             }
 
+        if next_owner == "deepseek":
+            return {
+                "ok": False,
+                "allowed": False,
+                "code": "deepseek_production_forbidden",
+                "message": (
+                    "DeepSeek/dsh is the pure execution supervisor and cannot be assigned to "
+                    "work, integrate, or remediation nodes under any fallback reason"
+                ),
+                "reassigned": bool(prev_owner and prev_owner != "deepseek"),
+                "previous_owner": prev_owner,
+                "next_owner": next_owner,
+                "fallback_reason": clean_reason,
+            }
+
         if next_owner not in PRODUCTION_OWNERS:
             return {
                 "ok": False,
                 "allowed": False,
                 "code": "invalid_production_owner",
-                "message": f"work/integrate node requires a valid production owner (gemini or deepseek), got {next_owner!r}",
+                "message": f"work/integrate node requires a valid production owner (gemini), got {next_owner!r}",
                 "reassigned": bool(prev_owner and next_owner != prev_owner),
                 "previous_owner": prev_owner,
                 "next_owner": next_owner,
