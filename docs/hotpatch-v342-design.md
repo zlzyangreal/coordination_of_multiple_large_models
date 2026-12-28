@@ -149,11 +149,11 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 - **主管绑定建立与缺省拒绝（`lib/tools.js` → `lib/workflow.js` → `orchestration.py`）**：
   - **主管绑定只能由可信宿主或现有治理授权建立**：主管会话与凭据只能由可信宿主（如 DSH 宿主在插件初始化/会话创建时注入的主管身份与签名凭据）或现有治理授权（如 `authority.py` 签发的治理授权记录）建立；**普通会话调用 `coordination({action:"contract"})` 仅确认规则契约，绝不得自行绑定或取得主管身份**。
   - **全入口缺省拒绝（Fail-Closed）**：所有能写入 `delivery_check` 或生成 `verdict == "pass"` 的入口（包括 `lib/tools.js`、`lib/workflow.js` 与 `orchestration.py delivery-check`）均执行缺省拒绝——只要项目/看板的主管绑定缺失（含未绑定主管会话的旧看板）、治理凭据缺失或失效、或会话与当前绑定不匹配，**一律以 exit 4 拒绝**，绝不因看板尚无主管记录而放行。
-  - **直接 CLI 信任边界与受控宿主凭据通道（V342-D10）**：直接运行 `python scripts/orchestration.py delivery-check` 同样受主管绑定与治理凭据约束，不再因为是直接 CLI 或看板未绑定而豁免，且任何入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。针对现有 `lib/engine.js:68-95` 中 Windows 宿主分支（`ctx.get('subprocess').spawn`）固定配置 `stdio: { stdin: 'ignore' }` 且后备 `execFileAsync` 不支持额外继承 FD 的现状，**选定由 `lib/engine.js`（`PythonEngine`）实现、并由 `lib/workflow.js` 调用的“短生命期、单次消费、最小权限临时证明文件”作为唯一受控输入通道**（`--supervisor-proof-file <ephemeral_path>`）：
-    1. `lib/workflow.js` 仅在当前会话已通过可信宿主或治理授权绑定为主管时，生成绑定 `supervisor_session`、`project_root`、`op="delivery-check"`、`task_id`、`node_id`、单次 `nonce` 与短有效期（`issued_at` / `expires_at` ≤ 60s）的受控证明载荷；
-    2. `lib/engine.js` 在 `os.tmpdir()` 下通过 `mkdtemp` 创建受限临时目录，并以最小权限（`0o600` / 仅当前用户可读）写入一次性 JSON 证明文件，在 `subprocess.spawn`（宿主分支）与 `execFileAsync`（后备分支）两条 Windows 路径下仅向 `orchestration.py` 传递 `--supervisor-proof-file <ephemeral_path>`（`argv` 仅含临时路径，**严禁在 `argv`、工具响应、日志、`stderr` 或收据中泄露任何可复用证明或签名载荷**）；
-    3. `orchestration.py delivery-check` 校验该证明文件的会话/项目/操作/节点绑定、短有效期与单次 `nonce`（消费即失效）；
-    4. `lib/engine.js` 在 `finally` 块中无论成功、失败、超时或中断均立即删除该临时目录与证明文件；通道不可用（如创建失败、无绑定、过期或校验失败）时**一律缺省拒绝（exit 4）**。
+  - **直接 CLI 信任边界与受控宿主凭据通道（V342-D10）**：直接运行 `python scripts/orchestration.py delivery-check` 同样受主管绑定与治理凭据约束，不再因为是直接 CLI 或看板未绑定而豁免，且任何入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。针对现有 `lib/engine.js:68-95` 中 Windows 宿主分支（`ctx.get('subprocess').spawn`）固定配置 `stdio: { stdin: 'ignore' }` 且后备 `execFileAsync` 不支持额外继承 FD 的现状，**选定由 `lib/engine.js`（`PythonEngine`）实现、并由 `lib/workflow.js` 调用的“ACL 验证隔离 + 可信签发 + 原子单次消费临时证明文件”作为跨双启动分支的受控输入通道**（`--supervisor-proof-file <ephemeral_path>`），并严格声明同账号信任边界与失败闭合规则：
+    1. `lib/workflow.js` 仅在当前会话已通过可信宿主或治理授权绑定为主管时，生成由可信签发方签名/认证的证明载荷，强绑定 `issuer`、`supervisor_session`、`project_root`、`op="delivery-check"`、`task_id`、`node_id`、**当前 `request_id`**（及 `expected_revision`）、单次 `nonce` 与短有效期（`issued_at` / `expires_at` ≤ 60s）；
+    2. `lib/engine.js` 绝不将 `mkdtemp`/`0o600` 当作 Windows 上仅授权方可读的保证：**在写入任何证明载荷之前**，必须先创建临时目录（`mkdtemp`）并立即建立且**验证**限制继承的访问控制——在 Windows 上调用 `icacls <dir> /inheritance:r /grant:r "<current_user>:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"`，并解析 `icacls <dir>` 输出核验继承已禁用且**仅**当前用户、`NT AUTHORITY\SYSTEM` 与 `BUILTIN\Administrators` 拥有访问权限（存在 `Everyone`/`Users`/`Authenticated Users` 或任何继承/多余主体即拒绝）；随后以 `O_CREAT | O_EXCL | O_WRONLY` 创建空证明文件，同样执行 `icacls <file> /inheritance:r` 加固并二次核验文件 ACL，**仅当目录与文件 ACL 均验证通过后才写入证明 JSON**（POSIX 平台则强校验 `0o700`/`0o600`）；若 ACL 无法建立或验证不通过，立即清理并**缺省拒绝（`proof_channel_unavailable`）**。在 `subprocess.spawn`（宿主分支）与 `execFileAsync`（后备分支）两条 Windows 路径下，仅向 `orchestration.py` 传递 `--supervisor-proof-file <ephemeral_path>`（`argv` 仅含临时路径，**严禁在 `argv`、工具响应、日志、`stderr` 或收据中泄露任何可复用证明或签名载荷**）；
+    3. **同账号边界与原子单次消费**：Windows 文件 ACL 仅隔离不同本地账号，不能假设同账号进程绝对不可见；因此证明载荷绝不作为可复用凭据，且 `orchestration.py delivery-check` 必须执行：(a) 校验证明文件自身 Windows ACL（复用 `acl_status` / `icacls` 检查，过宽 ACL 一律拒绝）；(b) 校验可信签发签名与 `supervisor_session` / `project_root` / `op` / `task_id` / `node_id` / **当前 `request_id`** / 短有效期绑定；(c) **以原子方式消费 `nonce`**（在项目锁或 `O_CREAT | O_EXCL` 一次性标记 `_work/gates/nonces/<nonce>.used` 下原子占位，防止并发/竞争消费与重放，消费成功后立即永久失效）；若非授权进程提前读取或并发竞争，仅首次合法原子消费有效或双方均失败闭合；
+    4. `lib/engine.js` 在 `finally` 块中无论成功、失败、超时或中断均立即删除该证明文件与临时目录；**若清理失败（如句柄占用或删除异常），必须按失败闭合（返回 `proof_cleanup_failed` 并记录脱敏告警，绝不静默返回成功）**；通道不可用（创建/ACL 失败、无绑定、不可信签发、错绑定、过期或重放）时**一律缺省拒绝（exit 4）**。
   - **不可伪造与隔离**：`validate_result.py` 与 `review_budget.py adopt` 永远不读取 `delivery_check` 作为评审记录；`review` 节点的 `assignee` 仍强制要求 `family != producer_family`（即 GPT/`codex`），DeepSeek 永远无法成为 `review` 节点 owner。
 
 ### 2.3 服务端推导通过、版本绑定与 GPT 串联门禁（V342-D02 & V342-D03）
@@ -202,7 +202,7 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 - **`scripts/orchestration.py`**：
   - `MUTATING_OPS` 新增 `"delivery-check"`；
-  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> --supervisor-proof-file <ephemeral_path> [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控临时文件读入，不进入普通 `argv`/日志/收据，校验会话+项目+操作+节点绑定、单次 `nonce` 与短有效期，服务端依据四项检查与实时证据推导 `verdict`）；
+  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> --supervisor-proof-file <ephemeral_path> [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控临时文件读入，不进入普通 `argv`/日志/收据；先核验文件 Windows ACL 无继承过宽权限，再校验可信签发、会话+项目+操作+节点+当前 `request_id` 绑定与短有效期，并原子消费一次性 `nonce` 防竞争/重放，服务端依据四项检查与实时证据推导 `verdict`）；
   - `review` 回写操作强制 `--request-id <gpt_call_id>`，校验 schema-valid 结构化评审结果、信封绑定、看板节点、当前 `attempt`、原生产请求及产物/证据哈希，并结合可信关闭记录按未关闭 `high`/`medium` 及未关闭 `challenges` 推导 `pass`/`fail`（禁止调用方独立给 verdict）；
   - `_ready_condition()` 与 `start` 校验 `_delivery_check_valid(root, producer)`；
   - `_validate_invariants()` 校验若存在 `delivery_check`，其不能包含任何评审黑名单字段、`checked_by == "deepseek"` 且四项检查与 `verdict` 一致。
@@ -210,8 +210,8 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
   - `--role review` 派发受看板管辖的交付物时，校验关联工作节点已通过 `delivery-check` 且 `envelope`（含 `board_task` / `board_node` / `attempt` / `produce_request_id`）/ 磁盘产物哈希 / 证据哈希一致。
 - **`lib/tools.js`、`lib/workflow.js` & `lib/engine.js`（V342-D10）**：
   - `lib/tools.js` 仅允许可信宿主或治理授权建立主管绑定（`contract` 仅确认契约不授予主管身份）；`TOOL_PARAMETERS.properties.op.enum` 新增 `'delivery-check'`；新增参数 `evidence_id`、`evidence_sha256`、`checks`（必填 4 项布尔对象）；
-  - `lib/engine.js`（`PythonEngine`）新增受控一次性证明文件通道（`mkdtemp` + `0o600` 写入 + `finally` 强制清理），使 Windows 宿主 `ctx.get('subprocess').spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支均可稳定传递 `--supervisor-proof-file`，通道不可用时缺省拒绝；
-  - `lib/workflow.js` 桥接 `delivery-check` 时生成绑定会话/项目/操作/节点、单次 `nonce` 与短有效期的已验明主管证明载荷并交由 `lib/engine.js` 受控通道传递，绝不将凭据拼接进 `argv`、工具响应、日志、收据或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
+  - `lib/engine.js`（`PythonEngine`）新增受控一次性证明文件通道：写入证明前先建立并验证限制继承的 Windows ACL（`icacls /inheritance:r` + `icacls` 校验仅当前用户/SYSTEM/Administrators 可访问；POSIX 校验 `0o700`/`0o600`），ACL 无法建立或验证失败时缺省拒绝且不写入证明；兼容 Windows 宿主 `ctx.get('subprocess').spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支；`finally` 清理失败按失败闭合；
+  - `lib/workflow.js` 桥接 `delivery-check` 时生成绑定可信签发、会话/项目/操作/节点/**当前 `request_id`**、单次 `nonce` 与短有效期的主管证明载荷并交由 `lib/engine.js` 受控通道传递，绝不将凭据拼接进 `argv`、工具响应、日志、收据或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
 
 ---
 
@@ -437,14 +437,14 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | WP1b | `scripts/model_config.py` | Gemini | WP1a | 收紧 `model_profiles["deepseek"]` 为纯主管（`production_share=0.0`），`ROLE_LANES["produce"]=("gemini",)`、`ROLE_LANES["vision"]=("gemini",)` |
 | WP1c | `scripts/model_route.py` | Gemini | WP1b | 阻塞旧配置/显式 pin/fallback 将 `produce` 路由到 `dsh`；Gemini 不可用时保持原 owner 并报错阻塞 |
 | WP1d | `scripts/models.py` | Gemini | WP1c | 移除 L2105 lead 生产分支，任何 `dsh` 生产/fallback 请求一律 `policy_denied` 拒绝 |
-| WP1e | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check` 服务端推导与缺省拒绝主管授权、4 重绑定与失效、review 回写校验 schema-valid 结果与信封绑定并推导 verdict、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
+| WP1e | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check` 服务端推导与缺省拒绝主管授权（含 Windows ACL 核验、可信签发与 `request_id` 绑定及原子单次 `nonce` 消费）、4 重绑定与失效、review 回写校验 schema-valid 结果与信封绑定并推导 verdict、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
 | WP1f | `scripts/agent_sessions.py` | Gemini | WP1a | `task_owner_for` 禁止 `produce` 回退 `deepseek`；新增恢复上下文胶囊生成辅助 |
 | WP2a | `scripts/antigravity_local.py` | Gemini | WP0 | 启动锁内联合核对进程、安装/profile 与 hub 状态，区分 `not_running`/`starting`/`instance_invalid`；新增 `ensure_background_runtime()`（清理 `ELECTRON_RUN_AS_NODE`、隐藏窗口、禁 `--no-sandbox`/headless）、`--status` 与 `nonce` 反查 |
 | WP2b | `scripts/run_gemini.py` | Gemini | WP1f, WP2a | 接入自动后台启动、共享认领意图落盘与归档替代、可信检查点与前后完整范围核对（含 HEAD/暂存/未跟踪/忽略路径）、真实受控任务验收 |
 | WP2c | `scripts/run_gpt.py` | Gemini | WP1e, WP1f | 更新 R4 提示词；`--role review` 校验 `delivery_check` 与信封绑定；接入共享认领意图与 `rollout_offset` 当前 turn 边界 |
 | WP3 | `scripts/recovery.py` | Gemini | WP1e, WP2b, WP2c | 新增中断恢复引擎：区分可证明未发送与可能已发送、归档终结意图与关联新请求、可信检查点归属核对、`waiting_in_flight` 监听续推与非阻塞局部推进 |
-| WP4d | `lib/engine.js` | Gemini | WP1e | 新增受控一次性临时证明文件通道（`mkdtemp`+`0o600`+`finally` 清理），兼容 Windows 宿主 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支，通道不可用时缺省拒绝且不在 `argv`/日志/响应泄露证明 |
-| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3, WP4d | 桥接 `delivery-check`（经 `lib/engine.js` 受控证明文件通道传递绑定会话/项目/操作/节点与短有效期的主管证明）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
+| WP4d | `lib/engine.js` | Gemini | WP1e | 新增受控一次性临时证明文件通道：写入前建立并验证限制继承的 Windows ACL（`icacls /inheritance:r` 校验仅当前用户/SYSTEM/Administrators；POSIX `0o700`/`0o600`），兼容 Windows 宿主 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支，ACL/通道不可用及 `finally` 清理失败均缺省拒绝且不在 `argv`/日志/响应泄露证明 |
+| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3, WP4d | 桥接 `delivery-check`（经 `lib/engine.js` 受控证明通道传递可信签发且绑定会话/项目/操作/节点/`request_id`/短有效期与单次 `nonce` 的主管证明）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
 | WP4b | `lib/tools.js` | Gemini | WP4a | 仅允许可信宿主/治理授权建立主管绑定（`contract` 不授主管权）；更新 `coordination` 描述与 schema（新增 `delivery-check`、`recover` 及对应参数） |
 | WP4c | `scripts/review_budget.py` | Gemini | WP1e | 实现当前迭代与同迭代替代关系证据选择（保留被替代/旧迭代审计记录但不计入当前交付），及阶段切换后按冻结 WP0 请求/哈希/评审/采纳验证 |
 | WP5a-1 | `assets/rule-parent-v341.json` | Gemini | WP1a | 固定受信任父快照（由已批准的 v3.4.1/v3.4.0 规则快照生成） |
@@ -464,7 +464,7 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | WP6-4 | `tests/workflow.test.mjs` | Gemini | WP4a | 覆盖 `delivery-check`、`recover` 桥接与纯主管分配拒绝逻辑 |
 | WP6-5 | `tests/tools.test.mjs` | Gemini | WP4b | 覆盖主管会话凭据校验、未绑定/非主管先确认契约拒绝与 `coordination` 工具 schema |
 | WP6-6 | `tests/contract.test.mjs` | Gemini | WP5a-5, WP5a-6, WP5b-3 | 验证 Python 与 JS 双端规则校验均拒绝未经批准的规则改动及版本号一致性 |
-| WP6-7 | `tests/engine.test.mjs` | Gemini | WP4d | 覆盖 Windows 宿主 `subprocess.spawn` 与后备分支的受控证明文件通道：合法主管通过、通道不可用缺省拒绝、正常与失败路径零泄露及 `finally` 清理 |
+| WP6-7 | `tests/engine.test.mjs` | Gemini | WP4d | 覆盖 Windows 宿主 `subprocess.spawn` 与后备分支的受控证明文件通道：合法主管通过、临时目录/文件继承过宽 ACL 缺省拒绝（写入前阻断）、非授权进程提前读取/并发竞争消费失败闭合、过期/错绑定/不可信签发/重放拒绝、正常与失败路径零泄露及 `finally` 清理失败按失败闭合 |
 
 > **实施计划表生成前置校验（V342-D08）**：将上述 WP 表写入实施计划 `_work/plan/plan.md` 后，必须使用现有 `gate_common.parse_table()` 与 `review_budget._plan_work_packages()` 双入口实测解析全部 32 行 `id` 与 `output` 路径，并执行**依赖完整性校验**（每条 `deps` 项必须为本表已定义精确 `id` 或已冻结阶段门禁 `WP0`）与**有向无环图（DAG）无环校验**。
 
@@ -503,7 +503,7 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **T-V01** | V342-01 / V342-D09 / 门禁与交付门回归 | 负例+正例 | 默认路径保留旧迭代 `R20261227-221603`（v24 事实）过 `plan_gate.py`；混合 `candidate-v35` 历史调用 + **同迭代两次 WP0 提交（`R20261228-WP0-001` / `R20261228-WP0-002` 与最新被采纳冻结 WP0 请求）** + 切换至实施计划后的实现调用执行 `review_budget.py deliver` | 旧计划记录以 exit 4 拒绝；`deliver` 保留历史审计但不计入 `candidate-v35` 与被替代的旧 WP0 调用，且在切换至实施计划后按冻结的 WP0 生产请求/哈希/评审/采纳记录正确验证 WP0 |
 | **T-V02** | V342-02 / V342-D08 / 产物与双端契约 | 正例+负例 | 声明多文件到同一 WP 产物 vs 单一精确路径；用 `gate_common.parse_table` 与 `review_budget` 解析入口校验 WP 表（含 Markdown 装饰 ID、未定义依赖 `WP1-WP5`/`WP5`、依赖环负例）；在 Python 与 JS 双端尝试未批准规则改动 | 多文件聚合路径、装饰性 ID、未定义依赖及依赖环均被拒绝；精确无装饰单文件表与最终哈希采纳通过；双端均拒绝未批准规则改动 |
 | **T-R1-01** | R1 / V342-07 / V342-D02 / D03 | 正例 | 可信宿主/治理授权建立主管绑定后，提交 4 项均为 true 的 `--checks-json` 及有效磁盘证据，服务端推导 `pass` 并绑定信封与 GPT 调用记录、由已验证结构化评审结果推导并回写 `review` | `review` 节点立即就绪，`run_gpt.py` 与 `orchestration.py review` 核验绑定后 `done`，无二次 DeepSeek 审核 |
-| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 | 负例（攻击性+脱敏）+正例（通道） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 凭据失效/过期/跨项目或会话不匹配、重放 `nonce`、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **合法主管通过 `lib/workflow.js` → `lib/engine.js` 受控临时证明文件通道在 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 分支执行轻量检查**；(f) **通道不可用（临时文件创建/权限失败）或启动失败、异常诊断输出校验（检查 `argv`、`stderr`、工具响应、日志、收据与临时目录清理）** | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 合法主管通过受控临时文件通道完成检查；(f) 通道不可用缺省拒绝，正常与失败路径均不泄露任何可复用主管证明且临时文件在 `finally` 清理 |
+| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 | 负例（攻击性+脱敏）+正例（通道） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 不可信签发/过期/跨项目或会话/`request_id`/节点不匹配、重放 `nonce`、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **合法主管通过 `lib/workflow.js` → `lib/engine.js` 受控 ACL 验证临时证明文件通道在 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 分支执行轻量检查**；(f) **临时目录/文件继承过宽 Windows ACL（或 ACL 建立/验证失败）、证明被非授权进程提前读取或并发/竞争消费 `nonce`、`finally` 清理失败**，以及启动失败/异常诊断输出校验（检查 `argv`、`stderr`、工具响应、日志、收据） | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 合法主管通过受控 ACL 验证通道完成检查且 `nonce` 消费后立即失效；(f) 过宽 ACL 在写入前阻断、提前读取/并发竞争消费仅首次原子有效或双双失败闭合、清理失败按失败闭合，正常与失败路径均不泄露任何可复用主管证明 |
 | **T-R1-03** | R1 / V342-07 / V342-D03 | 负例+回归 | (a) 未做 `delivery-check` 直接 `start` 或 `run_gpt.py --role review`；(b) **仅含未关闭 `medium` finding（无 `high`）**；(c) **仅含未关闭 `challenge`（`C-<request_id>-<prior_id>` 未关闭，无 `high`/`medium`）**；(d) **无阻塞项回归（空列表、或仅 `low`/`notice`、或 `high`/`medium`/`challenge` 均已在可信关闭记录中关闭）**；(e) **旧 `attempt` 沿用同一 `artifact_sha256`/`evidence_sha256` 试图回写当前 `attempt`**；(f) **缺少 schema-valid 结果或信封/原生产请求绑定**；(g) 无切换前 GPT 调用/收据的旧 board 试图走 `legacy_exempt` | (b)(c) 均按既有门禁推导为 `fail`（退回 `rework`，绝不置 `done`）；(d) 推导为 `pass`（`done`）；(a)(e)(f)(g) 全部以 exit 4 拒绝；仅带切换前有效调用与收据的旧已完结/已启动评审保持兼容 |
 | **T-R2-01** | R2 / V342-03 | 正例（真实受控） | 无活实例时清除 `ELECTRON_RUN_AS_NODE` 后台隐藏窗口启动 Antigravity，执行真实候选内开发任务（编辑文件+跑测试） | `MainWindowHandle == 0`，无人工输入，模型精确等于 `gemini-4-hydrogen-medium`，`tool_calls` 与产物哈希核验通过，`reuse_supported: false` |
 | **T-R2-02** | R2 / V342-03 / V342-D07 | 负例+并发 | 模拟：(a) `headless` / `--no-sandbox` / `location_cn` / `auth_required` / 模型不匹配；(b) **外部已启动 `Antigravity.exe` 但 hub 尚未生成**；(c) 混杂或无效 hub（`instance_invalid` 不折叠为 `not_running`）；(d) **并发真正冷启动**；(e) 运行中出现交互窗口或授权失效 | 外部已启动但无 hub 时等待而不重复启动（超时阻断）；并发真正冷启动在锁内仅执行一次启动；异常场景全部 fail-closed 阻断 |
@@ -552,4 +552,4 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **V342-D07** | 启动锁内联合核对目标进程、安装/profile 与 hub 状态（`not_running`/`starting`/`instance_invalid`）、并发冷启动仅一次 | 第 **3.2** 节（第 1–2 条）、第 **6.1** 节 `T-R2-02` |
 | **V342-D08** | 无 Markdown 装饰的精确 WP ID、已定义依赖与阶段门禁展开、`gate_common.parse_table` 与 `review_budget` 双入口及 DAG 无环校验 | 第 **5.1** 节、第 **6.1** 节 `T-V02` |
 | **V342-D09** | 同迭代重提产物的当前交付尝试与可审计替代关系、阶段交接冻结 WP0 请求及 `R20261228-WP0-001/002` 切换回归 | 第 **5.1** 节（`WP4c`）、第 **5.2** 节（第 2–3 条）、第 **6.1** 节 `T-V01` |
-| **V342-D10** | 主管证明仅经受控宿主通道传递（不入普通 `argv`/响应/日志/收据），绑定会话+项目+操作+有效期及脱敏负例 | 第 **2.2.2** 节、第 **2.5** 节、第 **6.1** 节 `T-R1-02` |
+| **V342-D10** | 主管证明写入前建立并验证限制继承的 Windows ACL（`icacls` 仅当前用户/SYSTEM/Administrators）、可信签发与 `request_id` 全绑定、原子单次 `nonce` 消费、清理失败与过宽 ACL/竞争消费负例（零泄露） | 第 **2.2.2** 节、第 **2.5** 节、第 **5.1** 节（`WP1e`/`WP4d`/`WP4a`/`WP6-7`）、第 **6.1** 节 `T-R1-02` |
