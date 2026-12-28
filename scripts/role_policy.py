@@ -400,30 +400,17 @@ def _extract_unique_hex_hash(mapping: dict[str, Any], keys: tuple[str, ...]) -> 
     return True, sha_val
 
 
-def _extract_verified_original_record(
-    node: dict[str, Any] | None,
-    original_record: dict[str, Any] | None,
+def _validate_single_original_record(
+    record: Any,
+    source_name: str,
     expected_owner: str,
 ) -> tuple[bool, str, str, dict[str, Any] | None]:
-    """Validate the original production record and extract unique node/request/attempt/artifact/hash."""
-    source_is_node = False
-    if original_record is not None:
-        record = original_record
-    elif isinstance(node, dict) and "original_production_record" in node:
-        record = node.get("original_production_record")
-    elif isinstance(node, dict) and "production_record" in node:
-        record = node.get("production_record")
-    elif isinstance(node, dict):
-        record = node
-        source_is_node = True
-    else:
-        record = None
-
+    """Validate and normalize one original production record source."""
     if not isinstance(record, dict) or not record:
         return (
             False,
             "rework_owner_unconfirmed",
-            "rework/retry node cannot proceed because verified original production record is missing",
+            f"{source_name} must be a non-empty dict",
             None,
         )
 
@@ -431,7 +418,7 @@ def _extract_verified_original_record(
         return (
             False,
             "rework_owner_unconfirmed",
-            "original production record is not in a verified state",
+            f"{source_name} is not in a verified state",
             None,
         )
 
@@ -442,27 +429,15 @@ def _extract_verified_original_record(
         return (
             False,
             "rework_cross_owner_forbidden",
-            f"original production record produced by {rec_owner!r} cannot be remediated by {expected_owner!r}",
+            f"{source_name} produced by {rec_owner!r} cannot be remediated by {expected_owner!r}",
             None,
         )
 
     # 1. Unique node_id
     ok_nodes, node_ids = _extract_nonempty_str_set(record, ("node_id", "node", "work_package_node", "id"))
     if not ok_nodes or len(node_ids) != 1:
-        return False, "rework_owner_unconfirmed", "original production record must bind a unique node_id", None
+        return False, "rework_owner_unconfirmed", f"{source_name} must bind a unique node_id", None
     orig_node_id = next(iter(node_ids))
-
-    if isinstance(node, dict):
-        ok_n_ids, n_ids = _extract_nonempty_str_set(node, ("id", "node_id"))
-        if not ok_n_ids or len(n_ids) != 1:
-            return False, "rework_owner_unconfirmed", "rework node is missing a valid unique id", None
-        if next(iter(n_ids)) != orig_node_id:
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                f"original production record node_id {orig_node_id!r} does not match current node",
-                None,
-            )
 
     # 2. Unique produce/request ID
     req_keys = ("request_id", "produce_id", "produce_request_id", "original_request_id")
@@ -471,52 +446,26 @@ def _extract_verified_original_record(
         return (
             False,
             "rework_owner_unconfirmed",
-            "original production record must bind a unique request_id/produce_id",
+            f"{source_name} must bind a unique request_id/produce_id",
             None,
         )
     orig_req_id = next(iter(req_ids))
 
-    if isinstance(node, dict) and not source_is_node:
-        ok_n_reqs, n_reqs = _extract_nonempty_str_set(node, req_keys)
-        if not ok_n_reqs or len(n_reqs) > 1 or (n_reqs and next(iter(n_reqs)) != orig_req_id):
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "rework node request_id conflicts with original production record",
-                None,
-            )
-
     # 3. Unique production attempt
-    if source_is_node:
-        has_explicit_prod_attempt = any(
-            k in record and record[k] is not None for k in ("production_attempt", "original_attempt")
-        )
-        attempt_keys = ("production_attempt", "original_attempt") if has_explicit_prod_attempt else ("attempt",)
-    else:
-        attempt_keys = ("production_attempt", "original_attempt", "attempt")
+    attempt_keys = ("production_attempt", "original_attempt", "attempt")
     ok_att, orig_attempt = _extract_unique_int(record, attempt_keys)
     if not ok_att or orig_attempt is None:
         return (
             False,
             "rework_owner_unconfirmed",
-            "original production record must bind a unique positive integer production attempt",
+            f"{source_name} must bind a unique positive integer production attempt",
             None,
         )
-
-    if isinstance(node, dict) and node.get("attempt") is not None:
-        node_attempt = _parse_positive_int(node.get("attempt"))
-        if node_attempt is None or orig_attempt > node_attempt:
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "original production attempt is invalid for current node attempt",
-                None,
-            )
 
     # 4. Unique artifact & hash
     ok_arts, arts = _extract_nonempty_str_set(record, ("artifact",))
     if not ok_arts or len(arts) != 1:
-        return False, "rework_owner_unconfirmed", "original production record must bind a unique artifact", None
+        return False, "rework_owner_unconfirmed", f"{source_name} must bind a unique artifact", None
     orig_artifact = next(iter(arts))
 
     sha_keys = ("artifact_sha256", "artifact_hash", "sha256", "hash")
@@ -525,33 +474,14 @@ def _extract_verified_original_record(
         return (
             False,
             "rework_owner_unconfirmed",
-            "original production record must bind a unique valid artifact hash",
+            f"{source_name} must bind a unique valid artifact hash",
             None,
         )
 
     ok_commits, commits_raw = _extract_nonempty_str_set(record, ("commit",))
     if not ok_commits or len({c.lower() for c in commits_raw}) > 1:
-        return False, "rework_owner_unconfirmed", "original production record has invalid commit field", None
+        return False, "rework_owner_unconfirmed", f"{source_name} has invalid commit field", None
     orig_commit = next(iter({c.lower() for c in commits_raw})) if commits_raw else None
-
-    if isinstance(node, dict) and not source_is_node:
-        ok_n_arts, n_arts = _extract_nonempty_str_set(node, ("artifact",))
-        if not ok_n_arts or len(n_arts) > 1 or (n_arts and next(iter(n_arts)) != orig_artifact):
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "rework node artifact conflicts with original production record",
-                None,
-            )
-        ok_n_shas, n_shas_raw = _extract_nonempty_str_set(node, sha_keys)
-        n_shas = {h.lower() for h in n_shas_raw}
-        if not ok_n_shas or len(n_shas) > 1 or (n_shas and next(iter(n_shas)) != orig_hash):
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "rework node artifact hash conflicts with original production record",
-                None,
-            )
 
     return (
         True,
@@ -567,6 +497,118 @@ def _extract_verified_original_record(
             "commit": orig_commit,
         },
     )
+
+
+def _extract_verified_original_record(
+    node: dict[str, Any] | None,
+    original_record: dict[str, Any] | None,
+    expected_owner: str,
+) -> tuple[bool, str, str, dict[str, Any] | None]:
+    """Collect, validate, and cross-check all original production record sources.
+
+    Every provided source (`original_record`, `node['original_production_record']`,
+    `node['production_record']`) must be verified, internally consistent, and
+    mutually identical; any missing source or field conflict is rejected.
+    """
+    sources: list[tuple[str, Any]] = []
+    if original_record is not None:
+        sources.append(("original_record", original_record))
+    if isinstance(node, dict) and "original_production_record" in node:
+        sources.append(("node.original_production_record", node.get("original_production_record")))
+    if isinstance(node, dict) and "production_record" in node:
+        sources.append(("node.production_record", node.get("production_record")))
+
+    if not sources:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "rework/retry node cannot proceed because verified original production record is missing",
+            None,
+        )
+
+    normalized: list[tuple[str, dict[str, Any]]] = []
+    for source_name, raw_rec in sources:
+        ok, code, msg, norm_rec = _validate_single_original_record(raw_rec, source_name, expected_owner)
+        if not ok or norm_rec is None:
+            return False, code, msg, None
+        normalized.append((source_name, norm_rec))
+
+    canonical_name, canonical = normalized[0]
+    for other_name, other in normalized[1:]:
+        for field in ("owner", "node_id", "request_id", "attempt", "artifact", "hash", "commit"):
+            if other[field] != canonical[field]:
+                return (
+                    False,
+                    "rework_owner_unconfirmed",
+                    f"conflicting {field} between {canonical_name} and {other_name}",
+                    None,
+                )
+
+    if isinstance(node, dict):
+        ok_n_ids, n_ids = _extract_nonempty_str_set(node, ("id", "node_id"))
+        if not ok_n_ids or len(n_ids) != 1:
+            return False, "rework_owner_unconfirmed", "rework node is missing a valid unique id", None
+        if next(iter(n_ids)) != canonical["node_id"]:
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                f"original production record node_id {canonical['node_id']!r} does not match current node",
+                None,
+            )
+
+        req_keys = ("request_id", "produce_id", "produce_request_id", "original_request_id")
+        ok_n_reqs, n_reqs = _extract_nonempty_str_set(node, req_keys)
+        if not ok_n_reqs or len(n_reqs) > 1 or (n_reqs and next(iter(n_reqs)) != canonical["request_id"]):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node request_id conflicts with original production record",
+                None,
+            )
+
+        # Verify node's original/production attempt separately from current retry attempt.
+        prod_att_keys = ("production_attempt", "original_attempt")
+        if any(k in node and node[k] is not None for k in prod_att_keys):
+            ok_n_prod_att, n_prod_att = _extract_unique_int(node, prod_att_keys)
+            if not ok_n_prod_att or n_prod_att != canonical["attempt"]:
+                return (
+                    False,
+                    "rework_owner_unconfirmed",
+                    "rework node production_attempt/original_attempt conflicts with original production record",
+                    None,
+                )
+
+        if node.get("attempt") is not None:
+            node_attempt = _parse_positive_int(node.get("attempt"))
+            if node_attempt is None or canonical["attempt"] > node_attempt:
+                return (
+                    False,
+                    "rework_owner_unconfirmed",
+                    "original production attempt is invalid for current node attempt",
+                    None,
+                )
+
+        ok_n_arts, n_arts = _extract_nonempty_str_set(node, ("artifact",))
+        if not ok_n_arts or len(n_arts) > 1 or (n_arts and next(iter(n_arts)) != canonical["artifact"]):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node artifact conflicts with original production record",
+                None,
+            )
+
+        sha_keys = ("artifact_sha256", "artifact_hash", "sha256", "hash")
+        ok_n_shas, n_shas_raw = _extract_nonempty_str_set(node, sha_keys)
+        n_shas = {h.lower() for h in n_shas_raw}
+        if not ok_n_shas or len(n_shas) > 1 or (n_shas and next(iter(n_shas)) != canonical["hash"]):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node artifact hash conflicts with original production record",
+                None,
+            )
+
+    return True, "ok", "ok", canonical
 
 
 def _verify_rework_receipt(
@@ -1537,6 +1579,76 @@ def _run_self_tests() -> None:
                 self.assertFalse(res["ok"], f"expected block for original_record={bad_orig!r}")
                 self.assertEqual(res["code"], "rework_owner_unconfirmed")
                 self.assertFalse(can_remediate(gemini, gemini, node=node))
+
+        def test_conflicting_original_record_sources_and_node_attempts_rejected(self) -> None:
+            gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
+            base_record = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-007",
+                "production_attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "e" * 64,
+                "original_producer": gemini,
+                "verified": True,
+            }
+            base_receipt = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-007",
+                "attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "e" * 64,
+                "child_model": "gemini-4-hydrogen-medium",
+                "verified": "child",
+            }
+            base_node = {
+                "id": "w1",
+                "kind": "work",
+                "status": "rework",
+                "attempt": 2,
+                "production_attempt": 1,
+                "original_producer": gemini,
+                "original_production_record": base_record,
+                "production_receipt": base_receipt,
+            }
+
+            # Identical explicit original_record + node.original_production_record + node.production_record -> allowed
+            consistent_node = {**base_node, "production_record": dict(base_record)}
+            self.assertTrue(validate_transition(consistent_node, gemini, gemini, original_record=dict(base_record))["ok"])
+            self.assertTrue(can_remediate(gemini, gemini, node=consistent_node, original_record=dict(base_record)))
+
+            # Explicit original_record conflicting with node.original_production_record -> rejected
+            conflicting_records = [
+                {**base_record, "node_id": "w2"},
+                {**base_record, "request_id": "R20261228-OTHER"},
+                {**base_record, "production_attempt": 2},
+                {**base_record, "artifact": "scripts/other.py"},
+                {**base_record, "artifact_sha256": "f" * 64},
+                {**base_record, "verified": False},
+            ]
+            for conflict_rec in conflicting_records:
+                res = validate_transition(base_node, gemini, gemini, original_record=conflict_rec)
+                self.assertFalse(res["ok"], f"expected conflict rejection for explicit original_record={conflict_rec!r}")
+                self.assertEqual(res["code"], "rework_owner_unconfirmed")
+                self.assertFalse(can_remediate(gemini, gemini, node=base_node, original_record=conflict_rec))
+
+                # Conflicting node.production_record vs node.original_production_record -> rejected
+                dual_node = {**base_node, "production_record": conflict_rec}
+                res_dual = validate_transition(dual_node, gemini, gemini)
+                self.assertFalse(res_dual["ok"], f"expected conflict rejection for production_record={conflict_rec!r}")
+                self.assertEqual(res_dual["code"], "rework_owner_unconfirmed")
+                self.assertFalse(can_remediate(gemini, gemini, node=dual_node))
+
+            # Conflicting node.production_attempt / original_attempt vs original_production_record -> rejected
+            for bad_att_node in (
+                {**base_node, "production_attempt": 2},
+                {**base_node, "original_attempt": 2},
+                {**base_node, "production_attempt": 1, "original_attempt": 2},
+                {**base_node, "production_attempt": "1"},
+            ):
+                res_att = validate_transition(bad_att_node, gemini, gemini)
+                self.assertFalse(res_att["ok"], f"expected rejection for node={bad_att_node!r}")
+                self.assertEqual(res_att["code"], "rework_owner_unconfirmed")
+                self.assertFalse(can_remediate(gemini, gemini, node=bad_att_node))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicySelfTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
