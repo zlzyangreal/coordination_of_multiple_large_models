@@ -149,7 +149,11 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 - **主管绑定建立与缺省拒绝（`lib/tools.js` → `lib/workflow.js` → `orchestration.py`）**：
   - **主管绑定只能由可信宿主或现有治理授权建立**：主管会话与凭据只能由可信宿主（如 DSH 宿主在插件初始化/会话创建时注入的主管身份与签名凭据）或现有治理授权（如 `authority.py` 签发的治理授权记录）建立；**普通会话调用 `coordination({action:"contract"})` 仅确认规则契约，绝不得自行绑定或取得主管身份**。
   - **全入口缺省拒绝（Fail-Closed）**：所有能写入 `delivery_check` 或生成 `verdict == "pass"` 的入口（包括 `lib/tools.js`、`lib/workflow.js` 与 `orchestration.py delivery-check`）均执行缺省拒绝——只要项目/看板的主管绑定缺失（含未绑定主管会话的旧看板）、治理凭据缺失或失效、或会话与当前绑定不匹配，**一律以 exit 4 拒绝**，绝不因看板尚无主管记录而放行。
-  - **直接 CLI 信任边界与受控宿主凭据通道（V342-D10）**：直接运行 `python scripts/orchestration.py delivery-check` 同样受主管绑定与治理凭据约束，不再因为是直接 CLI 或看板未绑定而豁免，且任何入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。主管证明/令牌**只能通过受控宿主通道传递**（如继承管道/文件描述符 `--supervisor-proof-fd <fd>` 或 `stdin` 受控 JSON 载荷），**严禁作为普通命令行 `argv` 参数（如 `--supervisor-token <secret>`）、工具响应、日志、收据或错误诊断输出**；该证明必须**绑定当前主管会话（`supervisor_session`）、当前项目（`project_root`）与当前操作（`op=delivery-check` 及目标 `task_id`/`node_id`）**，并显式限定短有效期（`issued_at` / `expires_at`，过期或绑定不匹配一律拒绝）。
+  - **直接 CLI 信任边界与受控宿主凭据通道（V342-D10）**：直接运行 `python scripts/orchestration.py delivery-check` 同样受主管绑定与治理凭据约束，不再因为是直接 CLI 或看板未绑定而豁免，且任何入口均不得通过自报 `--checked-by` 或 `--verdict` 绕过服务端推导。针对现有 `lib/engine.js:68-95` 中 Windows 宿主分支（`ctx.get('subprocess').spawn`）固定配置 `stdio: { stdin: 'ignore' }` 且后备 `execFileAsync` 不支持额外继承 FD 的现状，**选定由 `lib/engine.js`（`PythonEngine`）实现、并由 `lib/workflow.js` 调用的“短生命期、单次消费、最小权限临时证明文件”作为唯一受控输入通道**（`--supervisor-proof-file <ephemeral_path>`）：
+    1. `lib/workflow.js` 仅在当前会话已通过可信宿主或治理授权绑定为主管时，生成绑定 `supervisor_session`、`project_root`、`op="delivery-check"`、`task_id`、`node_id`、单次 `nonce` 与短有效期（`issued_at` / `expires_at` ≤ 60s）的受控证明载荷；
+    2. `lib/engine.js` 在 `os.tmpdir()` 下通过 `mkdtemp` 创建受限临时目录，并以最小权限（`0o600` / 仅当前用户可读）写入一次性 JSON 证明文件，在 `subprocess.spawn`（宿主分支）与 `execFileAsync`（后备分支）两条 Windows 路径下仅向 `orchestration.py` 传递 `--supervisor-proof-file <ephemeral_path>`（`argv` 仅含临时路径，**严禁在 `argv`、工具响应、日志、`stderr` 或收据中泄露任何可复用证明或签名载荷**）；
+    3. `orchestration.py delivery-check` 校验该证明文件的会话/项目/操作/节点绑定、短有效期与单次 `nonce`（消费即失效）；
+    4. `lib/engine.js` 在 `finally` 块中无论成功、失败、超时或中断均立即删除该临时目录与证明文件；通道不可用（如创建失败、无绑定、过期或校验失败）时**一律缺省拒绝（exit 4）**。
   - **不可伪造与隔离**：`validate_result.py` 与 `review_budget.py adopt` 永远不读取 `delivery_check` 作为评审记录；`review` 节点的 `assignee` 仍强制要求 `family != producer_family`（即 GPT/`codex`），DeepSeek 永远无法成为 `review` 节点 owner。
 
 ### 2.3 服务端推导通过、版本绑定与 GPT 串联门禁（V342-D02 & V342-D03）
@@ -198,15 +202,16 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 - **`scripts/orchestration.py`**：
   - `MUTATING_OPS` 新增 `"delivery-check"`；
-  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> --supervisor-proof-fd <fd|stdin> [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控宿主通道读入，不进入普通 `argv`/日志/收据，校验会话+项目+操作绑定与有效期，服务端依据四项检查与实时证据推导 `verdict`）；
+  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> --supervisor-proof-file <ephemeral_path> [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控临时文件读入，不进入普通 `argv`/日志/收据，校验会话+项目+操作+节点绑定、单次 `nonce` 与短有效期，服务端依据四项检查与实时证据推导 `verdict`）；
   - `review` 回写操作强制 `--request-id <gpt_call_id>`，校验 schema-valid 结构化评审结果、信封绑定、看板节点、当前 `attempt`、原生产请求及产物/证据哈希，并结合可信关闭记录按未关闭 `high`/`medium` 及未关闭 `challenges` 推导 `pass`/`fail`（禁止调用方独立给 verdict）；
   - `_ready_condition()` 与 `start` 校验 `_delivery_check_valid(root, producer)`；
   - `_validate_invariants()` 校验若存在 `delivery_check`，其不能包含任何评审黑名单字段、`checked_by == "deepseek"` 且四项检查与 `verdict` 一致。
 - **`scripts/run_gpt.py`**：
   - `--role review` 派发受看板管辖的交付物时，校验关联工作节点已通过 `delivery-check` 且 `envelope`（含 `board_task` / `board_node` / `attempt` / `produce_request_id`）/ 磁盘产物哈希 / 证据哈希一致。
-- **`lib/tools.js` & `lib/workflow.js`**：
+- **`lib/tools.js`、`lib/workflow.js` & `lib/engine.js`（V342-D10）**：
   - `lib/tools.js` 仅允许可信宿主或治理授权建立主管绑定（`contract` 仅确认契约不授予主管身份）；`TOOL_PARAMETERS.properties.op.enum` 新增 `'delivery-check'`；新增参数 `evidence_id`、`evidence_sha256`、`checks`（必填 4 项布尔对象）；
-  - `workflow.js` 桥接 `delivery-check` 时**仅通过受控宿主通道（如子进程继承管道/FD 或 `stdin`）传递绑定会话/项目/操作且具短有效期的已验明主管证明**，绝不将凭据拼接进普通 `argv`、工具响应、日志、收据或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
+  - `lib/engine.js`（`PythonEngine`）新增受控一次性证明文件通道（`mkdtemp` + `0o600` 写入 + `finally` 强制清理），使 Windows 宿主 `ctx.get('subprocess').spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支均可稳定传递 `--supervisor-proof-file`，通道不可用时缺省拒绝；
+  - `lib/workflow.js` 桥接 `delivery-check` 时生成绑定会话/项目/操作/节点、单次 `nonce` 与短有效期的已验明主管证明载荷并交由 `lib/engine.js` 受控通道传递，绝不将凭据拼接进 `argv`、工具响应、日志、收据或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
 
 ---
 
@@ -311,9 +316,12 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
    - **区分触发核查与远端终结证明**：看板进入 `rework`（或 `fail`）或本地进程退出**仅允许发起重试核查，绝不构成远端终结证明**；
    - **按通道定义的旧 `request_id` 终结证据**（必须绑定旧 `request_id` / `binding_nonce` / `remote_session_id`）：
      - **从未发送（`never_sent`）**：`phase == "claimed"` 且 `remote_session_id == null`（提交前崩溃，未发出远端请求）；
-     - **Gemini 通道（Antigravity `ConversationService`）**：`GetConversation(remote_session_id)` 返回 `RUN_STATE_IDLE` / `RUN_STATE_FAILED` / `RUN_STATE_CANCELLED`（`remote_terminated`），或调用 `CancelCascadeSteps(remote_session_id)` 后再次 `GetConversation` 确认非运行状态（`remote_cancelled_confirmed`）；
-     - **GPT 通道（Codex）**：`rollout_path` 在 `>= rollout_offset` 处已出现本轮终结事件（`turn.completed` / `turn.failed` / `turn.aborted` / `error`）且关联本地 `codex` 进程已退出（`remote_terminated`），或 `phase == "submitting"` 无句柄经有界对账确认未受理任何匹配 `binding_nonce` 请求；
-   - **未证实终结一律阻断**：若旧远端仍处于运行中（如 `RUN_STATE_RUNNING`、关联 `codex` 进程仍存活或未见终结事件）或通道暂不可查/状态不明（`unreachable` / `ambiguous_submission`），**即使看板已进入 `rework` 或本地进程已退出，也继续严格阻断**，绝不归档或重提；
+     - **Gemini 通道（Antigravity `ConversationService`）**：仅当 `GetConversation(remote_session_id)` 明确返回**已确认终态**时方可认定终结：
+       - `RUN_STATE_CANCELLED` → `remote_cancelled_confirmed`（调用 `CancelCascadeSteps(remote_session_id)` 后必须再次 `GetConversation` 确认状态已变为 `RUN_STATE_CANCELLED`，**绝不将 `RUN_STATE_CANCELLING` 或其他模糊非运行状态判为取消完成**）；
+       - `RUN_STATE_IDLE` → **仅当**绑定旧 `binding_nonce` 的 `transcript_full.jsonl` 通过 `parse_transcript_full(..., nonce=old_binding_nonce)` 完整落稳验证时，方认定为 `remote_terminated`（若返回 `incomplete` 表示结果尚未落稳，必须继续轮询/保持对账，**严禁**归档或重提）；
+       - `RUN_STATE_FAILED` → `remote_terminated`（仅限通道明确返回该 `runState`，通用 RPC/网络/超时错误不构成终结）。
+     - **GPT 通道（Codex）**：仅当 `remote_session_id`（`thread_id`）与 `rollout_path` 已确定、在 `>= rollout_offset` 处出现绑定本轮 `binding_nonce` / 当前 turn 的明确终结事件（`turn.completed` / `turn.failed` / `turn.aborted` / 终态 `error`）**且**关联本地 `codex` 进程已退出时，方认定为 `remote_terminated`；**由于 Codex 无权威“未受理”查询接口，若 `phase == "submitting"` 无句柄且有界对账在 `~/.codex/sessions` 中未查到匹配 `binding_nonce` 记录（对账超时无记录），绝不判定为未受理或 `never_sent`，必须保持 `blocked`（`ambiguous_submission`），严禁归档或重提**；
+   - **未证实终结一律阻断**：若旧远端仍处于运行中（`RUN_STATE_RUNNING`、关联 `codex` 进程仍存活或未见终结事件）、取消进行中（`RUN_STATE_CANCELLING`）、结果尚未落稳（`RUN_STATE_IDLE` 但 transcript `incomplete`）、通道返回通用错误（`unreachable` / RPC 异常）或**有界对账查询无匹配记录（含 Codex 对账超时无记录）**，**即使看板已进入 `rework` 或本地进程已退出，也继续保持对账或严格阻断**，绝不归档或重提；
    - **仅当已证实旧 `request_id` 为 `never_sent`、`remote_terminated` 或 `remote_cancelled_confirmed` 时**，方可在锁内将旧 `intent.json` 原子归档至 `history/<old_request_id>.intent.json`，并创建新 `intent_id` + 新 `request_id`（写入 `supersedes_intent_id`、`supersedes_request_id` 与 `termination_proof`）；
 3. 先原子写入 `phase = "claimed"`（此时尚未发起任何远端请求，**可证明尚未发送**）；
 4. 若复用 GPT 线程，在锁内记录 `rollout_path` 与行边界 `rollout_offset`；
@@ -327,7 +335,7 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | 崩溃窗口 / 现场特征 | 判定状态 | 确定性恢复动作 | 幂等与防重保证 |
 |---|---|---|---|
 | **窗口 1a：远端提交前崩溃（可证明尚未发送）**<br>`phase == "claimed"` 且 `remote_session_id == null` | `interrupted`（可证明未提交） | 安全接管该意图，保留原 `attempt` 与原 `owner`，通过共享认领协议重新提交 | 尚未进入 `submitting`，远端零请求，绝无重复计费 |
-| **窗口 1b：提交通道中崩溃（可能已发送，本地无句柄）**<br>`phase == "submitting"` 且 `remote_session_id == null` | `reconciling` / `blocked`（**可能已发送**） | **绝不因列表/查询暂未发现而重提**！先按 `binding_nonce`、`request_id` 与 GPT `rollout_offset` 之后的新增行进行有界对账轮询（等待列表/rollout 落盘延迟）；若仍未获得唯一远端证据或权威未受理结论，转入 `blocked`（`ambiguous_submission`）并上报，禁止自动重提 | 严禁在结果不明时重提，彻底杜绝列表延迟或连接中断导致的重复执行/计费/写入 |
+| **窗口 1b：提交通道中崩溃（可能已发送，本地无句柄）**<br>`phase == "submitting"` 且 `remote_session_id == null` | `reconciling` / `blocked`（**可能已发送**） | **绝不因列表/查询暂未发现而重提**！先按 `binding_nonce`、`request_id` 与 GPT `rollout_offset` 之后的新增行进行有界对账轮询（等待列表/rollout 落盘延迟）；若仍未获得唯一远端运行或终结证据（含 Codex 对账超时无记录），转入 `blocked`（`ambiguous_submission`）并上报，禁止归档或自动重提 | 严禁在结果不明或无权威否定接口时重提，彻底杜绝列表延迟、对账超时或连接中断导致的重复执行/计费/写入 |
 | **窗口 2：远端已接收但本地未落盘**<br>`phase == "submitting"`，`remote_session_id == null`，但对账在 Gemini `ListConversations`/`transcript_full.jsonl`（匹配 `nonce`）或 GPT `rollout_path` `>= rollout_offset` 之后的新增行中找回唯一匹配会话 | `running` 或 `completed` | 立即将找回的 `remote_session_id` 回写 `intent.json` 并推进到 `dispatched`，然后按窗口 3/4 处理 | 通过 `binding_nonce` + `rollout_offset` 唯一反查本轮句柄，**绝不重复创建会话，也不误认旧 turn** |
 | **窗口 3：远端仍在运行**<br>Gemini `GetConversation` 为 `RUN_STATE_RUNNING`；或 GPT 关联进程存活且 `rollout_offset` 之后尚未出现本轮 `turn.completed` | `running` | **仅等待与轮询取结果**（`--poll-conversation` / 等待 rollout 完成），完成后落盘 call record 与 board | **绝不重复派发** |
 | **窗口 4：远端已完成但 call record / board 未写**<br>远端会话已完成（Gemini `RUN_STATE_IDLE` + 完整 transcript，或 GPT `rollout_offset` 之后已出现本轮 `turn.completed`），但 `_work/calls/<request_id>.json` 缺失或 board 节点仍为 `running` | `completed`（待补写） | 从远端 transcript/rollout（仅限 `>= rollout_offset`）重建并校验模型与 schema，补写 call record + binding，再以 `request_id` + `attempt` 幂等调用 `orchestration.py result` / `review` | call record 与 board 均按 `(request_id, attempt)` 去重，不重复采纳 |
@@ -435,7 +443,8 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | WP2b | `scripts/run_gemini.py` | Gemini | WP1f, WP2a | 接入自动后台启动、共享认领意图落盘与归档替代、可信检查点与前后完整范围核对（含 HEAD/暂存/未跟踪/忽略路径）、真实受控任务验收 |
 | WP2c | `scripts/run_gpt.py` | Gemini | WP1e, WP1f | 更新 R4 提示词；`--role review` 校验 `delivery_check` 与信封绑定；接入共享认领意图与 `rollout_offset` 当前 turn 边界 |
 | WP3 | `scripts/recovery.py` | Gemini | WP1e, WP2b, WP2c | 新增中断恢复引擎：区分可证明未发送与可能已发送、归档终结意图与关联新请求、可信检查点归属核对、`waiting_in_flight` 监听续推与非阻塞局部推进 |
-| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3 | 桥接 `delivery-check`（透传已验明主管会话与凭据）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
+| WP4d | `lib/engine.js` | Gemini | WP1e | 新增受控一次性临时证明文件通道（`mkdtemp`+`0o600`+`finally` 清理），兼容 Windows 宿主 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 后备分支，通道不可用时缺省拒绝且不在 `argv`/日志/响应泄露证明 |
+| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3, WP4d | 桥接 `delivery-check`（经 `lib/engine.js` 受控证明文件通道传递绑定会话/项目/操作/节点与短有效期的主管证明）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
 | WP4b | `lib/tools.js` | Gemini | WP4a | 仅允许可信宿主/治理授权建立主管绑定（`contract` 不授主管权）；更新 `coordination` 描述与 schema（新增 `delivery-check`、`recover` 及对应参数） |
 | WP4c | `scripts/review_budget.py` | Gemini | WP1e | 实现当前迭代与同迭代替代关系证据选择（保留被替代/旧迭代审计记录但不计入当前交付），及阶段切换后按冻结 WP0 请求/哈希/评审/采纳验证 |
 | WP5a-1 | `assets/rule-parent-v341.json` | Gemini | WP1a | 固定受信任父快照（由已批准的 v3.4.1/v3.4.0 规则快照生成） |
@@ -455,8 +464,9 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | WP6-4 | `tests/workflow.test.mjs` | Gemini | WP4a | 覆盖 `delivery-check`、`recover` 桥接与纯主管分配拒绝逻辑 |
 | WP6-5 | `tests/tools.test.mjs` | Gemini | WP4b | 覆盖主管会话凭据校验、未绑定/非主管先确认契约拒绝与 `coordination` 工具 schema |
 | WP6-6 | `tests/contract.test.mjs` | Gemini | WP5a-5, WP5a-6, WP5b-3 | 验证 Python 与 JS 双端规则校验均拒绝未经批准的规则改动及版本号一致性 |
+| WP6-7 | `tests/engine.test.mjs` | Gemini | WP4d | 覆盖 Windows 宿主 `subprocess.spawn` 与后备分支的受控证明文件通道：合法主管通过、通道不可用缺省拒绝、正常与失败路径零泄露及 `finally` 清理 |
 
-> **实施计划表生成前置校验（V342-D08）**：将上述 WP 表写入实施计划 `_work/plan/plan.md` 后，必须使用现有 `gate_common.parse_table()` 与 `review_budget._plan_work_packages()` 双入口实测解析全部 30 行 `id` 与 `output` 路径，并执行**依赖完整性校验**（每条 `deps` 项必须为本表已定义精确 `id` 或已冻结阶段门禁 `WP0`）与**有向无环图（DAG）无环校验**。
+> **实施计划表生成前置校验（V342-D08）**：将上述 WP 表写入实施计划 `_work/plan/plan.md` 后，必须使用现有 `gate_common.parse_table()` 与 `review_budget._plan_work_packages()` 双入口实测解析全部 32 行 `id` 与 `output` 路径，并执行**依赖完整性校验**（每条 `deps` 项必须为本表已定义精确 `id` 或已冻结阶段门禁 `WP0`）与**有向无环图（DAG）无环校验**。
 
 ### 5.2 门禁、历史证据隔离与 WP0 跨阶段绑定（V342-01 & V342-D09）
 
@@ -493,11 +503,11 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **T-V01** | V342-01 / V342-D09 / 门禁与交付门回归 | 负例+正例 | 默认路径保留旧迭代 `R20261227-221603`（v24 事实）过 `plan_gate.py`；混合 `candidate-v35` 历史调用 + **同迭代两次 WP0 提交（`R20261228-WP0-001` / `R20261228-WP0-002` 与最新被采纳冻结 WP0 请求）** + 切换至实施计划后的实现调用执行 `review_budget.py deliver` | 旧计划记录以 exit 4 拒绝；`deliver` 保留历史审计但不计入 `candidate-v35` 与被替代的旧 WP0 调用，且在切换至实施计划后按冻结的 WP0 生产请求/哈希/评审/采纳记录正确验证 WP0 |
 | **T-V02** | V342-02 / V342-D08 / 产物与双端契约 | 正例+负例 | 声明多文件到同一 WP 产物 vs 单一精确路径；用 `gate_common.parse_table` 与 `review_budget` 解析入口校验 WP 表（含 Markdown 装饰 ID、未定义依赖 `WP1-WP5`/`WP5`、依赖环负例）；在 Python 与 JS 双端尝试未批准规则改动 | 多文件聚合路径、装饰性 ID、未定义依赖及依赖环均被拒绝；精确无装饰单文件表与最终哈希采纳通过；双端均拒绝未批准规则改动 |
 | **T-R1-01** | R1 / V342-07 / V342-D02 / D03 | 正例 | 可信宿主/治理授权建立主管绑定后，提交 4 项均为 true 的 `--checks-json` 及有效磁盘证据，服务端推导 `pass` 并绑定信封与 GPT 调用记录、由已验证结构化评审结果推导并回写 `review` | `review` 节点立即就绪，`run_gpt.py` 与 `orchestration.py review` 核验绑定后 `done`，无二次 DeepSeek 审核 |
-| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 | 负例（攻击性+脱敏） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 凭据失效/过期/跨项目或会话不匹配、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **注入启动失败、通道异常与错误诊断输出校验（检查 `argv`、stderr、工具响应、日志与收据）** | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 启动失败与诊断输出均不泄露任何主管凭据/证明 |
+| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 | 负例（攻击性+脱敏）+正例（通道） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 凭据失效/过期/跨项目或会话不匹配、重放 `nonce`、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **合法主管通过 `lib/workflow.js` → `lib/engine.js` 受控临时证明文件通道在 `subprocess.spawn`（`stdin: 'ignore'`）与 `execFileAsync` 分支执行轻量检查**；(f) **通道不可用（临时文件创建/权限失败）或启动失败、异常诊断输出校验（检查 `argv`、`stderr`、工具响应、日志、收据与临时目录清理）** | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 合法主管通过受控临时文件通道完成检查；(f) 通道不可用缺省拒绝，正常与失败路径均不泄露任何可复用主管证明且临时文件在 `finally` 清理 |
 | **T-R1-03** | R1 / V342-07 / V342-D03 | 负例+回归 | (a) 未做 `delivery-check` 直接 `start` 或 `run_gpt.py --role review`；(b) **仅含未关闭 `medium` finding（无 `high`）**；(c) **仅含未关闭 `challenge`（`C-<request_id>-<prior_id>` 未关闭，无 `high`/`medium`）**；(d) **无阻塞项回归（空列表、或仅 `low`/`notice`、或 `high`/`medium`/`challenge` 均已在可信关闭记录中关闭）**；(e) **旧 `attempt` 沿用同一 `artifact_sha256`/`evidence_sha256` 试图回写当前 `attempt`**；(f) **缺少 schema-valid 结果或信封/原生产请求绑定**；(g) 无切换前 GPT 调用/收据的旧 board 试图走 `legacy_exempt` | (b)(c) 均按既有门禁推导为 `fail`（退回 `rework`，绝不置 `done`）；(d) 推导为 `pass`（`done`）；(a)(e)(f)(g) 全部以 exit 4 拒绝；仅带切换前有效调用与收据的旧已完结/已启动评审保持兼容 |
 | **T-R2-01** | R2 / V342-03 | 正例（真实受控） | 无活实例时清除 `ELECTRON_RUN_AS_NODE` 后台隐藏窗口启动 Antigravity，执行真实候选内开发任务（编辑文件+跑测试） | `MainWindowHandle == 0`，无人工输入，模型精确等于 `gemini-4-hydrogen-medium`，`tool_calls` 与产物哈希核验通过，`reuse_supported: false` |
 | **T-R2-02** | R2 / V342-03 / V342-D07 | 负例+并发 | 模拟：(a) `headless` / `--no-sandbox` / `location_cn` / `auth_required` / 模型不匹配；(b) **外部已启动 `Antigravity.exe` 但 hub 尚未生成**；(c) 混杂或无效 hub（`instance_invalid` 不折叠为 `not_running`）；(d) **并发真正冷启动**；(e) 运行中出现交互窗口或授权失效 | 外部已启动但无 hub 时等待而不重复启动（超时阻断）；并发真正冷启动在锁内仅执行一次启动；异常场景全部 fail-closed 阻断 |
-| **T-R3-01** | R3 / V342-04 / V342-D04 | 故障注入 | 分别注入：(a) `claimed` 提交前崩溃；(b) `submitting` 连接中断或列表/rollout 延迟；(c) 复用 GPT 线程且 `rollout_offset` 前已有旧 turn；(d) **已证实旧远端终结后的整改重提**（归档旧意图创建新 `request_id`）；(e) **已确认中断后迁移**（保留 `supersedes_*`）；(f) **看板已进入 `rework`（或本地进程退出）但旧远端仍活跃或暂不可查时试图重提**；(g) 并发两次 `recover` | (a) 安全重提；(b)(f) 严格阻断（`rework`/本地退出不作终结证明，绝不归档重提）；(c) 仅检查 `>= rollout_offset`；(d)(e) 归档旧意图并关联新请求；(g) 互斥锁拦截并发 |
+| **T-R3-01** | R3 / V342-04 / V342-D04 | 故障注入 | 分别注入：(a) `claimed` 提交前崩溃；(b) `submitting` 连接中断或列表/rollout 延迟；(c) 复用 GPT 线程且 `rollout_offset` 前已有旧 turn；(d) **已证实旧远端终结后的整改重提**（归档旧意图创建新 `request_id`）；(e) **已确认中断后迁移**（保留 `supersedes_*`）；(f) **看板已进入 `rework`（或本地进程退出）但旧远端仍活跃时试图重提**；(g) 并发两次 `recover`；(h) **取消未完成**（Gemini `CancelCascadeSteps` 后仍为 `RUN_STATE_CANCELLING`，或 `RUN_STATE_IDLE` 但 `transcript_full.jsonl` 尚未落稳返回 `incomplete`）；(i) **Codex 对账超时无记录**（`phase == "submitting"` 无句柄，有界查询 `~/.codex/sessions` 超时仍无匹配 `binding_nonce` 记录）；(j) 通道返回通用错误/RPC 超时 | (a) 安全重提；(b)(f)(h)(i)(j) 严格保持对账或阻断（`rework`/本地退出/取消进行中/结果未落稳/通用错误/Codex 对账超时无记录均不作终结证明，**不得归档旧意图、不得重提新请求**）；(c) 仅检查 `>= rollout_offset`；(d)(e) 归档旧意图并关联新请求；(g) 互斥锁拦截并发 |
 | **T-R3-02** | R3 / V342-05 / V342-D06 | 端到端 | 用户发一次“继续”触发 `recover`：(a) 多级解锁链（A→review→B→review）、1 个慢分支、1 个已完结、1 个中断 Gemini work、1 个 L1 阻塞；(b) **仅剩最后一个无下游依赖的在途任务（如最终 `review`/收尾节点）延迟完成** | 慢分支不阻塞就绪分支；(b) 即使无下游依赖，只要仍需收取或回写结果也保持 `waiting_in_flight` 并在同轮等待，任务延迟完成后自动收取结果、回写并结束流程（`completed`），无需第二条用户“继续” |
 | **T-R3-03** | R3 / V342-06 / V342-D05 | 正例+负例 | (a) 带可信检查点与 `--resume-intent` 续做部分产物；(b) 同路径存在外部修改；(c) **无提交授权时移动 `HEAD` 或允许提交时中间提交越界修改但后续提交恢复原样（最终树看似干净）**；(d) **被忽略路径（如 `_work/` 受监控路径）被越界改动**；(e) 无归属检查点或部分产物被重命名/删除 | (a) 核对前后完整快照、历史关系与逐提交路径后成功续做；(b)(c)(d)(e) 全部阻断（`scope_violation` / `unknown_dirty_workspace`），绝不生成成功证据并保留现场 |
 | **T-R4-01** | R4 / V342-D01 / 角色边界 | 负例+正例 | 尝试将 `work`/`integrate`/rework 指派给 `dsh`/`deepseek` 或 `codex`/`gpt`（含 `--fallback-reason`）；在 `model_config.py`/`model_route.py`/`models.py` 中测试旧配置 `roles.produce=dsh:auto`、显式 `--pin dsh:...` 与 Gemini 不可用 fallback；运行 `check_rules.py` 与 `check_docs.py` | 全部被拒绝且无法选择 DeepSeek 生产（Gemini 不可用时保持原 owner 并报阻塞）；规则锚点与 `3.4.2` 文档检查全过 |
