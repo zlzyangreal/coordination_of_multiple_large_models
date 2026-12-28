@@ -125,9 +125,11 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
   "verdict": "pass",
   "checked_by": "deepseek",
   "checked_at": "2026-12-28T20:10:00+08:00",
+  "supervisor_session": "dsh-sup-001",
   "task_id": "v342-impl",
   "node_id": "wp1-core",
   "attempt": 1,
+  "request_id": "R20261228-DC-001",
   "artifact": "scripts/role_policy.py",
   "artifact_sha256": "<64-hex-sha256>",
   "commit": "<git-head-or-declared-commit>",
@@ -139,14 +141,17 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
     "basic_requirements_covered": true,
     "verification_evidence_submitted": true
   },
+  "confirmed_at": "2026-12-28T20:10:01+08:00",
   "note": "4/4 delivery checks passed; ready for independent GPT review."
 }
 ```
 
-#### 2.2.2 允许字段、禁止字段与权限/信任边界（V342-D02）
+#### 2.2.2 允许字段、禁止字段与权限/信任边界（V342-D02 & V342-D12）
 
-- **允许字段白名单**：`schema`、`verdict`（`"pass" | "fail"`，**由服务端推导**）、`checked_by`（必须恒为 `"deepseek"`）、`checked_at`、`supervisor_session`（经校验的当前主管会话 ID）、`task_id`、`node_id`、`attempt`、`artifact`、`artifact_sha256`、`commit`、`evidence_id`、`evidence_sha256`、`checks`（**必填**，必须且仅包含上述 4 个布尔键）、`note`（长度 ≤ 300 字符的简短事实说明）。
-- **严格禁止字段黑名单**（出现任一即以 exit 4 拒绝）：`findings`、`severity`、`severity_basis`、`units_confirmed`、`challenges`、`architecture_review`、`code_review`、`quality_assessment`、`review_verdict`、`origin`、`reviewer_family`。
+- **允许字段白名单**：`schema`、`verdict`（`"pending_confirm" | "pass" | "fail" | "aborted"`，**完全由服务端推导**）、`checked_by`（必须恒为 `"deepseek"`）、`checked_at`、`supervisor_session`（经校验的当前主管会话 ID）、`task_id`、`node_id`、`attempt`、`request_id`（本次交付检查唯一请求 ID）、`artifact`、`artifact_sha256`、`commit`、`evidence_id`、`evidence_sha256`、`checks`（**必填**，必须且仅包含上述 4 个布尔键）、`note`（长度 ≤ 300 字符的简短事实说明），以及受状态约束的迁移审计字段 `confirmed_at`（仅两阶段确认发布为 `"pass"` 时允许）、`aborted_at` 与 `abort_reason`（仅 `"aborted"` 状态必填，且 `abort_reason` ≤ 120 字符）。
+- **严格禁止字段黑名单**（出现任一即以 exit 4 拒绝）：
+  - 评审越权字段：`findings`、`severity`、`severity_basis`、`units_confirmed`、`challenges`、`architecture_review`、`code_review`、`quality_assessment`、`review_verdict`、`origin`、`reviewer_family`；
+  - 确认/证明隔离字段（严禁写入看板 `board` 或出现在 `snapshot()` 公开快照中）：`confirm_token`、`confirm_token_sha256`、`cleanup_proof`、`supervisor_proof`、`nonce`。
 - **主管绑定建立与缺省拒绝（`lib/tools.js` → `lib/workflow.js` → `orchestration.py`）**：
   - **主管绑定只能由可信宿主或现有治理授权建立**：主管会话与凭据只能由可信宿主（如 DSH 宿主在插件初始化/会话创建时注入的主管身份与签名凭据）或现有治理授权（如 `authority.py` 签发的治理授权记录）建立；**普通会话调用 `coordination({action:"contract"})` 仅确认规则契约，绝不得自行绑定或取得主管身份**。
   - **全入口缺省拒绝（Fail-Closed）**：所有能写入 `delivery_check` 或生成 `verdict == "pass"` 的入口（包括 `lib/tools.js`、`lib/workflow.js` 与 `orchestration.py delivery-check`）均执行缺省拒绝——只要项目/看板的主管绑定缺失（含未绑定主管会话的旧看板）、治理凭据缺失或失效、或会话与当前绑定不匹配，**一律以 exit 4 拒绝**，绝不因看板尚无主管记录而放行。
@@ -157,17 +162,35 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
        - **宿主分支（`ctx.get('subprocess').spawn`）**：`lib/engine.js` 必须通过受支持的宿主能力提供以下任一可认证边界：(a) **受控 `stdin` 管道/输入**（仅交付给该次 `spawn` 的目标子进程），或 (b) **暴露目标子进程 `handle.pid` 并配合单实例命名管道（`FILE_FLAG_FIRST_PIPE_INSTANCE`、`maxConnections = 1`）+ Windows `GetNamedPipeClientProcessId` 对端进程身份核验**（连接建立后先校验对端 PID 严格等于 `handle.pid`，非目标进程连入立即断开并拒写证明，`orchestration.py` 通过 `--supervisor-proof-pipe <pipe_name>` 读取）。**若当前公开宿主 `subprocess.spawn` 通道既不支持受控 `stdin` 也不支持 `handle.pid` 对端认证，则 `lib/engine.js` 必须直接缺省拒绝（返回 `proof_channel_unavailable`），严禁降级到临时文件**；
        - 两条分支在 `argv`、工具响应、日志、`stderr` 与收据中**严禁泄露任何可复用证明或签名载荷**；
     3. **服务端校验与原子单次消费**：`orchestration.py delivery-check` 仅从受控 `stdin`（`--supervisor-proof-stdin`）或经对端 PID 认证的命名管道（`--supervisor-proof-pipe`）读取证明载荷，校验可信签发签名与 `supervisor_session` / `project_root` / `op` / `task_id` / `node_id` / **当前 `request_id`** / 短有效期绑定，并在项目锁或 `O_CREAT | O_EXCL` 一次性标记 `_work/gates/nonces/<nonce>.used` 下**原子消费 `nonce`**，防止并发与重放；由于非授权进程无法接入匿名 `stdin` 管道且在命名管道侧会被 `GetNamedPipeClientProcessId != handle.pid` 拒写，即使同账号非授权进程先到也无法取得证明或消费 `nonce`；
-    4. **清理失败与两阶段待确认发布门禁（V342-D11）**：由于 `scripts/orchestration.py` 在子进程返回前即落盘看板与收据，而 `lib/engine.js` 的通道关闭/资源清理在 `finally` 中执行，**禁止在证明通道清理确认前直接发布有效 `pass`**：
-       - `orchestration.py delivery-check` 在受控桥接模式（`--require-cleanup-confirm`）下核验通过后，仅写入**不可用于派发、不可被 GPT 启动门消费的待确认状态** `verdict: "pending_confirm"`（附绑定当前 `attempt`/`request_id` 的 `confirm_token`），此时 `_delivery_check_valid()` 返回 `false`，`review` 节点保持 `ready: false`（`blocked_reason: "delivery_check_pending_confirm"`），`run_gpt.py` 与 `orchestration.py start` 均拒绝启动 GPT；
-       - 仅当 `lib/engine.js` 在 `finally` 中确认所有证明通道资源（管道/句柄）清理与释放全部成功后，才由 `lib/workflow.js` 调用 `orchestration.py delivery-check-confirm` 将 `pending_confirm` 原子提升为正式生效的 `verdict: "pass"` 并推进 `review` 就绪；
-       - **若通道创建失败、认证失败或清理失败（`proof_cleanup_failed`），绝不调用 `delivery-check-confirm`（并执行 `delivery-check-abort` 清除/作废待确认记录），保证看板不存在任何有效 `pass` 且 GPT 无法启动**。
+    4. **清理成功证明、两阶段待确认发布与快照隔离（V342-D11 & V342-D12）**：由于 `scripts/orchestration.py` 在子进程返回前即落盘看板与收据，而 `lib/engine.js` 的通道关闭/资源清理在 `finally` 中执行，**禁止在证明通道清理成功被服务端认证前发布有效 `pass`**：
+       - **是否要求确认由服务端决定**：`orchestration.py delivery-check` 不信任调用方通过 CLI 开关自行豁免确认，而是根据可信签名证明中的 `channel_mode` / `requires_cleanup_confirm` 与通道类型由服务端裁决：凡经 `lib/engine.js` 受控桥接或使用外部命名管道（`--supervisor-proof-pipe`）的调用，**服务端强制要求两阶段确认**；
+       - **第一阶段（`pending_confirm`）与确认材料隔离**：四项检查与证明核验通过后，服务端仅向看板写入**合法但不可用于派发、不可被 GPT 启动门消费的待确认记录** `verdict: "pending_confirm"`（绑定 `task_id` / `node_id` / `attempt` / `request_id`），此时 `_delivery_check_valid()` 返回 `false`，`review` 节点保持 `ready: false`（`blocked_reason: "delivery_check_pending_confirm"`），`run_gpt.py` 与 `orchestration.py start` 均拒绝启动 GPT。**`confirm_token`（仅存其 `confirm_token_sha256`）与待确认绑定状态仅写入独立内部门禁存储 `_work/gates/delivery_confirm/<task_id>__<node_id>__a<attempt>.json`，绝不写入 `board` 节点、收据、`argv` 或日志；`orchestration.py snapshot()` 公开看板快照绝不包含任何确认令牌或清理证明材料**；
+       - **第二阶段（`delivery-check-confirm` 校验可信清理成功证明）**：仅当 `lib/engine.js` 在 `finally` 中确认所有证明通道资源（命名管道/匿名 `stdin` 句柄）清理与释放全部成功后，由可信宿主签发绑定 **`op="delivery-check-confirm"`、`supervisor_session`、`project_root`、`task_id`、`node_id`、`attempt`、`request_id`、`pending_revision`（待确认看板版本号）、`confirm_token` 及 `cleanup_status="cleaned"`** 的清理成功证明（`cleanup_proof`，附单次 `cleanup_nonce` 与短有效期），经受控通道提交至 `orchestration.py delivery-check-confirm`。服务端核验主管身份、清理证明签名与全部绑定字段一致并原子消费 `cleanup_nonce` 与内部门禁记录后，才将 `pending_confirm` 原子提升为正式生效的 `verdict: "pass"`（记录 `confirmed_at`）并推进 `review` 就绪；**清理前确认、清理失败后确认、或缺少/错绑清理证明一律以 exit 4 拒绝**；
+       - **作废路径（`delivery-check-abort`）**：若通道创建失败、认证失败或清理失败（`proof_cleanup_failed`），绝不调用 `delivery-check-confirm`，而由授权主管/宿主调用 `orchestration.py delivery-check-abort`（校验主管身份、`expected_revision` 与绑定 `request_id`）将 `pending_confirm` 原子迁移为 `verdict: "aborted"`（写入 `aborted_at` 与 `abort_reason`，并销毁内部门禁记录），确保看板无有效 `pass` 且 GPT 无法启动；
+       - **免确认直接调用路径的清理前置验证**：任何不走两阶段确认的合规直接调用，必须同时满足 (a) 服务端从可信签名证明中确认 `requires_cleanup_confirm == false`（严禁用于 `--supervisor-proof-pipe` 等外部管道模式），且 (b) `orchestration.py` 在写入 `pass` 前实地验证证明通道已完成清理与关闭（如 `--supervisor-proof-stdin` 为匿名管道/流且已读至 `EOF` 并关闭句柄，且不存在与该 `request_id`/`nonce` 关联的残留命名管道或临时文件）；**无法向服务端证明通道已完成清理的直接调用一律以 exit 4 拒绝，不得写入 `pass`**。
+
+#### 2.2.3 `delivery_check` 状态结构、合法迁移与统一严格校验（V342-D12）
+
+- **一致的记录结构**：`pending_confirm`、`pass`、`fail`、`aborted` 共用同一份 `node["delivery_check"]` 字段白名单与黑名单（见 2.2.2），状态差异仅体现在 `verdict` 枚举与受控迁移字段：
+  - `pending_confirm`：`checks` 全为 `true`，含 `request_id`，不含 `confirmed_at` / `aborted_at` / `abort_reason`；
+  - `pass`：`checks` 全为 `true`，不含 `aborted_at` / `abort_reason`（经两阶段确认发布的附 `confirmed_at`）；
+  - `fail`：`checks` 至少一项为 `false`，不含 `confirmed_at` / `aborted_at` / `abort_reason`；
+  - `aborted`：含 `aborted_at` 与 `abort_reason`，不含 `confirmed_at`。
+- **合法状态迁移矩阵**：
+  1. `null`（或重做清空后） → `pending_confirm`：仅经授权 `delivery-check` 且 4 项核验全为 `true`（服务端裁定需确认）；
+  2. `null` → `pass`：仅经授权免确认直接 `delivery-check` 且 4 项核验全为 `true` 并验证通道已清理；
+  3. `null` → `fail`：仅经授权 `delivery-check` 且核验未全通过（工作节点同步退回 `rework`）；
+  4. `pending_confirm` → `pass`：仅经授权 `delivery-check-confirm` 且可信 `cleanup_proof` 与隔离门禁记录全部核验通过；
+  5. `pending_confirm` → `aborted`：仅经授权 `delivery-check-abort`（如清理失败）；
+  6. **禁止迁移**（全部以 exit 4 拒绝）：`pending_confirm` 不经授权确认与清理证明直接变为 `pass`；`aborted` 不可直接转为 `pass` 或 `pending_confirm`（必须重新执行 `delivery-check`）；普通读取/派发/人工改写均不得修改 `delivery_check`。
+- **统一严格不变量校验（`_validate_invariants()`）**：所有变更操作共用同一套 `_validate_invariants()`，同时验证：第一阶段写入 `pending_confirm` 可合法保存并通过严格白名单校验、在 `pending_confirm` 与 `aborted` 状态下绝对不可用于派发 GPT（`_delivery_check_valid()` 返回 `false`），且 `pending_confirm` 只能经授权 `delivery-check-confirm` 或 `delivery-check-abort` 迁移。
   - **不可伪造与隔离**：`validate_result.py` 与 `review_budget.py adopt` 永远不读取 `delivery_check` 作为评审记录；`review` 节点的 `assignee` 仍强制要求 `family != producer_family`（即 GPT/`codex`），DeepSeek 永远无法成为 `review` 节点 owner。
 
 ### 2.3 服务端推导通过、版本绑定与 GPT 串联门禁（V342-D02 & V342-D03）
 
 1. **服务端推导 `verdict`（禁止独立 `--verdict` 覆写）**：
    - `delivery-check` **不接受独立的 `--verdict` 覆写**（若传入 `--verdict` 与四项检查及服务端核验结果不一致，直接 exit 4 `verdict_mismatch` 拒绝）；`--checks-json` 为**必填参数**且必须包含全部 4 个布尔键。
-   - **唯一通过条件**：服务端实时核对 (a) `node["status"] == "review"` 且 `node["result"]` 有效；(b) 磁盘 `artifact` 实时 `sha256` 与 `node["result"]` / 声明一致；(c) 存在**适用于当前工作包的实际验证证据**；(d) `checks` 中四项全部为 `true`。**仅当 (a)–(d) 全部满足时**：在受控桥接模式下先写入不可派发的 `verdict = "pending_confirm"`，待宿主证明通道清理确认后再由 `delivery-check-confirm` 正式发布 `verdict = "pass"`（无外部通道残留的合规直接调用方才可直写 `pass`）；若任一检查项为 `false`，服务端生成 `verdict = "fail"` 并将工作节点退回 `rework`。缺检查项、无适用证据、清理失败或越权会话一律 exit 4 拒绝。
+   - **唯一通过条件**：服务端实时核对 (a) `node["status"] == "review"` 且 `node["result"]` 有效；(b) 磁盘 `artifact` 实时 `sha256` 与 `node["result"]` / 声明一致；(c) 存在**适用于当前工作包的实际验证证据**；(d) `checks` 中四项全部为 `true`。**仅当 (a)–(d) 全部满足时**：是否需要两阶段确认由服务端依据可信证明通道类型裁决——受控桥接或外部管道模式先写入不可派发的 `verdict = "pending_confirm"`（确认材料存于隔离门禁文件，不进入看板快照），待可信宿主出具清理成功证明后再由 `delivery-check-confirm` 正式发布 `verdict = "pass"`；仅当服务端确认属免确认直接调用且已实地验证证明通道完成清理关闭时，才可直写 `pass`；若任一检查项为 `false`，服务端生成 `verdict = "fail"` 并将工作节点退回 `rework`。缺检查项、无适用证据、通道未清理或越权会话一律 exit 4 拒绝。
 2. **适用验证证据的定义**：
    - 必须提供磁盘可核验的 `evidence_id` 与 `evidence_sha256`（实时计算比对）：
      - 含测试/代码变更的工作包：须为对应当前 `work_package` / `artifact` / `commit` 的 `test_evidence.py` 收据或实际测试执行记录；
@@ -209,17 +232,17 @@ DeepSeek 的初审仅作**形式与完整性交付检查（`delivery_check`）**
 
 - **`scripts/orchestration.py`**：
   - `MUTATING_OPS` 新增 `"delivery-check"`、`"delivery-check-confirm"`、`"delivery-check-abort"`；
-  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> (--supervisor-proof-stdin | --supervisor-proof-pipe <pipe_name>) [--require-cleanup-confirm] [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控 `stdin` 或经对端 PID 认证的命名管道读入，不进入普通 `argv`/日志/收据；校验可信签发、会话+项目+操作+节点+当前 `request_id` 绑定与短有效期，并原子消费一次性 `nonce` 防竞争/重放；启用 `--require-cleanup-confirm` 时四项通过仅写 `pending_confirm` 并生成 `confirm_token`）；
-  - 新增 `delivery-check-confirm`（校验 `confirm_token` 与 `expected_revision` 后将 `pending_confirm` 提升为正式 `verdict = "pass"`）与 `delivery-check-abort`（在通道清理失败时作废 `pending_confirm`，确保看板无有效 `pass`）；
+  - 新增 CLI 子命令 `delivery-check --project <dir> --task <id> --node <id> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha> --checks-json <file|json> --supervisor-session <sid> (--supervisor-proof-stdin | --supervisor-proof-pipe <pipe_name>) [--note <str>] --expected-revision <n> --receipts <path>`（主管证明仅经受控 `stdin` 或经对端 PID 认证的命名管道读入，不进入普通 `argv`/日志/收据；校验可信签发、会话+项目+操作+节点+当前 `request_id` 绑定与短有效期，并原子消费一次性 `nonce` 防竞争/重放；**是否进入 `pending_confirm` 由服务端依据可信证明通道类型裁决**，待确认绑定信息与 `confirm_token_sha256` 写入隔离目录 `_work/gates/delivery_confirm/`，绝不写入 `board` 或 `snapshot()`；免确认直接调用须在写 `pass` 前验证通道已关闭清理）；
+  - 新增 `delivery-check-confirm`（经受控通道读入可信宿主出具的 `cleanup_proof`，核验主管授权、清理状态 `cleaned`、当前 `node_id`/`attempt`/`request_id`/`pending_revision`/`confirm_token` 绑定及单次 `cleanup_nonce` 后，将 `pending_confirm` 原子提升为正式 `verdict = "pass"` 并记录 `confirmed_at`）与 `delivery-check-abort`（校验主管授权、`expected_revision` 与 `request_id` 后，将 `pending_confirm` 原子迁移为 `verdict = "aborted"` 并记录 `aborted_at`/`abort_reason`，销毁隔离门禁记录）；
   - `review` 回写操作强制 `--request-id <gpt_call_id>`，校验 schema-valid 结构化评审结果、信封绑定、看板节点、当前 `attempt`、原生产请求及产物/证据哈希，并结合可信关闭记录按未关闭 `high`/`medium` 及未关闭 `challenges` 推导 `pass`/`fail`（禁止调用方独立给 verdict）；
-  - `_ready_condition()` 与 `start` 校验 `_delivery_check_valid(root, producer)`（`pending_confirm` 一律视为无效，`ready: false`）；
-  - `_validate_invariants()` 校验若存在 `delivery_check`，其不能包含任何评审黑名单字段、`checked_by == "deepseek"` 且四项检查与 `verdict`（含 `pending_confirm`）一致。
+  - `_ready_condition()` 与 `start` 校验 `_delivery_check_valid(root, producer)`（`pending_confirm` 与 `aborted` 一律视为无效，`ready: false`），`snapshot()` 公开看板快照绝不输出任何确认令牌或清理证明字段；
+  - `_validate_invariants()` 使用同一严格白名单校验 `delivery_check`（允许 `verdict in {"pending_confirm", "pass", "fail", "aborted"}` 与对应状态审计字段，禁止评审黑名单字段与令牌/证明字段，并强制校验状态迁移合法性与 `pending_confirm`/`aborted` 不可派发不变量）。
 - **`scripts/run_gpt.py`**：
   - `--role review` 派发受看板管辖的交付物时，校验关联工作节点已正式发布 `delivery_check.verdict == "pass"`（`pending_confirm` 或已作废均拒绝）且 `envelope`（含 `board_task` / `board_node` / `attempt` / `produce_request_id`）/ 磁盘产物哈希 / 证据哈希一致。
 - **`lib/tools.js`、`lib/workflow.js` & `lib/engine.js`（V342-D10 & V342-D11）**：
   - `lib/tools.js` 仅允许可信宿主或治理授权建立主管绑定（`contract` 仅确认契约不授予主管身份）；`TOOL_PARAMETERS.properties.op.enum` 新增 `'delivery-check'`；新增参数 `evidence_id`、`evidence_sha256`、`checks`（必填 4 项布尔对象）；
-  - `lib/engine.js`（`PythonEngine`）新增可认证实际消费者的受控证明通道：后备分支改用 `child_process.spawn` 匿名 `stdin` 管道（`stdio: ['pipe', 'pipe', 'pipe']`）交付证明；宿主 `subprocess.spawn` 分支要求受支持的受控 `stdin` 或 `handle.pid` + 单实例命名管道 `GetNamedPipeClientProcessId` 对端 PID 认证，**无法建立边界时直接拒绝（`proof_channel_unavailable`），严禁降级到临时文件**；且在 `finally` 确认清理完成后才允许调用 `delivery-check-confirm`，清理失败则返回 `proof_cleanup_failed` 并触发 `delivery-check-abort`；
-  - `lib/workflow.js` 桥接 `delivery-check` 时生成绑定可信签发、会话/项目/操作/节点/**当前 `request_id`**、单次 `nonce` 与短有效期的主管证明载荷并交由 `lib/engine.js` 受控通道传递（附 `--require-cleanup-confirm`），清理确认后自动执行 `delivery-check-confirm`（清理失败则执行 `delivery-check-abort`），绝不将凭据拼接进 `argv`、工具响应、日志、收据或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
+  - `lib/engine.js`（`PythonEngine`）新增可认证实际消费者的受控证明通道：后备分支改用 `child_process.spawn` 匿名 `stdin` 管道（`stdio: ['pipe', 'pipe', 'pipe']`）交付证明；宿主 `subprocess.spawn` 分支要求受支持的受控 `stdin` 或 `handle.pid` + 单实例命名管道 `GetNamedPipeClientProcessId` 对端 PID 认证，**无法建立边界时直接拒绝（`proof_channel_unavailable`），严禁降级到临时文件**；且在 `finally` 确认清理完成后由可信宿主签发绑定当前节点/`attempt`/`request_id`/`pending_revision`/`confirm_token` 的 `cleanup_proof` 才允许调用 `delivery-check-confirm`，清理失败则返回 `proof_cleanup_failed` 并触发 `delivery-check-abort`；
+  - `lib/workflow.js` 桥接 `delivery-check` 时生成绑定可信签发、会话/项目/操作/节点/**当前 `request_id`**、通道模式（由服务端裁决需两阶段确认）、单次 `nonce` 与短有效期的主管证明载荷并交由 `lib/engine.js` 受控通道传递，清理确认后经受控通道递交可信宿主 `cleanup_proof` 自动执行 `delivery-check-confirm`（清理失败则执行 `delivery-check-abort`），绝不将凭据、确认令牌或清理证明拼接进 `argv`、工具响应、日志、收据、公开快照或异常/启动失败诊断输出中（也不透传独立 `--verdict`）。
 
 ---
 
@@ -445,14 +468,14 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | WP1b | `scripts/model_config.py` | Gemini | WP1a | 收紧 `model_profiles["deepseek"]` 为纯主管（`production_share=0.0`），`ROLE_LANES["produce"]=("gemini",)`、`ROLE_LANES["vision"]=("gemini",)` |
 | WP1c | `scripts/model_route.py` | Gemini | WP1b | 阻塞旧配置/显式 pin/fallback 将 `produce` 路由到 `dsh`；Gemini 不可用时保持原 owner 并报错阻塞 |
 | WP1d | `scripts/models.py` | Gemini | WP1c | 移除 L2105 lead 生产分支，任何 `dsh` 生产/fallback 请求一律 `policy_denied` 拒绝 |
-| WP1e | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check`（受控 `stdin`/对端 PID 认证管道读入证明、可信签发与 `request_id` 绑定、原子单次 `nonce` 消费、`--require-cleanup-confirm` 写 `pending_confirm`）、`delivery-check-confirm`/`delivery-check-abort` 两阶段发布与作废、4 重绑定与失效、review 回写校验 schema-valid 结果与信封绑定并推导 verdict、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
+| WP1e | `scripts/orchestration.py` | Gemini | WP1a | 新增 `delivery-check`（受控 `stdin`/对端 PID 认证管道读入证明、可信签发与 `request_id` 绑定、原子单次 `nonce` 消费、服务端裁决两阶段 `pending_confirm` 及隔离门禁存储）、`delivery-check-confirm`（校验可信宿主 `cleanup_proof` 与全量绑定后发布 `pass`）/`delivery-check-abort`（授权作废为 `aborted`）、`snapshot()` 令牌/证明隔离、统一 `_validate_invariants()` 状态与字段白名单校验、4 重绑定与失效、review 回写校验 schema-valid 结果与信封绑定并推导 verdict、紧缩 `legacy_exempt`、禁止 DeepSeek/GPT 拥有 `work`/`integrate` |
 | WP1f | `scripts/agent_sessions.py` | Gemini | WP1a | `task_owner_for` 禁止 `produce` 回退 `deepseek`；新增恢复上下文胶囊生成辅助 |
 | WP2a | `scripts/antigravity_local.py` | Gemini | WP0 | 启动锁内联合核对进程、安装/profile 与 hub 状态，区分 `not_running`/`starting`/`instance_invalid`；新增 `ensure_background_runtime()`（清理 `ELECTRON_RUN_AS_NODE`、隐藏窗口、禁 `--no-sandbox`/headless）、`--status` 与 `nonce` 反查 |
 | WP2b | `scripts/run_gemini.py` | Gemini | WP1f, WP2a | 接入自动后台启动、共享认领意图落盘与归档替代、可信检查点与前后完整范围核对（含 HEAD/暂存/未跟踪/忽略路径）、真实受控任务验收 |
 | WP2c | `scripts/run_gpt.py` | Gemini | WP1e, WP1f | 更新 R4 提示词；`--role review` 校验 `delivery_check` 与信封绑定；接入共享认领意图与 `rollout_offset` 当前 turn 边界 |
 | WP3 | `scripts/recovery.py` | Gemini | WP1e, WP2b, WP2c | 新增中断恢复引擎：区分可证明未发送与可能已发送、归档终结意图与关联新请求、可信检查点归属核对、`waiting_in_flight` 监听续推与非阻塞局部推进 |
-| WP4d | `lib/engine.js` | Gemini | WP1e | 新增可认证实际消费者的受控证明通道：后备分支改用 `child_process.spawn` 匿名 `stdin` 管道；宿主 `subprocess.spawn` 分支要求受支持 `stdin` 或 `handle.pid` + 单实例命名管道 `GetNamedPipeClientProcessId` 核验，无法建立时缺省拒绝且严禁降级临时文件；`finally` 清理失败按失败闭合且零泄露 |
-| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3, WP4d | 桥接 `delivery-check`（经 `lib/engine.js` 受控通道传递证明并启用 `--require-cleanup-confirm`，清理确认后执行 `delivery-check-confirm`，清理失败执行 `delivery-check-abort`）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
+| WP4d | `lib/engine.js` | Gemini | WP1e | 新增可认证实际消费者的受控证明通道：后备分支改用 `child_process.spawn` 匿名 `stdin` 管道；宿主 `subprocess.spawn` 分支要求受支持 `stdin` 或 `handle.pid` + 单实例命名管道 `GetNamedPipeClientProcessId` 核验，无法建立时缺省拒绝且严禁降级临时文件；`finally` 清理成功后签发绑定节点/`attempt`/`request_id`/`pending_revision`/`confirm_token` 的 `cleanup_proof`，清理失败按失败闭合且零泄露 |
+| WP4a | `lib/workflow.js` | Gemini | WP1e, WP3, WP4d | 桥接 `delivery-check`（经 `lib/engine.js` 受控通道传递证明，由服务端裁决两阶段确认，清理确认后经受控通道提交 `cleanup_proof` 执行 `delivery-check-confirm`，清理失败执行 `delivery-check-abort`）与 `recover`；`assertAssignmentAllowed` 禁止 DeepSeek 承担 `work`/`integrate` |
 | WP4b | `lib/tools.js` | Gemini | WP4a | 仅允许可信宿主/治理授权建立主管绑定（`contract` 不授主管权）；更新 `coordination` 描述与 schema（新增 `delivery-check`、`recover` 及对应参数） |
 | WP4c | `scripts/review_budget.py` | Gemini | WP1e | 实现当前迭代与同迭代替代关系证据选择（保留被替代/旧迭代审计记录但不计入当前交付），及阶段切换后按冻结 WP0 请求/哈希/评审/采纳验证 |
 | WP5a-1 | `assets/rule-parent-v341.json` | Gemini | WP1a | 固定受信任父快照（由已批准的 v3.4.1/v3.4.0 规则快照生成） |
@@ -511,7 +534,7 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **T-V01** | V342-01 / V342-D09 / 门禁与交付门回归 | 负例+正例 | 默认路径保留旧迭代 `R20261227-221603`（v24 事实）过 `plan_gate.py`；混合 `candidate-v35` 历史调用 + **同迭代两次 WP0 提交（`R20261228-WP0-001` / `R20261228-WP0-002` 与最新被采纳冻结 WP0 请求）** + 切换至实施计划后的实现调用执行 `review_budget.py deliver` | 旧计划记录以 exit 4 拒绝；`deliver` 保留历史审计但不计入 `candidate-v35` 与被替代的旧 WP0 调用，且在切换至实施计划后按冻结的 WP0 生产请求/哈希/评审/采纳记录正确验证 WP0 |
 | **T-V02** | V342-02 / V342-D08 / 产物与双端契约 | 正例+负例 | 声明多文件到同一 WP 产物 vs 单一精确路径；用 `gate_common.parse_table` 与 `review_budget` 解析入口校验 WP 表（含 Markdown 装饰 ID、未定义依赖 `WP1-WP5`/`WP5`、依赖环负例）；在 Python 与 JS 双端尝试未批准规则改动 | 多文件聚合路径、装饰性 ID、未定义依赖及依赖环均被拒绝；精确无装饰单文件表与最终哈希采纳通过；双端均拒绝未批准规则改动 |
 | **T-R1-01** | R1 / V342-07 / V342-D02 / D03 | 正例 | 可信宿主/治理授权建立主管绑定后，提交 4 项均为 true 的 `--checks-json` 及有效磁盘证据，服务端推导 `pass` 并绑定信封与 GPT 调用记录、由已验证结构化评审结果推导并回写 `review` | `review` 节点立即就绪，`run_gpt.py` 与 `orchestration.py review` 核验绑定后 `done`，无二次 DeepSeek 审核 |
-| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 / D11 | 负例（攻击性+脱敏）+正例（通道） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 不可信签发/过期/跨项目或会话/`request_id`/节点不匹配、重放 `nonce`、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **合法主管通过 `lib/workflow.js` → `lib/engine.js` 受控传输通道（后备 `child_process.spawn` 匿名 `stdin` 管道，以及宿主 `subprocess.spawn` 受控 `stdin` 或 `handle.pid` + `GetNamedPipeClientProcessId` 命名管道）完成两阶段 `delivery-check` → `delivery-check-confirm`**；(f) **同账号非授权进程先到/抢先连接命名管道或试图消费证明**、宿主通道不支持消费者认证时试图降级临时文件；(g) **Python `delivery-check` 核验已成功（写入 `pending_confirm`），但宿主/`engine.js` `finally` 清理失败（`proof_cleanup_failed`）的端到端负例**，以及启动失败/异常诊断输出校验（检查 `argv`、`stderr`、工具响应、日志、收据） | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 合法主管通过受控通道与清理确认后正式发布 `pass` 且 `nonce` 立即失效；(f) 同账号非授权进程先到被对端 PID 认证拒写/无法接入匿名 `stdin`，无法消费 `nonce`、无法写入通过记录且无法启动 GPT，宿主不支持时直接 `proof_channel_unavailable` 拒绝不降级；(g) 清理失败触发 `delivery-check-abort`，看板无任何有效 `pass`，`review` 节点不就绪且 `run_gpt.py`/`start` 均无法启动 GPT；正常与失败路径均不泄露任何可复用主管证明 |
+| **T-R1-02** | R1 / V342-07 / V342-D02 / D10 / D11 / D12 | 负例（攻击性+脱敏）+正例（通道+状态迁移） | (a) **未绑定主管会话的旧看板**直接执行 `delivery-check`；(b) **非主管普通会话先调用 `contract` 确认契约后再尝试 `delivery-check`**；(c) 不可信签发/过期/跨项目或会话/`request_id`/节点不匹配、重放 `nonce`、缺少检查项/证据；(d) `--verdict` 不一致或传入评审字段；(e) **合法主管通过 `lib/workflow.js` → `lib/engine.js` 受控传输通道（后备 `child_process.spawn` 匿名 `stdin` 管道，以及宿主 `subprocess.spawn` 受控 `stdin` 或 `handle.pid` + `GetNamedPipeClientProcessId` 命名管道）完成两阶段 `delivery-check`（`pending_confirm`）→ `delivery-check-confirm`（含可信 `cleanup_proof`）**；(f) **同账号非授权进程先到/抢先连接命名管道或试图消费证明**、宿主通道不支持消费者认证时试图降级临时文件；(g) **Python `delivery-check` 核验已成功（写入 `pending_confirm`），但宿主/`engine.js` `finally` 清理失败（`proof_cleanup_failed`）的端到端负例**；(h) **清理前确认**（通道未清理即调用 `delivery-check-confirm` 或缺少 `cleanup_proof`）；(i) **清理失败后确认**（清理失败后仍试图调用 `delivery-check-confirm` 或提交错绑节点/`attempt`/`request_id`/`pending_revision`/`confirm_token` 的证明）；(j) **无可信清理依据的直接调用**（直接调用试图免确认写 `pass` 但使用外部管道或无法验证通道已清理）；(k) **同一严格 `_validate_invariants()` 与 `snapshot()` 隔离验证**：验证第一阶段 `pending_confirm` 可合法保存、不可用于派发（`start`/`run_gpt.py` 拒绝）、`confirm_token`/`cleanup_proof` 不进入 `snapshot()`/`board`、只能经授权 `delivery-check-confirm` 或 `delivery-check-abort`（写 `aborted`）迁移且 `aborted` 不可转 `pass`；以及启动失败/异常诊断输出校验 | (a)–(d) 全部以 exit 4 拒绝（`contract` 不授予主管身份）；`validate_result.py` 拒绝将 `delivery_check` 当作评审结论；(e) 合法主管通过受控通道、清理确认与 `cleanup_proof` 校验后正式发布 `pass` 且 `nonce`/`cleanup_nonce` 立即失效；(f) 同账号非授权进程先到被对端 PID 认证拒写/无法接入匿名 `stdin`，无法消费 `nonce`、无法写入通过记录且无法启动 GPT，宿主不支持时直接 `proof_channel_unavailable` 拒绝不降级；(g) 清理失败触发 `delivery-check-abort` 写入 `aborted`，看板无任何有效 `pass`，`review` 节点不就绪且 `run_gpt.py`/`start` 均无法启动 GPT；(h)(i)(j) 全部以 exit 4 拒绝，**均不得发布 `pass` 或启动 GPT**；(k) 同一严格 `_validate_invariants()` 接受合法 `pending_confirm`/`pass`/`fail`/`aborted` 并阻断越权迁移与字段污染，`snapshot()`/`receipts`/日志均不泄露 `confirm_token`、`cleanup_proof` 或任何可复用主管证明 |
 | **T-R1-03** | R1 / V342-07 / V342-D03 | 负例+回归 | (a) 未做 `delivery-check` 直接 `start` 或 `run_gpt.py --role review`；(b) **仅含未关闭 `medium` finding（无 `high`）**；(c) **仅含未关闭 `challenge`（`C-<request_id>-<prior_id>` 未关闭，无 `high`/`medium`）**；(d) **无阻塞项回归（空列表、或仅 `low`/`notice`、或 `high`/`medium`/`challenge` 均已在可信关闭记录中关闭）**；(e) **旧 `attempt` 沿用同一 `artifact_sha256`/`evidence_sha256` 试图回写当前 `attempt`**；(f) **缺少 schema-valid 结果或信封/原生产请求绑定**；(g) 无切换前 GPT 调用/收据的旧 board 试图走 `legacy_exempt` | (b)(c) 均按既有门禁推导为 `fail`（退回 `rework`，绝不置 `done`）；(d) 推导为 `pass`（`done`）；(a)(e)(f)(g) 全部以 exit 4 拒绝；仅带切换前有效调用与收据的旧已完结/已启动评审保持兼容 |
 | **T-R2-01** | R2 / V342-03 | 正例（真实受控） | 无活实例时清除 `ELECTRON_RUN_AS_NODE` 后台隐藏窗口启动 Antigravity，执行真实候选内开发任务（编辑文件+跑测试） | `MainWindowHandle == 0`，无人工输入，模型精确等于 `gemini-4-hydrogen-medium`，`tool_calls` 与产物哈希核验通过，`reuse_supported: false` |
 | **T-R2-02** | R2 / V342-03 / V342-D07 | 负例+并发 | 模拟：(a) `headless` / `--no-sandbox` / `location_cn` / `auth_required` / 模型不匹配；(b) **外部已启动 `Antigravity.exe` 但 hub 尚未生成**；(c) 混杂或无效 hub（`instance_invalid` 不折叠为 `not_running`）；(d) **并发真正冷启动**；(e) 运行中出现交互窗口或授权失效 | 外部已启动但无 hub 时等待而不重复启动（超时阻断）；并发真正冷启动在锁内仅执行一次启动；异常场景全部 fail-closed 阻断 |
@@ -547,7 +570,7 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **V342-06** | 带有未提交部分产物的 Gemini 生产恢复（保留一般写入门禁、归属核对与未知改动阻断） | 第 **4.4** 节、第 **6.1** 节 `T-R3-03`、第 **6.2** 节第 3 条 |
 | **V342-07** | DeepSeek 轻量交付检查与当前尝试/产物/证据绑定、失效规则及旧 board 兼容迁移 | 第 **2.2** 节、第 **2.3** 节、第 **2.4** 节、第 **6.1** 节 `T-R1-01` / `T-R1-02` / `T-R1-03` |
 
-### GPT 独立设计评审意见（V342-D01 ～ V342-D11）关闭索引
+### GPT 独立设计评审意见（V342-D01 ～ V342-D12）关闭索引
 
 | Finding ID | 问题主题 | 本设计文档关闭位置 |
 |---|---|---|
@@ -561,4 +584,5 @@ WP2 实现后，必须执行至少一项**候选工作树内的真实受控 Gemi
 | **V342-D08** | 无 Markdown 装饰的精确 WP ID、已定义依赖与阶段门禁展开、`gate_common.parse_table` 与 `review_budget` 双入口及 DAG 无环校验 | 第 **5.1** 节、第 **6.1** 节 `T-V02` |
 | **V342-D09** | 同迭代重提产物的当前交付尝试与可审计替代关系、阶段交接冻结 WP0 请求及 `R20261228-WP0-001/002` 切换回归 | 第 **5.1** 节（`WP4c`）、第 **5.2** 节（第 2–3 条）、第 **6.1** 节 `T-V01` |
 | **V342-D10** | 两条 Windows 启动分支均采用可认证实际消费者的受控传输（后备 `child_process.spawn` 匿名 `stdin` 管道；宿主 `subprocess.spawn` 受控 `stdin` 或 `handle.pid` + `GetNamedPipeClientProcessId` 命名管道），无法建立边界时缺省拒绝不降级临时文件，含同账号非授权进程先到负例 | 第 **2.2.2** 节、第 **2.5** 节、第 **5.1** 节（`WP1e`/`WP4d`/`WP4a`/`WP6-7`）、第 **6.1** 节 `T-R1-02` |
-| **V342-D11** | 两阶段待确认发布门禁（`delivery-check` 写不可派发的 `pending_confirm`，仅在 `engine.js` `finally` 清理确认后调用 `delivery-check-confirm` 发布 `pass`；清理失败触发 `delivery-check-abort`，看板无有效 `pass` 且 GPT 无法启动）与端到端负例 | 第 **2.1** 节、第 **2.2.2** 节（第 4 条）、第 **2.3** 节（第 1 条）、第 **2.5** 节、第 **5.1** 节（`WP1e`/`WP4d`/`WP4a`/`WP6-7`）、第 **6.1** 节 `T-R1-02` |
+| **V342-D11** | 两阶段待确认发布门禁与可信清理成功证明（`delivery-check` 由服务端裁决进入 `pending_confirm`，`delivery-check-confirm` 须校验可信宿主在清理成功后出具的 `cleanup_proof` 并绑定节点/`attempt`/`request_id`/`pending_revision`/`confirm_token`；免确认直接调用须验证通道已清理；补测清理前确认、清理失败后确认与无可信清理依据的直接调用均不得发布 `pass`/启动 GPT） | 第 **2.1** 节、第 **2.2.2** 节（第 4 条）、第 **2.3** 节（第 1 条）、第 **2.5** 节、第 **5.1** 节（`WP1e`/`WP4d`/`WP4a`）、第 **6.1** 节 `T-R1-02` |
+| **V342-D12** | `pending_confirm`/`pass`/`fail`/`aborted` 统一记录结构、合法状态迁移、确认材料与 `snapshot()` 公开看板快照隔离，以及同一严格 `_validate_invariants()` 验证可保存、不可派发、只能经授权确认或作废 | 第 **2.2.1** 节、第 **2.2.2** 节、第 **2.2.3** 节、第 **2.5** 节、第 **5.1** 节（`WP1e`）、第 **6.1** 节 `T-R1-02` |
