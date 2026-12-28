@@ -145,8 +145,8 @@ def _detect_token_owners(token: str) -> set[str]:
     return owners
 
 
-def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
-    """Resolve assignee into (owner, conflict_code, conflict_message, lane_lower).
+def _inspect_assignee(assignee: Any) -> tuple[str | None, str | None, str, str, set[str]]:
+    """Inspect assignee into (owner, conflict_code, conflict_message, lane_lower, involved_owners).
 
     Explicit protected lanes take precedence and must not be overridden by
     conflicting provider/model names. Explicit non-protected lanes (e.g. 'http')
@@ -158,11 +158,15 @@ def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
     model_l = model.lower()
 
     if not (lane_l or provider_l or model_l):
-        return None, None, "", ""
+        return None, None, "", "", set()
 
     provider_owners = _detect_token_owners(provider_l)
     model_owners = _detect_token_owners(model_l)
     field_owners = provider_owners | model_owners
+    lane_owner = _PROTECTED_LANE_OWNERS.get(lane_l) if lane_l else None
+    involved_owners = set(field_owners)
+    if lane_owner is not None:
+        involved_owners.add(lane_owner)
 
     if len(provider_owners) > 1 or len(model_owners) > 1 or len(field_owners) > 1:
         return (
@@ -170,10 +174,10 @@ def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
             "assignee_identity_conflict",
             f"conflicting provider/model identities {sorted(field_owners)} in assignee",
             lane_l,
+            involved_owners,
         )
 
     if lane_l:
-        lane_owner = _PROTECTED_LANE_OWNERS.get(lane_l)
         if lane_owner is None:
             if field_owners:
                 return (
@@ -181,8 +185,9 @@ def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
                     "unprotected_lane_spoof",
                     f"non-protected lane {lane!r} cannot claim protected role {sorted(field_owners)}",
                     lane_l,
+                    involved_owners,
                 )
-            return None, None, "", lane_l
+            return None, None, "", lane_l, set()
 
         if field_owners and field_owners != {lane_owner}:
             return (
@@ -190,12 +195,19 @@ def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
                 "assignee_identity_conflict",
                 f"explicit lane {lane!r} ({lane_owner}) conflicts with provider/model identity {sorted(field_owners)}",
                 lane_l,
+                involved_owners,
             )
-        return lane_owner, None, "", lane_l
+        return lane_owner, None, "", lane_l, involved_owners
 
     if len(field_owners) == 1:
-        return next(iter(field_owners)), None, "", ""
-    return None, None, "", ""
+        return next(iter(field_owners)), None, "", "", involved_owners
+    return None, None, "", "", set()
+
+
+def _resolve_assignee(assignee: Any) -> tuple[str | None, str | None, str, str]:
+    """Resolve assignee into (owner, conflict_code, conflict_message, lane_lower)."""
+    owner, conflict_code, conflict_msg, lane_l, _ = _inspect_assignee(assignee)
+    return owner, conflict_code, conflict_msg, lane_l
 
 
 def normalize_owner(assignee: Any) -> str | None:
@@ -205,13 +217,23 @@ def normalize_owner(assignee: Any) -> str | None:
 
 
 def is_gpt_assignee(assignee: Any) -> bool:
-    """Return True if the assignee resolves to GPT/codex/openai."""
-    return normalize_owner(assignee) == "gpt"
+    """Return True if the assignee resolves to GPT/codex/openai or carries a conflicting GPT/codex identity."""
+    owner, conflict_code, _, lane_l, involved = _inspect_assignee(assignee)
+    if owner == "gpt":
+        return True
+    return bool(
+        conflict_code is not None and (lane_l in {"codex", "gpt", "openai"} or "gpt" in involved)
+    )
 
 
 def is_deepseek_assignee(assignee: Any) -> bool:
-    """Return True if the assignee resolves to DeepSeek/dsh."""
-    return normalize_owner(assignee) == "deepseek"
+    """Return True if the assignee resolves to DeepSeek/dsh or carries a conflicting DeepSeek/dsh identity."""
+    owner, conflict_code, _, lane_l, involved = _inspect_assignee(assignee)
+    if owner == "deepseek":
+        return True
+    return bool(
+        conflict_code is not None and (lane_l in {"dsh", "deepseek"} or "deepseek" in involved)
+    )
 
 
 def role_for_task(kind: str | None) -> str:
@@ -375,6 +397,75 @@ def validate_transition(
         owner_changed = bool(prev_owner is not None and prev_owner != next_owner)
         is_rework = status == "rework" or attempt > 1
         if is_rework:
+            def _rework_deny(code: str, message: str, reported_prev: str | None, reassigned_flag: bool) -> dict[str, Any]:
+                return {
+                    "ok": False,
+                    "allowed": False,
+                    "code": code,
+                    "message": message,
+                    "reassigned": reassigned_flag,
+                    "previous_owner": reported_prev,
+                    "next_owner": next_owner,
+                    "fallback_reason": clean_reason,
+                }
+
+            # 1. Verify trusted original_producer record if present on the node.
+            orig_owner: str | None = None
+            if isinstance(node, dict) and "original_producer" in node:
+                orig_owner, orig_conflict_code, orig_conflict_msg, _ = _resolve_assignee(
+                    node.get("original_producer")
+                )
+                if orig_conflict_code is not None or orig_owner is None:
+                    msg = (
+                        "rework/retry node cannot proceed because original_producer is missing or "
+                        "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
+                    )
+                    if orig_conflict_msg:
+                        msg = f"{msg} ({orig_conflict_msg})"
+                    return _rework_deny("rework_owner_unconfirmed", msg, orig_owner, False)
+                if orig_owner not in PRODUCTION_OWNERS or orig_owner != next_owner:
+                    return _rework_deny(
+                        "rework_cross_owner_forbidden",
+                        (
+                            f"rework/retry node original_producer {orig_owner!r} cannot be remediated by "
+                            f"{next_owner!r}; fallback_reason is audit-only and does not authorize "
+                            "cross-owner remediation"
+                        ),
+                        orig_owner,
+                        True,
+                    )
+
+            # 2. Check fallback_history earliest producer if present.
+            if isinstance(node, dict) and isinstance(node.get("fallback_history"), list) and node["fallback_history"]:
+                first_entry = node["fallback_history"][0]
+                if isinstance(first_entry, dict):
+                    hist_owner, hist_conflict_code, hist_conflict_msg, _ = _resolve_assignee(
+                        first_entry.get("from_assignee")
+                    )
+                    if hist_owner is None and isinstance(first_entry.get("from_owner"), str):
+                        raw_hist = first_entry["from_owner"].strip().lower()
+                        if raw_hist in ROLE_OWNERS:
+                            hist_owner = raw_hist
+                    if hist_conflict_code is not None or hist_owner is None:
+                        msg = (
+                            "rework/retry node cannot proceed because fallback_history original producer "
+                            "is missing or unrecognized"
+                        )
+                        if hist_conflict_msg:
+                            msg = f"{msg} ({hist_conflict_msg})"
+                        return _rework_deny("rework_owner_unconfirmed", msg, hist_owner, False)
+                    if hist_owner not in PRODUCTION_OWNERS or hist_owner != next_owner:
+                        return _rework_deny(
+                            "rework_cross_owner_forbidden",
+                            (
+                                f"rework/retry node fallback_history original producer {hist_owner!r} cannot be "
+                                f"remediated by {next_owner!r}; fallback_reason is audit-only"
+                            ),
+                            hist_owner,
+                            True,
+                        )
+
+            # 3. Verify previous_assignee (current production evidence/assignee) is confirmed and consistent.
             if prev_conflict_code is not None or prev_owner is None:
                 msg = (
                     "rework/retry node cannot proceed because the original producer is missing or "
@@ -382,30 +473,40 @@ def validate_transition(
                 )
                 if prev_conflict_msg:
                     msg = f"{msg} ({prev_conflict_msg})"
-                return {
-                    "ok": False,
-                    "allowed": False,
-                    "code": "rework_owner_unconfirmed",
-                    "message": msg,
-                    "reassigned": False,
-                    "previous_owner": prev_owner,
-                    "next_owner": next_owner,
-                    "fallback_reason": clean_reason,
-                }
+                return _rework_deny("rework_owner_unconfirmed", msg, prev_owner, False)
             if prev_owner not in PRODUCTION_OWNERS or prev_owner != next_owner:
-                return {
-                    "ok": False,
-                    "allowed": False,
-                    "code": "rework_cross_owner_forbidden",
-                    "message": (
+                return _rework_deny(
+                    "rework_cross_owner_forbidden",
+                    (
                         f"rework/retry node owned by {prev_owner!r} cannot be reassigned to {next_owner!r}; "
                         "fallback_reason is audit-only and does not authorize cross-owner remediation"
                     ),
-                    "reassigned": True,
-                    "previous_owner": prev_owner,
-                    "next_owner": next_owner,
-                    "fallback_reason": clean_reason,
-                }
+                    prev_owner,
+                    True,
+                )
+
+            # 4. Verify production result receipt model (if recorded) matches the remediating owner.
+            if isinstance(node, dict) and isinstance(node.get("result"), dict):
+                child_model = node["result"].get("child_model")
+                if isinstance(child_model, str) and child_model.strip():
+                    res_owner, res_conflict_code, res_conflict_msg, _ = _resolve_assignee(child_model)
+                    if res_conflict_code is not None:
+                        return _rework_deny(
+                            "rework_owner_unconfirmed",
+                            f"rework/retry node result child_model is conflicting ({res_conflict_msg})",
+                            res_owner,
+                            False,
+                        )
+                    if res_owner is not None and (res_owner not in PRODUCTION_OWNERS or res_owner != next_owner):
+                        return _rework_deny(
+                            "rework_cross_owner_forbidden",
+                            (
+                                f"rework/retry node result produced by {res_owner!r} cannot be remediated by "
+                                f"{next_owner!r}"
+                            ),
+                            res_owner,
+                            True,
+                        )
 
         return {
             "ok": True,
@@ -559,6 +660,102 @@ def _run_self_tests() -> None:
             bad_reason = validate_transition(rework_node, gemini, gemini, fallback_reason="user_override")
             self.assertFalse(bad_reason["ok"])
             self.assertEqual(bad_reason["code"], "invalid_fallback_reason")
+
+        def test_prohibition_predicates_preserve_denial_on_identity_conflicts(self) -> None:
+            gpt_conflicts = [
+                {"lane": "codex", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                {"lane": "codex", "provider": "deepseek", "model": "deepseek-v4.1-flash"},
+                {"lane": "gpt", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                {"lane": "openai", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                "codex:gemini-4-hydrogen-medium",
+                {"lane": "gemini", "provider": "openai", "model": "gpt-6.2-sol"},
+                {"lane": "http", "provider": "openai", "model": "gpt-6.2-sol"},
+            ]
+            for item in gpt_conflicts:
+                self.assertIsNone(normalize_owner(item))
+                self.assertTrue(is_gpt_assignee(item), f"expected is_gpt_assignee True for {item!r}")
+
+            dsh_conflicts = [
+                {"lane": "dsh", "provider": "google", "model": "gemini-4-hydrogen-medium"},
+                "dsh:gemini-4-hydrogen-medium",
+                {"lane": "gemini", "provider": "deepseek", "model": "deepseek-v4.1-flash"},
+                {"lane": "http", "provider": "deepseek", "model": "deepseek-v4.1-flash"},
+            ]
+            for item in dsh_conflicts:
+                self.assertIsNone(normalize_owner(item))
+                self.assertTrue(is_deepseek_assignee(item), f"expected is_deepseek_assignee True for {item!r}")
+
+        def test_rework_checks_original_producer_and_history_not_just_previous_assignee(self) -> None:
+            gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
+            deepseek = {"lane": "dsh", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
+            gpt = {"lane": "codex", "provider": "openai", "model": "gpt-6.2-sol"}
+
+            # Reassigned node: current assignee is gemini, but original_producer is deepseek or gpt.
+            for orig in (deepseek, gpt):
+                node = {
+                    "id": "w1",
+                    "kind": "work",
+                    "status": "rework",
+                    "attempt": 2,
+                    "original_producer": orig,
+                }
+                for reason in (None, *FALLBACK_REASONS):
+                    res = validate_transition(node, gemini, gemini, fallback_reason=reason)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "rework_cross_owner_forbidden")
+                    self.assertEqual(res["fallback_reason"], reason)
+
+            # Missing/unconfirmed original_producer must block even if current assignee is gemini.
+            for bad_orig in (None, "", {}, "unknown", {"lane": "http", "model": "gemini"}):
+                node = {
+                    "id": "w1",
+                    "kind": "work",
+                    "status": "rework",
+                    "attempt": 2,
+                    "original_producer": bad_orig,
+                }
+                for reason in (None, *FALLBACK_REASONS):
+                    res = validate_transition(node, gemini, gemini, fallback_reason=reason)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["code"], "rework_owner_unconfirmed")
+                    self.assertEqual(res["fallback_reason"], reason)
+
+            # Explicit Gemini original_producer matching current assignee & result is allowed.
+            ok_node = {
+                "id": "w1",
+                "kind": "work",
+                "status": "rework",
+                "attempt": 2,
+                "original_producer": gemini,
+                "result": {"child_model": "gemini-4-hydrogen-medium"},
+            }
+            self.assertTrue(validate_transition(ok_node, gemini, gemini)["ok"])
+
+            # Fallback history from non-Gemini producer blocks even without original_producer key.
+            hist_node = {
+                "id": "w1",
+                "kind": "work",
+                "status": "rework",
+                "attempt": 2,
+                "fallback_history": [{"from_assignee": deepseek, "from_owner": "deepseek"}],
+            }
+            res = validate_transition(hist_node, gemini, gemini, fallback_reason="unavailable")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "rework_cross_owner_forbidden")
+            self.assertEqual(res["fallback_reason"], "unavailable")
+
+            # Result child_model from non-Gemini blocks even if original_producer is gemini.
+            bad_res_node = {
+                "id": "w1",
+                "kind": "work",
+                "status": "rework",
+                "attempt": 2,
+                "original_producer": gemini,
+                "result": {"child_model": "deepseek-v4.1-flash"},
+            }
+            res2 = validate_transition(bad_res_node, gemini, gemini)
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["code"], "rework_cross_owner_forbidden")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicySelfTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
