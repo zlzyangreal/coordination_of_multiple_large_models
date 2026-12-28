@@ -323,6 +323,32 @@ def _resolve_receipt_identity(receipt: dict[str, Any]) -> tuple[str | None, str 
     return next(iter(resolved_owners)), None, "ok"
 
 
+_VERIFIED_STATES: frozenset[str] = frozenset(
+    {
+        "true",
+        "1",
+        "yes",
+        "ok",
+        "pass",
+        "passed",
+        "verified",
+        "child",
+        "artifact",
+        "delivery_check",
+        "host",
+    }
+)
+
+
+def _is_verified_flag(val: Any) -> bool:
+    """Return True iff `val` is an explicit positive verification marker."""
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in _VERIFIED_STATES
+    return False
+
+
 def _extract_nonempty_str_set(mapping: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, set[str]]:
     """Collect distinct non-empty string values across keys; returns (valid_types, values)."""
     values: set[str] = set()
@@ -345,12 +371,210 @@ def _parse_positive_int(val: Any) -> int | None:
     return val
 
 
+def _extract_unique_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, int | None]:
+    """Extract a single unique positive integer across `keys`."""
+    values: set[int] = set()
+    for key in keys:
+        if key not in mapping or mapping[key] is None:
+            continue
+        parsed = _parse_positive_int(mapping[key])
+        if parsed is None:
+            return False, None
+        values.add(parsed)
+    if len(values) != 1:
+        return False, None
+    return True, next(iter(values))
+
+
+def _extract_unique_hex_hash(mapping: dict[str, Any], keys: tuple[str, ...]) -> tuple[bool, str | None]:
+    """Extract a single unique lowercased hex hash across `keys`."""
+    ok, raw_vals = _extract_nonempty_str_set(mapping, keys)
+    if not ok:
+        return False, None
+    lowered = {h.lower() for h in raw_vals}
+    if len(lowered) != 1:
+        return False, None
+    sha_val = next(iter(lowered))
+    if not re.fullmatch(r"[0-9a-f]{7,128}", sha_val):
+        return False, None
+    return True, sha_val
+
+
+def _extract_verified_original_record(
+    node: dict[str, Any] | None,
+    original_record: dict[str, Any] | None,
+    expected_owner: str,
+) -> tuple[bool, str, str, dict[str, Any] | None]:
+    """Validate the original production record and extract unique node/request/attempt/artifact/hash."""
+    source_is_node = False
+    if original_record is not None:
+        record = original_record
+    elif isinstance(node, dict) and "original_production_record" in node:
+        record = node.get("original_production_record")
+    elif isinstance(node, dict) and "production_record" in node:
+        record = node.get("production_record")
+    elif isinstance(node, dict):
+        record = node
+        source_is_node = True
+    else:
+        record = None
+
+    if not isinstance(record, dict) or not record:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "rework/retry node cannot proceed because verified original production record is missing",
+            None,
+        )
+
+    if not _is_verified_flag(record.get("verified")):
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "original production record is not in a verified state",
+            None,
+        )
+
+    rec_owner, id_code, id_msg = _resolve_receipt_identity(record)
+    if id_code is not None or rec_owner is None:
+        return False, id_code or "rework_owner_unconfirmed", id_msg, None
+    if rec_owner not in PRODUCTION_OWNERS or rec_owner != expected_owner:
+        return (
+            False,
+            "rework_cross_owner_forbidden",
+            f"original production record produced by {rec_owner!r} cannot be remediated by {expected_owner!r}",
+            None,
+        )
+
+    # 1. Unique node_id
+    ok_nodes, node_ids = _extract_nonempty_str_set(record, ("node_id", "node", "work_package_node", "id"))
+    if not ok_nodes or len(node_ids) != 1:
+        return False, "rework_owner_unconfirmed", "original production record must bind a unique node_id", None
+    orig_node_id = next(iter(node_ids))
+
+    if isinstance(node, dict):
+        ok_n_ids, n_ids = _extract_nonempty_str_set(node, ("id", "node_id"))
+        if not ok_n_ids or len(n_ids) != 1:
+            return False, "rework_owner_unconfirmed", "rework node is missing a valid unique id", None
+        if next(iter(n_ids)) != orig_node_id:
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                f"original production record node_id {orig_node_id!r} does not match current node",
+                None,
+            )
+
+    # 2. Unique produce/request ID
+    req_keys = ("request_id", "produce_id", "produce_request_id", "original_request_id")
+    ok_reqs, req_ids = _extract_nonempty_str_set(record, req_keys)
+    if not ok_reqs or len(req_ids) != 1:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "original production record must bind a unique request_id/produce_id",
+            None,
+        )
+    orig_req_id = next(iter(req_ids))
+
+    if isinstance(node, dict) and not source_is_node:
+        ok_n_reqs, n_reqs = _extract_nonempty_str_set(node, req_keys)
+        if not ok_n_reqs or len(n_reqs) > 1 or (n_reqs and next(iter(n_reqs)) != orig_req_id):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node request_id conflicts with original production record",
+                None,
+            )
+
+    # 3. Unique production attempt
+    if source_is_node:
+        has_explicit_prod_attempt = any(
+            k in record and record[k] is not None for k in ("production_attempt", "original_attempt")
+        )
+        attempt_keys = ("production_attempt", "original_attempt") if has_explicit_prod_attempt else ("attempt",)
+    else:
+        attempt_keys = ("production_attempt", "original_attempt", "attempt")
+    ok_att, orig_attempt = _extract_unique_int(record, attempt_keys)
+    if not ok_att or orig_attempt is None:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "original production record must bind a unique positive integer production attempt",
+            None,
+        )
+
+    if isinstance(node, dict) and node.get("attempt") is not None:
+        node_attempt = _parse_positive_int(node.get("attempt"))
+        if node_attempt is None or orig_attempt > node_attempt:
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "original production attempt is invalid for current node attempt",
+                None,
+            )
+
+    # 4. Unique artifact & hash
+    ok_arts, arts = _extract_nonempty_str_set(record, ("artifact",))
+    if not ok_arts or len(arts) != 1:
+        return False, "rework_owner_unconfirmed", "original production record must bind a unique artifact", None
+    orig_artifact = next(iter(arts))
+
+    sha_keys = ("artifact_sha256", "artifact_hash", "sha256", "hash")
+    ok_sha, orig_hash = _extract_unique_hex_hash(record, sha_keys)
+    if not ok_sha or orig_hash is None:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "original production record must bind a unique valid artifact hash",
+            None,
+        )
+
+    ok_commits, commits_raw = _extract_nonempty_str_set(record, ("commit",))
+    if not ok_commits or len({c.lower() for c in commits_raw}) > 1:
+        return False, "rework_owner_unconfirmed", "original production record has invalid commit field", None
+    orig_commit = next(iter({c.lower() for c in commits_raw})) if commits_raw else None
+
+    if isinstance(node, dict) and not source_is_node:
+        ok_n_arts, n_arts = _extract_nonempty_str_set(node, ("artifact",))
+        if not ok_n_arts or len(n_arts) > 1 or (n_arts and next(iter(n_arts)) != orig_artifact):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node artifact conflicts with original production record",
+                None,
+            )
+        ok_n_shas, n_shas_raw = _extract_nonempty_str_set(node, sha_keys)
+        n_shas = {h.lower() for h in n_shas_raw}
+        if not ok_n_shas or len(n_shas) > 1 or (n_shas and next(iter(n_shas)) != orig_hash):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework node artifact hash conflicts with original production record",
+                None,
+            )
+
+    return (
+        True,
+        "ok",
+        "ok",
+        {
+            "owner": rec_owner,
+            "node_id": orig_node_id,
+            "request_id": orig_req_id,
+            "attempt": orig_attempt,
+            "artifact": orig_artifact,
+            "hash": orig_hash,
+            "commit": orig_commit,
+        },
+    )
+
+
 def _verify_rework_receipt(
     receipt: Any,
     expected_owner: str,
-    node: dict[str, Any] | None = None,
+    expected_record: dict[str, Any],
 ) -> tuple[bool, str, str, str | None]:
-    """Verify a production receipt's producer identity and node/request/attempt/artifact bindings."""
+    """Verify a rework/production receipt against a verified original production record."""
     if not isinstance(receipt, dict) or not receipt:
         return (
             False,
@@ -362,14 +586,11 @@ def _verify_rework_receipt(
             None,
         )
 
-    verified_flag = receipt.get("verified")
-    if verified_flag is False or (
-        isinstance(verified_flag, str) and verified_flag.strip().lower() in {"", "false", "0", "no", "failed", "invalid", "unverified"}
-    ):
+    if not _is_verified_flag(receipt.get("verified")):
         return (
             False,
             "rework_owner_unconfirmed",
-            "rework/retry node production receipt is not verified",
+            "rework/retry node production receipt is not in a verified state",
             None,
         )
 
@@ -394,17 +615,13 @@ def _verify_rework_receipt(
             res_owner,
         )
     receipt_node_id = next(iter(r_nodes))
-    if isinstance(node, dict):
-        node_id = node.get("id")
-        if not isinstance(node_id, str) or not node_id.strip():
-            return False, "rework_owner_unconfirmed", "rework node is missing a valid id", res_owner
-        if receipt_node_id != node_id.strip():
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                f"production receipt node_id {receipt_node_id!r} does not match current node {node_id!r}",
-                res_owner,
-            )
+    if receipt_node_id != expected_record["node_id"]:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            f"production receipt node_id {receipt_node_id!r} does not match original production record {expected_record['node_id']!r}",
+            res_owner,
+        )
 
     # 2. Original production request binding (request_id / produce_id)
     req_keys = ("request_id", "produce_id", "produce_request_id")
@@ -417,124 +634,275 @@ def _verify_rework_receipt(
             res_owner,
         )
     receipt_req_id = next(iter(r_reqs))
-    if isinstance(node, dict):
-        ok_n_reqs, n_reqs = _extract_nonempty_str_set(node, (*req_keys, "original_request_id"))
-        if not ok_n_reqs or len(n_reqs) > 1:
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "rework node has invalid or conflicting production request_id fields",
-                res_owner,
-            )
-        if n_reqs and receipt_req_id not in n_reqs:
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                f"production receipt request_id {receipt_req_id!r} does not match node request {sorted(n_reqs)[0]!r}",
-                res_owner,
-            )
-
-    # 3. Attempt binding
-    receipt_attempt = _parse_positive_int(receipt.get("attempt"))
-    if receipt_attempt is None:
+    if receipt_req_id != expected_record["request_id"]:
         return (
             False,
             "rework_owner_unconfirmed",
-            "production receipt must bind a positive integer attempt",
+            f"production receipt request_id {receipt_req_id!r} does not match original production record {expected_record['request_id']!r}",
             res_owner,
         )
-    if isinstance(node, dict):
-        node_attempt = _parse_positive_int(node.get("attempt"))
-        if node_attempt is None:
-            return False, "rework_owner_unconfirmed", "rework node has invalid attempt", res_owner
-        allowed_attempts = {1} if node_attempt == 1 else {node_attempt, node_attempt - 1}
-        if receipt_attempt not in allowed_attempts:
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                f"production receipt attempt {receipt_attempt} is not valid for node attempt {node_attempt}",
-                res_owner,
-            )
 
-    # 4. Artifact and hash binding
+    # 3. Unique production attempt binding
+    ok_r_att, receipt_attempt = _extract_unique_int(receipt, ("attempt", "production_attempt", "original_attempt"))
+    if not ok_r_att or receipt_attempt is None:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "production receipt must bind a unique positive integer attempt",
+            res_owner,
+        )
+    if receipt_attempt != expected_record["attempt"]:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            f"production receipt attempt {receipt_attempt} does not match original production attempt {expected_record['attempt']}",
+            res_owner,
+        )
+
+    # 4. Unique artifact and hash binding
     ok_r_arts, r_arts = _extract_nonempty_str_set(receipt, ("artifact",))
     if not ok_r_arts or len(r_arts) != 1:
         return (
             False,
             "rework_owner_unconfirmed",
-            "production receipt must bind a non-empty artifact",
+            "production receipt must bind a unique non-empty artifact",
             res_owner,
         )
     receipt_artifact = next(iter(r_arts))
+    if receipt_artifact != expected_record["artifact"]:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            f"production receipt artifact {receipt_artifact!r} does not match original artifact {expected_record['artifact']!r}",
+            res_owner,
+        )
 
     sha_keys = ("artifact_sha256", "artifact_hash", "sha256", "hash")
-    ok_r_shas, r_shas_raw = _extract_nonempty_str_set(receipt, sha_keys)
-    if not ok_r_shas:
-        return False, "rework_owner_unconfirmed", "production receipt has invalid artifact hash field", res_owner
-    r_shas = {h.lower() for h in r_shas_raw}
-    if len(r_shas) > 1:
+    ok_r_sha, receipt_hash = _extract_unique_hex_hash(receipt, sha_keys)
+    if not ok_r_sha or receipt_hash is None:
         return (
             False,
             "rework_owner_unconfirmed",
-            "production receipt has conflicting artifact hash fields",
+            "production receipt must bind a unique valid artifact hash",
             res_owner,
         )
-    for sha_val in r_shas:
-        if not re.fullmatch(r"[0-9a-f]{7,128}", sha_val):
-            return False, "rework_owner_unconfirmed", "production receipt artifact hash must be valid hex", res_owner
+    if receipt_hash != expected_record["hash"]:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            "production receipt artifact hash does not match original production record hash",
+            res_owner,
+        )
 
     ok_r_commits, r_commits_raw = _extract_nonempty_str_set(receipt, ("commit",))
-    if not ok_r_commits:
+    if not ok_r_commits or len({c.lower() for c in r_commits_raw}) > 1:
         return False, "rework_owner_unconfirmed", "production receipt has invalid commit field", res_owner
-    r_commits = {c.lower() for c in r_commits_raw}
-    if not r_shas and not r_commits:
-        return (
-            False,
-            "rework_owner_unconfirmed",
-            "production receipt must bind an artifact hash (artifact_sha256/artifact_hash/commit)",
-            res_owner,
-        )
-
-    if isinstance(node, dict):
-        ok_n_arts, n_arts = _extract_nonempty_str_set(node, ("artifact",))
-        if not ok_n_arts or len(n_arts) > 1:
-            return False, "rework_owner_unconfirmed", "rework node has invalid artifact field", res_owner
-        if n_arts and receipt_artifact not in n_arts:
+    if r_commits_raw and expected_record.get("commit"):
+        if next(iter({c.lower() for c in r_commits_raw})) != expected_record["commit"]:
             return (
                 False,
                 "rework_owner_unconfirmed",
-                f"production receipt artifact {receipt_artifact!r} does not match node artifact {sorted(n_arts)[0]!r}",
-                res_owner,
-            )
-        ok_n_shas, n_shas_raw = _extract_nonempty_str_set(node, sha_keys)
-        if not ok_n_shas or len({h.lower() for h in n_shas_raw}) > 1:
-            return False, "rework_owner_unconfirmed", "rework node has invalid artifact hash field", res_owner
-        n_shas = {h.lower() for h in n_shas_raw}
-        if n_shas and (not r_shas or r_shas != n_shas):
-            return (
-                False,
-                "rework_owner_unconfirmed",
-                "production receipt artifact hash does not match node artifact hash",
+                "production receipt commit does not match original production record commit",
                 res_owner,
             )
 
     return True, "ok", "ok", res_owner
 
 
-def can_remediate(
+def _verify_remediation_authorization(
+    *,
+    actor: Any,
+    producer: Any = None,
+    previous_assignee: Any = None,
+    node: dict[str, Any] | None = None,
+    original_record: dict[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
+    require_producer: bool = False,
+    require_previous_assignee: bool = False,
+) -> tuple[bool, str, str, str | None, bool]:
+    """Unified remediation authorization check shared by all rework/remediation entry points."""
+    actor_owner, actor_conflict, actor_conflict_msg, _ = _resolve_assignee(actor)
+    if actor_conflict is not None:
+        return False, actor_conflict, actor_conflict_msg, None, False
+    if actor_owner not in PRODUCTION_OWNERS:
+        return (
+            False,
+            "rework_cross_owner_forbidden" if actor_owner is not None else "rework_owner_unconfirmed",
+            f"remediation actor {actor_owner!r} is not an allowed production owner",
+            None,
+            False,
+        )
+
+    reported_prev: str | None = None
+    if require_producer or producer is not None:
+        prod_owner, prod_conflict, prod_conflict_msg, _ = _resolve_assignee(producer)
+        if prod_conflict is not None or prod_owner is None:
+            msg = "rework/retry node cannot proceed because producer is missing or unrecognized"
+            if prod_conflict_msg:
+                msg = f"{msg} ({prod_conflict_msg})"
+            return False, "rework_owner_unconfirmed", msg, prod_owner, False
+        if prod_owner not in PRODUCTION_OWNERS or prod_owner != actor_owner:
+            return (
+                False,
+                "rework_cross_owner_forbidden",
+                f"work produced by {prod_owner!r} cannot be remediated by {actor_owner!r}",
+                prod_owner,
+                True,
+            )
+        reported_prev = prod_owner
+
+    # 1. Require a trusted, confirmed original_producer on the node when node is provided.
+    if isinstance(node, dict) and "original_producer" in node:
+        orig_raw = node.get("original_producer")
+        orig_owner, orig_conflict_code, orig_conflict_msg, _ = _resolve_assignee(orig_raw)
+        if orig_conflict_code is not None or orig_owner is None:
+            msg = (
+                "rework/retry node cannot proceed because original_producer is missing or "
+                "unrecognized; only explicit Gemini-owned work with matching production receipt "
+                "may be remediated by Gemini"
+            )
+            if orig_conflict_msg:
+                msg = f"{msg} ({orig_conflict_msg})"
+            return False, "rework_owner_unconfirmed", msg, orig_owner, False
+        if orig_owner not in PRODUCTION_OWNERS or orig_owner != actor_owner:
+            return (
+                False,
+                "rework_cross_owner_forbidden",
+                (
+                    f"rework/retry node original_producer {orig_owner!r} cannot be remediated by "
+                    f"{actor_owner!r}; fallback_reason is audit-only and does not authorize "
+                    "cross-owner remediation"
+                ),
+                orig_owner,
+                True,
+            )
+        reported_prev = orig_owner
+
+    # 2. Check fallback_history earliest producer if present.
+    if isinstance(node, dict) and isinstance(node.get("fallback_history"), list) and node["fallback_history"]:
+        first_entry = node["fallback_history"][0]
+        if not isinstance(first_entry, dict):
+            return (
+                False,
+                "rework_owner_unconfirmed",
+                "rework/retry node cannot proceed because fallback_history original producer entry is invalid",
+                None,
+                False,
+            )
+        hist_owner, hist_conflict_code, hist_conflict_msg, _ = _resolve_assignee(
+            first_entry.get("from_assignee")
+        )
+        if hist_owner is None and hist_conflict_code is None and isinstance(first_entry.get("from_owner"), str):
+            raw_hist = first_entry["from_owner"].strip().lower()
+            if raw_hist in ROLE_OWNERS:
+                hist_owner = raw_hist
+        if hist_conflict_code is not None or hist_owner is None:
+            msg = (
+                "rework/retry node cannot proceed because fallback_history original producer "
+                "is missing or unrecognized"
+            )
+            if hist_conflict_msg:
+                msg = f"{msg} ({hist_conflict_msg})"
+            return False, "rework_owner_unconfirmed", msg, hist_owner, False
+        if hist_owner not in PRODUCTION_OWNERS or hist_owner != actor_owner:
+            return (
+                False,
+                "rework_cross_owner_forbidden",
+                (
+                    f"rework/retry node fallback_history original producer {hist_owner!r} cannot be "
+                    f"remediated by {actor_owner!r}; fallback_reason is audit-only"
+                ),
+                hist_owner,
+                True,
+            )
+
+    # 3. Verify previous_assignee when required or provided.
+    if require_previous_assignee or previous_assignee is not None:
+        prev_owner, prev_conflict_code, prev_conflict_msg, _ = _resolve_assignee(previous_assignee)
+        if prev_conflict_code is not None or prev_owner is None:
+            msg = (
+                "rework/retry node cannot proceed because the current assignee is missing or "
+                "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
+            )
+            if prev_conflict_msg:
+                msg = f"{msg} ({prev_conflict_msg})"
+            return False, "rework_owner_unconfirmed", msg, prev_owner, False
+        if prev_owner not in PRODUCTION_OWNERS or prev_owner != actor_owner:
+            return (
+                False,
+                "rework_cross_owner_forbidden",
+                (
+                    f"rework/retry node owned by {prev_owner!r} cannot be reassigned to {actor_owner!r}; "
+                    "fallback_reason is audit-only and does not authorize cross-owner remediation"
+                ),
+                prev_owner,
+                True,
+            )
+
+    # 4. Require a verified original production record.
+    ok_rec_src, src_code, src_msg, expected_record = _extract_verified_original_record(
+        node, original_record, actor_owner
+    )
+    if not ok_rec_src or expected_record is None:
+        return (
+            False,
+            src_code,
+            src_msg,
+            reported_prev,
+            src_code == "rework_cross_owner_forbidden",
+        )
+
+    # 5. Require verified rework/production receipt(s) matching the original production record.
+    receipts_to_verify: list[dict[str, Any]] = []
+    if receipt is not None:
+        if not isinstance(receipt, dict) or not receipt:
+            return False, "rework_owner_unconfirmed", "production receipt must be a non-empty dict", reported_prev, False
+        receipts_to_verify.append(receipt)
+    if isinstance(node, dict):
+        if "result" in node and node["result"] is not None:
+            if not isinstance(node["result"], dict) or not node["result"]:
+                return False, "rework_owner_unconfirmed", "node result receipt must be a non-empty dict", reported_prev, False
+            receipts_to_verify.append(node["result"])
+        if "production_receipt" in node and node["production_receipt"] is not None:
+            if not isinstance(node["production_receipt"], dict) or not node["production_receipt"]:
+                return False, "rework_owner_unconfirmed", "node production_receipt must be a non-empty dict", reported_prev, False
+            receipts_to_verify.append(node["production_receipt"])
+
+    if not receipts_to_verify:
+        return (
+            False,
+            "rework_owner_unconfirmed",
+            (
+                "rework/retry node cannot proceed because production evidence/receipt is missing; "
+                "only explicit Gemini-owned work with matching production receipt may be remediated"
+            ),
+            reported_prev,
+            False,
+        )
+
+    for rec in receipts_to_verify:
+        ok_rec, rec_code, rec_msg, rec_owner = _verify_rework_receipt(rec, actor_owner, expected_record)
+        if not ok_rec:
+            return (
+                False,
+                rec_code,
+                rec_msg,
+                rec_owner or reported_prev,
+                rec_code == "rework_cross_owner_forbidden",
+            )
+
+    return True, "ok", "ok", reported_prev or actor_owner, False
+
+
+def can_remediate_role(
     producer: Any,
     actor: Any,
     fallback_reason: str | None = None,
-    *,
-    node: dict[str, Any] | None = None,
-    receipt: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True iff `actor` may remediate a finding on work produced by `producer`.
+    """Pure role-level comparison: True iff both producer and actor resolve to Gemini.
 
-    Only explicit Gemini-owned work with verified node/request/attempt/artifact
-    receipt bindings (when node or receipt context is supplied) may be remediated
-    by Gemini. Unknown/missing producers, non-Gemini producers, mismatched
-    receipts, and fallback reasons never grant remediation permission.
+    Does NOT authorize remediation on its own; use `can_remediate` with a
+    verified original production record and matching receipt for remediation.
     """
     del fallback_reason  # Audit-only parameter; never authorizes remediation.
     actor_owner, actor_conflict, _, _ = _resolve_assignee(actor)
@@ -545,28 +913,36 @@ def can_remediate(
         return False
     if producer_owner is None or producer_owner not in PRODUCTION_OWNERS:
         return False
-    if actor_owner != producer_owner:
-        return False
+    return actor_owner == producer_owner
 
-    if node is not None:
-        orig_raw = node.get("original_producer") if isinstance(node, dict) else None
-        orig_owner, orig_conflict, _, _ = _resolve_assignee(orig_raw)
-        if orig_conflict is not None or orig_owner != producer_owner:
-            return False
-        effective_receipt = receipt
-        if effective_receipt is None and isinstance(node, dict):
-            if isinstance(node.get("result"), dict) and node["result"]:
-                effective_receipt = node["result"]
-            elif isinstance(node.get("production_receipt"), dict) and node["production_receipt"]:
-                effective_receipt = node["production_receipt"]
-        ok, _, _, _ = _verify_rework_receipt(effective_receipt, producer_owner, node=node)
-        return ok
 
-    if receipt is not None:
-        ok, _, _, _ = _verify_rework_receipt(receipt, producer_owner, node=None)
-        return ok
+def can_remediate(
+    producer: Any,
+    actor: Any,
+    fallback_reason: str | None = None,
+    *,
+    node: dict[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
+    original_record: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff `actor` may remediate a finding on work produced by `producer`.
 
-    return True
+    Requires a verified original production record and matching verified receipt
+    (unique node, request/produce ID, production attempt, artifact, and hash).
+    Unknown/missing producers, missing evidence, unverified states, mismatched
+    bindings, and fallback reasons never grant remediation permission.
+    """
+    del fallback_reason  # Audit-only parameter; never authorizes remediation.
+    ok, _, _, _, _ = _verify_remediation_authorization(
+        actor=actor,
+        producer=producer,
+        node=node,
+        original_record=original_record,
+        receipt=receipt,
+        require_producer=True,
+        require_previous_assignee=False,
+    )
+    return ok
 
 
 def validate_transition(
@@ -574,6 +950,9 @@ def validate_transition(
     previous_assignee: Any,
     next_assignee: Any,
     fallback_reason: str | None = None,
+    *,
+    original_record: dict[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate node assignment/reassignment against role & rework ownership rules."""
     kind = str((node or {}).get("kind") or "").strip().lower()
@@ -686,130 +1065,25 @@ def validate_transition(
         owner_changed = bool(prev_owner is not None and prev_owner != next_owner)
         is_rework = status == "rework" or attempt > 1
         if is_rework:
-            def _rework_deny(code: str, message: str, reported_prev: str | None, reassigned_flag: bool) -> dict[str, Any]:
+            ok_rework, rw_code, rw_msg, rw_prev, rw_reassigned = _verify_remediation_authorization(
+                actor=next_assignee,
+                previous_assignee=previous_assignee,
+                node=node,
+                original_record=original_record,
+                receipt=receipt,
+                require_previous_assignee=True,
+            )
+            if not ok_rework:
                 return {
                     "ok": False,
                     "allowed": False,
-                    "code": code,
-                    "message": message,
-                    "reassigned": reassigned_flag,
-                    "previous_owner": reported_prev,
+                    "code": rw_code,
+                    "message": rw_msg,
+                    "reassigned": rw_reassigned,
+                    "previous_owner": rw_prev,
                     "next_owner": next_owner,
                     "fallback_reason": clean_reason,
                 }
-
-            # 1. Require a trusted, confirmed original_producer on the node.
-            orig_raw = node.get("original_producer") if isinstance(node, dict) else None
-            orig_owner, orig_conflict_code, orig_conflict_msg, _ = _resolve_assignee(orig_raw)
-            if orig_conflict_code is not None or orig_owner is None:
-                msg = (
-                    "rework/retry node cannot proceed because original_producer is missing or "
-                    "unrecognized; only explicit Gemini-owned work with matching production receipt "
-                    "may be remediated by Gemini"
-                )
-                if orig_conflict_msg:
-                    msg = f"{msg} ({orig_conflict_msg})"
-                return _rework_deny("rework_owner_unconfirmed", msg, orig_owner, False)
-            if orig_owner not in PRODUCTION_OWNERS or orig_owner != next_owner:
-                return _rework_deny(
-                    "rework_cross_owner_forbidden",
-                    (
-                        f"rework/retry node original_producer {orig_owner!r} cannot be remediated by "
-                        f"{next_owner!r}; fallback_reason is audit-only and does not authorize "
-                        "cross-owner remediation"
-                    ),
-                    orig_owner,
-                    True,
-                )
-
-            # 2. Check fallback_history earliest producer if present.
-            if isinstance(node, dict) and isinstance(node.get("fallback_history"), list) and node["fallback_history"]:
-                first_entry = node["fallback_history"][0]
-                if not isinstance(first_entry, dict):
-                    return _rework_deny(
-                        "rework_owner_unconfirmed",
-                        "rework/retry node cannot proceed because fallback_history original producer entry is invalid",
-                        None,
-                        False,
-                    )
-                hist_owner, hist_conflict_code, hist_conflict_msg, _ = _resolve_assignee(
-                    first_entry.get("from_assignee")
-                )
-                if hist_owner is None and hist_conflict_code is None and isinstance(first_entry.get("from_owner"), str):
-                    raw_hist = first_entry["from_owner"].strip().lower()
-                    if raw_hist in ROLE_OWNERS:
-                        hist_owner = raw_hist
-                if hist_conflict_code is not None or hist_owner is None:
-                    msg = (
-                        "rework/retry node cannot proceed because fallback_history original producer "
-                        "is missing or unrecognized"
-                    )
-                    if hist_conflict_msg:
-                        msg = f"{msg} ({hist_conflict_msg})"
-                    return _rework_deny("rework_owner_unconfirmed", msg, hist_owner, False)
-                if hist_owner not in PRODUCTION_OWNERS or hist_owner != next_owner:
-                    return _rework_deny(
-                        "rework_cross_owner_forbidden",
-                        (
-                            f"rework/retry node fallback_history original producer {hist_owner!r} cannot be "
-                            f"remediated by {next_owner!r}; fallback_reason is audit-only"
-                        ),
-                        hist_owner,
-                        True,
-                    )
-
-            # 3. Verify previous_assignee (current assignment) is confirmed and consistent.
-            if prev_conflict_code is not None or prev_owner is None:
-                msg = (
-                    "rework/retry node cannot proceed because the current assignee is missing or "
-                    "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
-                )
-                if prev_conflict_msg:
-                    msg = f"{msg} ({prev_conflict_msg})"
-                return _rework_deny("rework_owner_unconfirmed", msg, prev_owner, False)
-            if prev_owner not in PRODUCTION_OWNERS or prev_owner != next_owner:
-                return _rework_deny(
-                    "rework_cross_owner_forbidden",
-                    (
-                        f"rework/retry node owned by {prev_owner!r} cannot be reassigned to {next_owner!r}; "
-                        "fallback_reason is audit-only and does not authorize cross-owner remediation"
-                    ),
-                    prev_owner,
-                    True,
-                )
-
-            # 4. Require a verified production evidence/receipt bound to node, request, attempt, and artifact.
-            receipts_to_verify: list[dict[str, Any]] = []
-            if isinstance(node, dict):
-                if isinstance(node.get("result"), dict) and node["result"]:
-                    receipts_to_verify.append(node["result"])
-                if isinstance(node.get("production_receipt"), dict) and node["production_receipt"]:
-                    receipts_to_verify.append(node["production_receipt"])
-            if not receipts_to_verify:
-                ok_rec, rec_code, rec_msg, rec_owner = _verify_rework_receipt(None, next_owner, node=node)
-                return _rework_deny(rec_code, rec_msg, rec_owner or orig_owner, False)
-
-            for rec in receipts_to_verify:
-                ok_rec, rec_code, rec_msg, rec_owner = _verify_rework_receipt(rec, next_owner, node=node)
-                if not ok_rec:
-                    return _rework_deny(
-                        rec_code,
-                        rec_msg,
-                        rec_owner or orig_owner,
-                        rec_code == "rework_cross_owner_forbidden",
-                    )
-
-            if len(receipts_to_verify) == 2:
-                r1, r2 = receipts_to_verify
-                for k in ("node_id", "request_id", "produce_id", "produce_request_id", "attempt", "artifact", "artifact_sha256", "artifact_hash"):
-                    v1, v2 = r1.get(k), r2.get(k)
-                    if v1 not in (None, "") and v2 not in (None, "") and v1 != v2:
-                        return _rework_deny(
-                            "rework_owner_unconfirmed",
-                            f"rework/retry node result and production_receipt disagree on {k!r}",
-                            orig_owner,
-                            False,
-                        )
 
         return {
             "ok": True,
@@ -923,26 +1197,68 @@ def _run_self_tests() -> None:
             self.assertEqual(normalize_owner("deepseek-v4.1-flash"), "deepseek")
 
         def test_remediation_requires_explicit_gemini_producer_and_ignores_fallback(self) -> None:
-            self.assertTrue(can_remediate("gemini", "gemini"))
-            self.assertTrue(can_remediate("gemini:auto", {"lane": "gemini", "model": "gemini-4-hydrogen-medium"}))
-            self.assertTrue(can_remediate("gemini", "gemini", "unavailable"))
+            # Pure role-level comparison is separated into can_remediate_role.
+            self.assertTrue(can_remediate_role("gemini", "gemini"))
+            self.assertTrue(can_remediate_role("gemini:auto", {"lane": "gemini", "model": "gemini-4-hydrogen-medium"}))
+            self.assertTrue(can_remediate_role("gemini", "gemini", "unavailable"))
+
+            # Full remediation authorization (can_remediate) must never pass on owner-only or receipt-only calls.
+            self.assertFalse(can_remediate("gemini", "gemini"))
+            self.assertFalse(can_remediate("gemini:auto", {"lane": "gemini", "model": "gemini-4-hydrogen-medium"}))
+            self.assertFalse(can_remediate("gemini", "gemini", "unavailable"))
+
+            verified_record = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-006",
+                "production_attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "a" * 64,
+                "producer": "gemini",
+                "verified": True,
+            }
+            valid_receipt = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-006",
+                "attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "a" * 64,
+                "child_model": "gemini-4-hydrogen-medium",
+                "verified": "child",
+            }
+            # Receipt without original production record/node must be denied.
+            self.assertFalse(can_remediate("gemini", "gemini", receipt=valid_receipt))
+            # Both verified original_record and matching receipt -> allowed.
+            self.assertTrue(can_remediate("gemini", "gemini", original_record=verified_record, receipt=valid_receipt))
+            self.assertTrue(can_remediate("gemini", "gemini", "unavailable", original_record=verified_record, receipt=valid_receipt))
 
             for unknown_producer in (None, "", "unknown", {"lane": "http", "model": "gemini-4-hydrogen-medium"}):
                 for reason in (None, *FALLBACK_REASONS):
-                    self.assertFalse(can_remediate(unknown_producer, "gemini", reason))
+                    self.assertFalse(can_remediate_role(unknown_producer, "gemini", reason))
+                    self.assertFalse(can_remediate(unknown_producer, "gemini", reason, original_record=verified_record, receipt=valid_receipt))
 
             for non_gemini_producer in ("deepseek", "dsh:auto", "gpt", "codex:gpt-6.2-sol"):
                 for reason in (None, *FALLBACK_REASONS):
-                    self.assertFalse(can_remediate(non_gemini_producer, "gemini", reason))
+                    self.assertFalse(can_remediate_role(non_gemini_producer, "gemini", reason))
+                    self.assertFalse(can_remediate(non_gemini_producer, "gemini", reason, original_record=verified_record, receipt=valid_receipt))
 
             for bad_actor in ("deepseek", "dsh", "gpt", "codex:gpt-6.2-sol", "unknown", None):
                 for reason in (None, *FALLBACK_REASONS):
-                    self.assertFalse(can_remediate("gemini", bad_actor, reason))
+                    self.assertFalse(can_remediate_role("gemini", bad_actor, reason))
+                    self.assertFalse(can_remediate("gemini", bad_actor, reason, original_record=verified_record, receipt=valid_receipt))
 
         def test_rework_transition_blocks_unknown_or_cross_owner_even_with_fallback(self) -> None:
             gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
             deepseek = {"lane": "dsh", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
             gpt = {"lane": "codex", "provider": "openai", "model": "gpt-6.2-sol"}
+            verified_record = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-001",
+                "production_attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "a" * 64,
+                "original_producer": gemini,
+                "verified": True,
+            }
             valid_receipt = {
                 "node_id": "w1",
                 "request_id": "R20261228-WP1a-001",
@@ -958,6 +1274,7 @@ def _run_self_tests() -> None:
                 "status": "rework",
                 "attempt": 2,
                 "original_producer": gemini,
+                "original_production_record": verified_record,
                 "result": valid_receipt,
             }
 
@@ -1040,6 +1357,15 @@ def _run_self_tests() -> None:
                     self.assertEqual(res["code"], "rework_owner_unconfirmed")
                     self.assertEqual(res["fallback_reason"], reason)
 
+            verified_record = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-001",
+                "production_attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "b" * 64,
+                "original_producer": gemini,
+                "verified": True,
+            }
             valid_receipt = {
                 "node_id": "w1",
                 "request_id": "R20261228-WP1a-001",
@@ -1049,29 +1375,35 @@ def _run_self_tests() -> None:
                 "child_model": "gemini-4-hydrogen-medium",
                 "verified": "child",
             }
-            # Explicit Gemini original_producer matching current assignee & bound receipt is allowed.
+            # Explicit Gemini original_producer matching current assignee, verified original record & bound receipt is allowed.
             ok_node = {
                 "id": "w1",
                 "kind": "work",
                 "status": "rework",
                 "attempt": 2,
                 "original_producer": gemini,
+                "original_production_record": verified_record,
                 "result": valid_receipt,
             }
             self.assertTrue(validate_transition(ok_node, gemini, gemini)["ok"])
             self.assertTrue(can_remediate(gemini, gemini, node=ok_node))
 
-            # Missing original_producer key, missing/unrecognized receipt, or incomplete receipt bindings must block.
+            # Missing original_producer key, missing/unrecognized receipt, or incomplete original record/receipt bindings must block.
             missing_evidence_nodes = [
                 {"id": "w1", "kind": "work", "status": "rework", "attempt": 2},
                 {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "result": valid_receipt},
                 {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini},
                 {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": None},
                 {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {}},
-                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": "gemini-4-hydrogen-medium"}},
-                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": ""}},
-                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": "unknown-model-v1"}},
-                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": "gemini:deepseek-v4.1-flash"}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": valid_receipt},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": None, "result": valid_receipt},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": {}, "result": valid_receipt},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": {k: v for k, v in verified_record.items() if k != "verified"}, "result": valid_receipt},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": {**verified_record, "verified": "pending"}, "result": valid_receipt},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": verified_record, "result": {"child_model": "gemini-4-hydrogen-medium"}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": verified_record, "result": {"child_model": ""}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": verified_record, "result": {"child_model": "unknown-model-v1"}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "original_production_record": verified_record, "result": {"child_model": "gemini:deepseek-v4.1-flash"}},
             ]
             for missing_node in missing_evidence_nodes:
                 for reason in (None, *FALLBACK_REASONS):
@@ -1103,6 +1435,7 @@ def _run_self_tests() -> None:
                 "status": "rework",
                 "attempt": 2,
                 "original_producer": gemini,
+                "original_production_record": verified_record,
                 "result": {**valid_receipt, "child_model": "deepseek-v4.1-flash"},
             }
             res2 = validate_transition(bad_res_node, gemini, gemini)
@@ -1111,9 +1444,18 @@ def _run_self_tests() -> None:
 
         def test_rework_receipt_rejects_identity_conflicts_and_binding_mismatches(self) -> None:
             gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
+            base_record = {
+                "node_id": "w1",
+                "request_id": "R20261228-WP1a-006",
+                "production_attempt": 1,
+                "artifact": "scripts/role_policy.py",
+                "artifact_sha256": "c" * 64,
+                "original_producer": gemini,
+                "verified": True,
+            }
             base_receipt = {
                 "node_id": "w1",
-                "request_id": "R20261228-WP1a-005",
+                "request_id": "R20261228-WP1a-006",
                 "attempt": 1,
                 "artifact": "scripts/role_policy.py",
                 "artifact_sha256": "c" * 64,
@@ -1125,10 +1467,8 @@ def _run_self_tests() -> None:
                 "kind": "work",
                 "status": "rework",
                 "attempt": 2,
-                "request_id": "R20261228-WP1a-005",
-                "artifact": "scripts/role_policy.py",
-                "artifact_sha256": "c" * 64,
                 "original_producer": gemini,
+                "original_production_record": base_record,
                 "production_receipt": base_receipt,
             }
             self.assertTrue(validate_transition(base_node, gemini, gemini)["ok"])
@@ -1147,19 +1487,26 @@ def _run_self_tests() -> None:
                 {k: v for k, v in base_receipt.items() if k != "request_id"},
                 {**base_receipt, "request_id": "R20261228-OTHER"},
                 {**base_receipt, "produce_id": "R20261228-OTHER"},
-                # Expired / invalid attempt (node attempt=2 allows 1 or 2; attempt=3 on node rejects 1)
+                # Unique attempt must match original production attempt (1); 2 or 3 or missing/invalid must fail
                 {k: v for k, v in base_receipt.items() if k != "attempt"},
                 {**base_receipt, "attempt": 0},
                 {**base_receipt, "attempt": True},
+                {**base_receipt, "attempt": 2},
                 {**base_receipt, "attempt": 3},
+                {**base_receipt, "production_attempt": 2},
                 # Missing/mismatched/invalid artifact or hash
                 {k: v for k, v in base_receipt.items() if k != "artifact"},
                 {**base_receipt, "artifact": "scripts/other.py"},
                 {k: v for k, v in base_receipt.items() if k != "artifact_sha256"},
                 {**base_receipt, "artifact_sha256": "d" * 64},
                 {**base_receipt, "artifact_sha256": "not-hex"},
-                # Unverified receipt
+                # Missing, False, or non-verified status
+                {k: v for k, v in base_receipt.items() if k != "verified"},
                 {**base_receipt, "verified": False},
+                {**base_receipt, "verified": None},
+                {**base_receipt, "verified": 0},
+                {**base_receipt, "verified": "pending"},
+                {**base_receipt, "verified": "unverified"},
             ]
             for bad_rec in bad_receipts:
                 node = {**base_node, "production_receipt": bad_rec}
@@ -1170,10 +1517,26 @@ def _run_self_tests() -> None:
                     self.assertEqual(res["fallback_reason"], reason)
                     self.assertFalse(can_remediate(gemini, gemini, reason, node=node))
 
-            # Expired attempt (receipt attempt=1 when node attempt=3) must block
-            expired_node = {**base_node, "attempt": 3}
-            self.assertFalse(validate_transition(expired_node, gemini, gemini)["ok"])
-            self.assertFalse(can_remediate(gemini, gemini, node=expired_node))
+            bad_records = [
+                # Missing or non-verified status on original production record
+                {k: v for k, v in base_record.items() if k != "verified"},
+                {**base_record, "verified": False},
+                {**base_record, "verified": "pending"},
+                # Missing required bindings on original production record
+                {k: v for k, v in base_record.items() if k != "node_id"},
+                {k: v for k, v in base_record.items() if k != "request_id"},
+                {k: v for k, v in base_record.items() if k != "production_attempt"},
+                {k: v for k, v in base_record.items() if k != "artifact"},
+                {k: v for k, v in base_record.items() if k != "artifact_sha256"},
+                # Conflicting attempt on original production record
+                {**base_record, "attempt": 2},
+            ]
+            for bad_orig in bad_records:
+                node = {**base_node, "original_production_record": bad_orig}
+                res = validate_transition(node, gemini, gemini)
+                self.assertFalse(res["ok"], f"expected block for original_record={bad_orig!r}")
+                self.assertEqual(res["code"], "rework_owner_unconfirmed")
+                self.assertFalse(can_remediate(gemini, gemini, node=node))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RolePolicySelfTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
