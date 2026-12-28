@@ -68,14 +68,14 @@ DEFAULT_CONFIG = {
     },
     "model_profiles": {
         "deepseek": {
-            "role": "executive_supervisor+secondary_production_engineer",
+            "role": "execution_supervisor",
             "main_role": "execution_supervisor",
-            "secondary_role": "specialist_development_and_integration_engineer",
+            "secondary_role": None,
             "model": "deepseek-v4.1-flash",
             "host_alias": "deepseek-flash",
             "effort": "Thinking",
             "complex": "raise host reasoning depth by task",
-            "production_share": 0.30,
+            "production_share": 0.0,
         },
         "gemini": {
             "role": "primary_production_engineer+technical_research_and_solution_design_engineer",
@@ -84,7 +84,7 @@ DEFAULT_CONFIG = {
             "default": "gemini:auto",
             "effort": "medium",
             "complex": "gemini-4-carbon-high",
-            "production_share": 0.70,
+            "production_share": 1.0,
         },
         "gpt": {
             "role": "independent_supervisor+strategic_advisor",
@@ -118,8 +118,8 @@ ROLE_LANES = {
     "plan": ("dsh",),
     "plan-review": ("codex",),
     "review": ("codex",),
-    "produce": ("gemini", "dsh"),
-    "vision": ("gemini", "dsh"),
+    "produce": ("gemini",),
+    "vision": ("gemini",),
 }
 PROTECTED_FAMILIES = ("openai", "deepseek", "google")
 
