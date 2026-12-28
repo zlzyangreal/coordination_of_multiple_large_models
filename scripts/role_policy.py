@@ -409,66 +409,70 @@ def validate_transition(
                     "fallback_reason": clean_reason,
                 }
 
-            # 1. Verify trusted original_producer record if present on the node.
-            orig_owner: str | None = None
-            if isinstance(node, dict) and "original_producer" in node:
-                orig_owner, orig_conflict_code, orig_conflict_msg, _ = _resolve_assignee(
-                    node.get("original_producer")
+            # 1. Require a trusted, confirmed original_producer on the node.
+            orig_raw = node.get("original_producer") if isinstance(node, dict) else None
+            orig_owner, orig_conflict_code, orig_conflict_msg, _ = _resolve_assignee(orig_raw)
+            if orig_conflict_code is not None or orig_owner is None:
+                msg = (
+                    "rework/retry node cannot proceed because original_producer is missing or "
+                    "unrecognized; only explicit Gemini-owned work with matching production receipt "
+                    "may be remediated by Gemini"
                 )
-                if orig_conflict_code is not None or orig_owner is None:
-                    msg = (
-                        "rework/retry node cannot proceed because original_producer is missing or "
-                        "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
-                    )
-                    if orig_conflict_msg:
-                        msg = f"{msg} ({orig_conflict_msg})"
-                    return _rework_deny("rework_owner_unconfirmed", msg, orig_owner, False)
-                if orig_owner not in PRODUCTION_OWNERS or orig_owner != next_owner:
-                    return _rework_deny(
-                        "rework_cross_owner_forbidden",
-                        (
-                            f"rework/retry node original_producer {orig_owner!r} cannot be remediated by "
-                            f"{next_owner!r}; fallback_reason is audit-only and does not authorize "
-                            "cross-owner remediation"
-                        ),
-                        orig_owner,
-                        True,
-                    )
+                if orig_conflict_msg:
+                    msg = f"{msg} ({orig_conflict_msg})"
+                return _rework_deny("rework_owner_unconfirmed", msg, orig_owner, False)
+            if orig_owner not in PRODUCTION_OWNERS or orig_owner != next_owner:
+                return _rework_deny(
+                    "rework_cross_owner_forbidden",
+                    (
+                        f"rework/retry node original_producer {orig_owner!r} cannot be remediated by "
+                        f"{next_owner!r}; fallback_reason is audit-only and does not authorize "
+                        "cross-owner remediation"
+                    ),
+                    orig_owner,
+                    True,
+                )
 
             # 2. Check fallback_history earliest producer if present.
             if isinstance(node, dict) and isinstance(node.get("fallback_history"), list) and node["fallback_history"]:
                 first_entry = node["fallback_history"][0]
-                if isinstance(first_entry, dict):
-                    hist_owner, hist_conflict_code, hist_conflict_msg, _ = _resolve_assignee(
-                        first_entry.get("from_assignee")
+                if not isinstance(first_entry, dict):
+                    return _rework_deny(
+                        "rework_owner_unconfirmed",
+                        "rework/retry node cannot proceed because fallback_history original producer entry is invalid",
+                        None,
+                        False,
                     )
-                    if hist_owner is None and isinstance(first_entry.get("from_owner"), str):
-                        raw_hist = first_entry["from_owner"].strip().lower()
-                        if raw_hist in ROLE_OWNERS:
-                            hist_owner = raw_hist
-                    if hist_conflict_code is not None or hist_owner is None:
-                        msg = (
-                            "rework/retry node cannot proceed because fallback_history original producer "
-                            "is missing or unrecognized"
-                        )
-                        if hist_conflict_msg:
-                            msg = f"{msg} ({hist_conflict_msg})"
-                        return _rework_deny("rework_owner_unconfirmed", msg, hist_owner, False)
-                    if hist_owner not in PRODUCTION_OWNERS or hist_owner != next_owner:
-                        return _rework_deny(
-                            "rework_cross_owner_forbidden",
-                            (
-                                f"rework/retry node fallback_history original producer {hist_owner!r} cannot be "
-                                f"remediated by {next_owner!r}; fallback_reason is audit-only"
-                            ),
-                            hist_owner,
-                            True,
-                        )
+                hist_owner, hist_conflict_code, hist_conflict_msg, _ = _resolve_assignee(
+                    first_entry.get("from_assignee")
+                )
+                if hist_owner is None and hist_conflict_code is None and isinstance(first_entry.get("from_owner"), str):
+                    raw_hist = first_entry["from_owner"].strip().lower()
+                    if raw_hist in ROLE_OWNERS:
+                        hist_owner = raw_hist
+                if hist_conflict_code is not None or hist_owner is None:
+                    msg = (
+                        "rework/retry node cannot proceed because fallback_history original producer "
+                        "is missing or unrecognized"
+                    )
+                    if hist_conflict_msg:
+                        msg = f"{msg} ({hist_conflict_msg})"
+                    return _rework_deny("rework_owner_unconfirmed", msg, hist_owner, False)
+                if hist_owner not in PRODUCTION_OWNERS or hist_owner != next_owner:
+                    return _rework_deny(
+                        "rework_cross_owner_forbidden",
+                        (
+                            f"rework/retry node fallback_history original producer {hist_owner!r} cannot be "
+                            f"remediated by {next_owner!r}; fallback_reason is audit-only"
+                        ),
+                        hist_owner,
+                        True,
+                    )
 
-            # 3. Verify previous_assignee (current production evidence/assignee) is confirmed and consistent.
+            # 3. Verify previous_assignee (current assignment) is confirmed and consistent.
             if prev_conflict_code is not None or prev_owner is None:
                 msg = (
-                    "rework/retry node cannot proceed because the original producer is missing or "
+                    "rework/retry node cannot proceed because the current assignee is missing or "
                     "unrecognized; only explicit Gemini-owned work may be remediated by Gemini"
                 )
                 if prev_conflict_msg:
@@ -485,28 +489,45 @@ def validate_transition(
                     True,
                 )
 
-            # 4. Verify production result receipt model (if recorded) matches the remediating owner.
-            if isinstance(node, dict) and isinstance(node.get("result"), dict):
-                child_model = node["result"].get("child_model")
-                if isinstance(child_model, str) and child_model.strip():
-                    res_owner, res_conflict_code, res_conflict_msg, _ = _resolve_assignee(child_model)
-                    if res_conflict_code is not None:
-                        return _rework_deny(
-                            "rework_owner_unconfirmed",
-                            f"rework/retry node result child_model is conflicting ({res_conflict_msg})",
-                            res_owner,
-                            False,
-                        )
-                    if res_owner is not None and (res_owner not in PRODUCTION_OWNERS or res_owner != next_owner):
-                        return _rework_deny(
-                            "rework_cross_owner_forbidden",
-                            (
-                                f"rework/retry node result produced by {res_owner!r} cannot be remediated by "
-                                f"{next_owner!r}"
-                            ),
-                            res_owner,
-                            True,
-                        )
+            # 4. Require a verified production evidence/receipt matching original_producer and next_owner.
+            receipt = None
+            if isinstance(node, dict):
+                if isinstance(node.get("result"), dict):
+                    receipt = node["result"]
+                elif isinstance(node.get("production_receipt"), dict):
+                    receipt = node["production_receipt"]
+            if not receipt:
+                return _rework_deny(
+                    "rework_owner_unconfirmed",
+                    (
+                        "rework/retry node cannot proceed because production evidence/receipt is missing; "
+                        "only explicit Gemini-owned work with matching production receipt may be remediated"
+                    ),
+                    orig_owner,
+                    False,
+                )
+            receipt_identity = (
+                receipt.get("child_model")
+                or receipt.get("producer")
+                or receipt.get("assignee")
+                or receipt.get("owner")
+            )
+            res_owner, res_conflict_code, res_conflict_msg, _ = _resolve_assignee(receipt_identity)
+            if res_conflict_code is not None or res_owner is None:
+                msg = "rework/retry node production receipt producer is missing or unrecognized"
+                if res_conflict_msg:
+                    msg = f"{msg} ({res_conflict_msg})"
+                return _rework_deny("rework_owner_unconfirmed", msg, res_owner, False)
+            if res_owner not in PRODUCTION_OWNERS or res_owner != next_owner or res_owner != orig_owner:
+                return _rework_deny(
+                    "rework_cross_owner_forbidden",
+                    (
+                        f"rework/retry node production receipt produced by {res_owner!r} cannot be remediated by "
+                        f"{next_owner!r}"
+                    ),
+                    res_owner,
+                    True,
+                )
 
         return {
             "ok": True,
@@ -637,10 +658,17 @@ def _run_self_tests() -> None:
                     self.assertFalse(can_remediate("gemini", bad_actor, reason))
 
         def test_rework_transition_blocks_unknown_or_cross_owner_even_with_fallback(self) -> None:
-            rework_node = {"id": "w1", "kind": "work", "status": "rework", "attempt": 2}
             gemini = {"lane": "gemini", "provider": "google", "model": "gemini-4-hydrogen-medium"}
             deepseek = {"lane": "dsh", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
             gpt = {"lane": "codex", "provider": "openai", "model": "gpt-6.2-sol"}
+            rework_node = {
+                "id": "w1",
+                "kind": "work",
+                "status": "rework",
+                "attempt": 2,
+                "original_producer": gemini,
+                "result": {"child_model": "gemini-4-hydrogen-medium"},
+            }
 
             self.assertTrue(validate_transition(rework_node, gemini, gemini)["ok"])
 
@@ -731,12 +759,32 @@ def _run_self_tests() -> None:
             }
             self.assertTrue(validate_transition(ok_node, gemini, gemini)["ok"])
 
+            # Missing original_producer key OR missing/unrecognized production receipt must block.
+            missing_evidence_nodes = [
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "result": {"child_model": "gemini-4-hydrogen-medium"}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": None},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": ""}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": "unknown-model-v1"}},
+                {"id": "w1", "kind": "work", "status": "rework", "attempt": 2, "original_producer": gemini, "result": {"child_model": "gemini:deepseek-v4.1-flash"}},
+            ]
+            for missing_node in missing_evidence_nodes:
+                for reason in (None, *FALLBACK_REASONS):
+                    res = validate_transition(missing_node, gemini, gemini, fallback_reason=reason)
+                    self.assertFalse(res["ok"], f"expected block for {missing_node!r}")
+                    self.assertEqual(res["code"], "rework_owner_unconfirmed")
+                    self.assertEqual(res["fallback_reason"], reason)
+
             # Fallback history from non-Gemini producer blocks even without original_producer key.
             hist_node = {
                 "id": "w1",
                 "kind": "work",
                 "status": "rework",
                 "attempt": 2,
+                "original_producer": gemini,
+                "result": {"child_model": "gemini-4-hydrogen-medium"},
                 "fallback_history": [{"from_assignee": deepseek, "from_owner": "deepseek"}],
             }
             res = validate_transition(hist_node, gemini, gemini, fallback_reason="unavailable")
