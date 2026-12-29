@@ -1,5 +1,7 @@
 # 多模型协调插件 v3.4.1 热补丁候选设计文档
 
+> **[历史归档说明]**：本文档为**历史 v3.4.1 设计，已被 v3.4.2 取代**（现行设计请参见 [`docs/hotpatch-v342-design.md`](./hotpatch-v342-design.md)）。以下正文完整保留历史设计原貌，仅供审计与溯源参考。
+
 > **Work Package**: WP0（技术研究与候选方案设计）  
 > **Target Workspace**: `D:\deepseek_workspace\coordination_of_multiple_large_models-candidate-v35`（`iteration/v3.4.1`，基于 `v3.4.0`）  
 > **Author Role**: Gemini（主生产工程师 + 技术研究与方案设计工程师，`gemini-4-hydrogen-medium`）  
