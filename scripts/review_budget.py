@@ -75,6 +75,7 @@ def _authority_guard(project, op, **kwargs):
 
 
 def _prior(project, milestone, request_id=None):
+    iter_ctx = _current_iteration_context(project)
     attempts = []
     for attempt in common.all_attempts(project):
         if attempt.get("role") not in REVIEW:
@@ -82,6 +83,9 @@ def _prior(project, milestone, request_id=None):
         if attempt.get("milestone") != milestone:
             continue
         if request_id and attempt.get("request_id") == request_id:
+            continue
+        in_scope, _reason = _is_current_iteration_attempt(attempt, project, iter_ctx)
+        if not in_scope:
             continue
         attempts.append(attempt)
     return attempts
@@ -381,10 +385,20 @@ def _is_current_iteration_attempt(attempt, project, iter_ctx):
     if iteration_id and attempt_iter_id and str(attempt_iter_id) != str(iteration_id):
         return False, f"iteration_id {attempt_iter_id!r} != {iteration_id!r}"
     if target_root:
+        iter_target = (iter_obj.get("target") or {}).get("root") if isinstance(iter_obj.get("target"), dict) else None
+        if iter_target and common.norm_path(iter_target) != common.norm_path(target_root):
+            return False, f"iteration target {iter_target!r} != {target_root!r}"
         if attempt.get("role") == "produce":
             art = attempt.get("produce_artifact") or attempt.get("artifact")
             if art and os.path.isabs(str(art)) and not _path_in_root(art, target_root):
                 return False, f"produce_artifact outside target root {target_root}"
+        elif attempt.get("role") in REVIEW:
+            art = attempt.get("artifact")
+            if art and os.path.isabs(str(art)):
+                if (not _path_in_root(art, target_root)
+                        and not _path_in_root(art, project)
+                        and not (stable_root and _path_in_root(art, stable_root))):
+                    return False, f"review artifact outside current iteration roots ({art})"
         for key_val in (attempt.get("workspace"), raw.get("cwd"), raw.get("project")):
             if isinstance(key_val, str) and os.path.isabs(key_val):
                 if (not _path_in_root(key_val, target_root)
@@ -396,6 +410,32 @@ def _is_current_iteration_attempt(attempt, project, iter_ctx):
         if ts and str(ts) < str(iter_started_at):
             return False, f"timestamp {ts} predates iteration {iter_started_at}"
     return True, None
+
+
+def _resolve_iter_path(path, project, iter_ctx):
+    if not path:
+        return None
+    if os.path.isabs(path):
+        return path
+    _iter_id, target_root, _started, stable_root = iter_ctx
+    for root in (target_root, project, stable_root):
+        if root:
+            candidate = os.path.join(root, path)
+            if os.path.isfile(candidate):
+                return candidate
+    return os.path.join(target_root or project, path)
+
+
+def _is_current_iteration_event(event, iter_ctx):
+    iteration_id, _target_root, iter_started_at, _stable_root = iter_ctx
+    ev_iter = event.get("iteration_id")
+    if iteration_id and ev_iter and str(ev_iter) != str(iteration_id):
+        return False
+    if iter_started_at and not ev_iter:
+        ts = event.get("at")
+        if ts and str(ts) < str(iter_started_at):
+            return False
+    return True
 
 
 def _latest_adoption_event(events, request_id):
@@ -537,9 +577,15 @@ def _select_current_produce(produce_items, events, frozen_wp0_id=None):
 
     selected = list(no_wp)
     superseded_audit = []
+    unreplaced_superseded = []
     for wp, items in by_wp.items():
+        items_sorted = sorted(
+            items,
+            key=lambda it: (str(it.get("finished_at") or it.get("started_at") or ""),
+                            str(it.get("request_id") or "")),
+        )
         if wp == "WP0" and frozen_wp0_id is not None:
-            for item in items:
+            for item in items_sorted:
                 if item.get("request_id") != frozen_wp0_id:
                     superseded_audit.append({
                         "request_id": item.get("request_id"),
@@ -547,27 +593,42 @@ def _select_current_produce(produce_items, events, frozen_wp0_id=None):
                         "superseded_by": frozen_wp0_id,
                     })
             continue
-        if len(items) == 1:
-            selected.append(items[0])
-            continue
-        candidates = [it for it in items if it.get("request_id") not in explicitly_superseded]
+        candidates = [it for it in items_sorted
+                      if it.get("request_id") not in explicitly_superseded]
         if not candidates:
-            candidates = [items[-1]]
+            for item in items_sorted:
+                req_id = item.get("request_id")
+                superseded_audit.append({
+                    "request_id": req_id,
+                    "work_package": wp,
+                    "superseded_by": explicitly_superseded.get(req_id),
+                })
+                unreplaced_superseded.append((wp, req_id, explicitly_superseded.get(req_id)))
+            continue
+        if len(candidates) == 1 and len(items_sorted) == 1:
+            selected.append(candidates[0])
+            continue
+        latest = candidates[-1]
+        latest_adopt = adopt_index.get(latest.get("request_id"), (-1, None))
         adopted = [it for it in candidates
                    if adopt_index.get(it.get("request_id"), (-1, None))[1] == "adopted"]
-        if adopted:
-            winner = max(adopted, key=lambda it: adopt_index.get(it.get("request_id"), (-1, None))[0])
+        if latest_adopt[1] == "adopted":
+            winner = latest
+        elif adopted:
+            best_adopted = max(adopted, key=lambda it: adopt_index.get(it.get("request_id"), (-1, None))[0])
+            best_idx = adopt_index[best_adopted.get("request_id")][0]
+            winner = best_adopted if best_idx > latest_adopt[0] and latest_adopt[0] >= 0 else latest
         else:
-            winner = candidates[-1]
+            winner = latest
         selected.append(winner)
-        for item in items:
+        for item in items_sorted:
             if item.get("request_id") != winner.get("request_id"):
                 superseded_audit.append({
                     "request_id": item.get("request_id"),
                     "work_package": wp,
-                    "superseded_by": winner.get("request_id"),
+                    "superseded_by": explicitly_superseded.get(item.get("request_id")) or winner.get("request_id"),
                 })
-    return selected, superseded_audit
+    return selected, superseded_audit, unreplaced_superseded
 
 
 def _tier(project, explicit=None, attempts=None):
@@ -687,15 +748,22 @@ def deliver(project, tier=None):
     frozen_wp0_ok = False
     if wp0_spec is not None:
         frozen_wp0_id = wp0_spec.get("frozen_wp0_request_id") or ""
-        problems.extend(wp0_spec.get("problems") or [])
+        wp0_problems = list(wp0_spec.get("problems") or [])
         if wp0_spec.get("design_sha256"):
-            design_path = wp0_spec.get("design_path") or os.path.join(project, "docs", "hotpatch-v342-design.md")
-            if not os.path.isfile(design_path) or common.sha256_file(design_path) != wp0_spec["design_sha256"]:
-                problems.append("frozen WP0 design_sha256 does not match design document on disk")
+            design_path = _resolve_iter_path(
+                wp0_spec.get("design_path") or os.path.join("docs", "hotpatch-v342-design.md"),
+                project, iter_ctx,
+            )
+            if not design_path or not os.path.isfile(design_path) or common.sha256_file(design_path) != wp0_spec["design_sha256"]:
+                wp0_problems.append("frozen WP0 design_sha256 does not match design document on disk")
         if wp0_spec.get("plan_sha256"):
-            plan_path = wp0_spec.get("plan_path") or os.path.join(project, common.PLAN_DIR, "plan.md")
-            if not os.path.isfile(plan_path) or common.sha256_file(plan_path) != wp0_spec["plan_sha256"]:
-                problems.append("frozen WP0 plan_sha256 does not match plan.md on disk")
+            plan_path = _resolve_iter_path(
+                wp0_spec.get("plan_path") or os.path.join(common.PLAN_DIR, "plan.md"),
+                project, iter_ctx,
+            )
+            if not plan_path or not os.path.isfile(plan_path) or common.sha256_file(plan_path) != wp0_spec["plan_sha256"]:
+                wp0_problems.append("frozen WP0 plan_sha256 does not match plan.md on disk")
+        problems.extend(wp0_problems)
         if frozen_wp0_id:
             wp0_item = next(
                 (it for it in current_attempts
@@ -710,11 +778,12 @@ def deliver(project, tier=None):
                 problems.append(f"frozen WP0 request {frozen_wp0_id} has wrong work_package {wp0_item.get('work_package')!r}")
             else:
                 art = wp0_item.get("produce_artifact")
+                expected_art = _resolve_iter_path(wp0_spec.get("produce_artifact"), project, iter_ctx)
                 if not art or not os.path.isfile(art):
                     problems.append(f"{frozen_wp0_id}: frozen WP0 artifact is missing ({art})")
-                elif wp0_spec.get("produce_artifact") and (
+                elif expected_art and (
                     os.path.normcase(os.path.realpath(art))
-                    != os.path.normcase(os.path.realpath(wp0_spec["produce_artifact"]))
+                    != os.path.normcase(os.path.realpath(expected_art))
                 ):
                     problems.append(f"{frozen_wp0_id}: frozen WP0 artifact path mismatch")
                 elif not wp0_item.get("produce_artifact_hash"):
@@ -731,16 +800,20 @@ def deliver(project, tier=None):
                         wp0_item, required_review_id=wp0_spec.get("review_request_id")
                     ):
                         problems.append(f"{frozen_wp0_id}: no matching independent GPT review adopted for frozen WP0")
-                    else:
+                    elif not wp0_problems:
                         frozen_wp0_ok = True
                         notes.append(f"verified frozen WP0 request {frozen_wp0_id}")
 
     all_produce = [item for item in current_attempts if item.get("role") == "produce"
                    and item.get("status") == "ok"]
-    produce, superseded_audit = _select_current_produce(all_produce, events, frozen_wp0_id=frozen_wp0_id)
+    produce, superseded_audit, unreplaced_superseded = _select_current_produce(
+        all_produce, events, frozen_wp0_id=frozen_wp0_id
+    )
     if superseded_audit:
         notes.append(f"excluded {len(superseded_audit)} superseded same-iteration produce call(s) "
                      f"(audit preserved)")
+    for wp, old_id, new_id in unreplaced_superseded:
+        problems.append(f"{old_id}: {wp} produce call was superseded by {new_id}, which has no ok record")
 
     valid = []
     for item in produce:
@@ -818,14 +891,16 @@ def deliver(project, tier=None):
         extra = max(0, len(items) - budget_calls)
         overrides = len([event for event in events
                          if event.get("kind") == "override"
-                         and event.get("milestone") == milestone])
+                         and event.get("milestone") == milestone
+                         and _is_current_iteration_event(event, iter_ctx)])
         if extra > overrides:
             problems.append(f"{milestone}: {len(items)} review calls exceed budget "
                             f"{budget_calls} without {extra} override row(s)")
         minutes = sum(float(item.get("duration_s") or 0) for item in items) / 60.0
         if minutes > budget_minutes and not [event for event in events
                                              if event.get("kind") == "minutes"
-                                             and event.get("milestone") == milestone]:
+                                             and event.get("milestone") == milestone
+                                             and _is_current_iteration_event(event, iter_ctx)]:
             problems.append(f"{milestone}: review minutes {minutes:.0f} exceed "
                             f"{budget_minutes} without a minutes notice")
 
