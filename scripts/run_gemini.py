@@ -125,6 +125,7 @@ def build_binding(kind, record, raw_message):
         "kind": kind,
         "request_id": record["request_id"],
         "work_package": record.get("work_package"),
+        "attempt": record.get("attempt"),
         "artifact": record.get("produce_artifact") or record.get("artifact"),
         "artifact_sha256": record.get("produce_artifact_hash") or record.get("artifact_sha256"),
         "final_message_sha256": sha256_text(raw_message.rstrip()),
@@ -169,11 +170,26 @@ def _git_run(cwd, *args):
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
-def _git_lines(cwd, *args):
-    rc, out, _ = _git_run(cwd, *args)
+def _git_lines_strict(cwd, *args):
+    rc, out, err = _git_run(cwd, *args)
     if rc != 0:
-        return []
+        raise DispatchClaimError("git_query_failed", f"git {' '.join(args)} failed (rc={rc}): {err.strip()}")
     return [line for line in out.splitlines() if line.strip()]
+
+
+def _git_rev_parse_head(cwd):
+    rc, out, err = _git_run(cwd, "rev-parse", "HEAD")
+    head = out.strip() if rc == 0 else ""
+    if rc != 0 or not head:
+        raise DispatchClaimError("git_query_failed", f"git rev-parse HEAD failed (rc={rc}): {err.strip()}")
+    return head
+
+
+def _strict_sha256_file(path):
+    try:
+        return common.sha256_file(path) if common else ag.sha256_file(path)
+    except OSError as exc:
+        raise DispatchClaimError("hash_failed", f"failed to hash {path}: {exc}") from exc
 
 
 def _norm_rel(cwd, path):
@@ -243,19 +259,16 @@ def _parse_name_status_entries(lines):
     return entries
 
 
-def _collect_ignored_hashes(cwd, exclude_rel_prefixes=()):
-    """Collect SHA-256 hashes for ignored files under cwd, excluding runner-owned bookkeeping."""
-    lines = _git_lines(cwd, "-c", "core.quotePath=false", "status", "--ignored", "--porcelain=v1")
+def _collect_ignored_hashes(cwd, exclude_rel_paths=()):
+    """Collect SHA-256 hashes for ignored files under cwd, excluding exact runner-owned paths."""
+    lines = _git_lines_strict(cwd, "-c", "core.quotePath=false", "status", "--ignored", "--porcelain=v1")
     hashes = {}
     real_cwd = os.path.realpath(cwd)
-    norm_excludes = tuple(p.replace("\\", "/").strip("/") for p in exclude_rel_prefixes if p)
+    norm_excludes = {p.replace("\\", "/").lstrip("./") for p in (exclude_rel_paths or ()) if p}
 
     def _is_excluded(rel_path):
         norm = rel_path.replace("\\", "/").lstrip("./")
-        for pref in norm_excludes:
-            if norm == pref or norm.startswith(pref + "/"):
-                return True
-        return False
+        return norm in norm_excludes
 
     for xy, p1, _ in _parse_porcelain_entries(lines):
         if xy != "!!":
@@ -265,7 +278,7 @@ def _collect_ignored_hashes(cwd, exclude_rel_prefixes=()):
             continue
         full = os.path.realpath(os.path.join(real_cwd, rel))
         if os.path.isfile(full):
-            hashes[rel] = common.sha256_file(full) if common else ag.sha256_file(full)
+            hashes[rel] = _strict_sha256_file(full)
         elif os.path.isdir(full):
             for root_dir, _dirs, files in os.walk(full):
                 for fname in sorted(files):
@@ -273,21 +286,17 @@ def _collect_ignored_hashes(cwd, exclude_rel_prefixes=()):
                     frel = _norm_rel(real_cwd, fpath)
                     if _is_excluded(frel):
                         continue
-                    try:
-                        hashes[frel] = common.sha256_file(fpath) if common else ag.sha256_file(fpath)
-                    except OSError:
-                        hashes[frel] = "__UNREADABLE__"
+                    hashes[frel] = _strict_sha256_file(fpath)
     return hashes
 
 
-def capture_workspace_snapshot(cwd, exclude_ignored_prefixes=()):
+def capture_workspace_snapshot(cwd, exclude_ignored_paths=()):
     """Capture complete workspace state: HEAD, staged, unstaged, untracked, and ignored hashes."""
-    rc, head_out, _ = _git_run(cwd, "rev-parse", "HEAD")
-    head = head_out.strip() if rc == 0 else None
-    porcelain = _git_lines(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
-    staged = _git_lines(cwd, "-c", "core.quotePath=false", "diff", "--cached", "--name-status")
-    unstaged = _git_lines(cwd, "-c", "core.quotePath=false", "diff", "--name-status")
-    ignored_hashes = _collect_ignored_hashes(cwd, exclude_rel_prefixes=exclude_ignored_prefixes)
+    head = _git_rev_parse_head(cwd)
+    porcelain = _git_lines_strict(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
+    staged = _git_lines_strict(cwd, "-c", "core.quotePath=false", "diff", "--cached", "--name-status")
+    unstaged = _git_lines_strict(cwd, "-c", "core.quotePath=false", "diff", "--name-status")
+    ignored_hashes = _collect_ignored_hashes(cwd, exclude_rel_paths=exclude_ignored_paths)
     return {
         "head": head,
         "porcelain": porcelain,
@@ -297,20 +306,54 @@ def capture_workspace_snapshot(cwd, exclude_ignored_prefixes=()):
     }
 
 
-def reconcile_dirty_workspace(cwd, intent, allowed_paths):
+def reconcile_dirty_workspace(
+    cwd,
+    intent,
+    allowed_paths,
+    *,
+    expected_task_id=None,
+    expected_node_id=None,
+    expected_attempt=None,
+):
     """Verify dirty workspace attribution against a trusted checkpoint before resuming."""
     if not isinstance(intent, dict):
         return ["invalid_resume_intent"]
     if intent.get("owner") != "gemini":
         return [f"owner_mismatch:{intent.get('owner')}"]
+    if expected_task_id is not None and str(intent.get("task_id") or "") != str(expected_task_id):
+        return [f"task_mismatch:{intent.get('task_id')}!={expected_task_id}"]
+    if expected_node_id is not None and str(intent.get("node_id") or "") != str(expected_node_id):
+        return [f"node_mismatch:{intent.get('node_id')}!={expected_node_id}"]
+    if expected_attempt is not None:
+        try:
+            if int(intent.get("attempt")) != int(expected_attempt):
+                return [f"attempt_mismatch:{intent.get('attempt')}!={expected_attempt}"]
+        except (TypeError, ValueError):
+            return [f"attempt_invalid:{intent.get('attempt')}"]
     if intent.get("phase") not in ("interrupted", "failed", "blocked"):
         return [f"invalid_resume_phase:{intent.get('phase')}"]
-    rc, head_out, _ = _git_run(cwd, "rev-parse", "HEAD")
-    current_head = head_out.strip() if rc == 0 else None
-    if intent.get("base_head") and current_head != intent.get("base_head"):
-        return [f"unknown_dirty_workspace:head_mismatch({current_head}!={intent.get('base_head')})"]
 
-    porcelain = _git_lines(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
+    base_head = intent.get("base_head")
+    if not isinstance(base_head, str) or not base_head.strip():
+        return ["unknown_dirty_workspace:missing_base_head"]
+    try:
+        current_head = _git_rev_parse_head(cwd)
+    except DispatchClaimError as exc:
+        return [f"git_query_failed:{exc.message}"]
+    if current_head != base_head.strip():
+        return [f"unknown_dirty_workspace:head_mismatch({current_head}!={base_head})"]
+
+    intent_allowed = intent.get("allowed_paths")
+    if not isinstance(intent_allowed, list) or not intent_allowed:
+        return ["scope_violation:missing_intent_allowed_paths"]
+    for p in allowed_paths or ():
+        if not path_in_allowed(cwd, p, intent_allowed):
+            return [f"scope_violation:unauthorized_allowed_path({p})"]
+
+    try:
+        porcelain = _git_lines_strict(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
+    except DispatchClaimError as exc:
+        return [f"git_query_failed:{exc.message}"]
     if not porcelain:
         return []
 
@@ -322,7 +365,7 @@ def reconcile_dirty_workspace(cwd, intent, allowed_paths):
             return [f"unknown_dirty_workspace:conflict({xy}:{p1})"]
         for p in (p1, p2):
             if p:
-                if not path_in_allowed(cwd, p, allowed_paths):
+                if not path_in_allowed(cwd, p, allowed_paths) or not path_in_allowed(cwd, p, intent_allowed):
                     return [f"scope_violation:{p}"]
                 dirty_paths.append(p)
 
@@ -343,7 +386,10 @@ def reconcile_dirty_workspace(cwd, intent, allowed_paths):
         expected_hash = norm_cp[rel]
         full = os.path.realpath(os.path.join(os.path.realpath(cwd), rel))
         if os.path.isfile(full):
-            actual_hash = common.sha256_file(full) if common else ag.sha256_file(full)
+            try:
+                actual_hash = _strict_sha256_file(full)
+            except DispatchClaimError as exc:
+                return [f"ambiguous_dirty_attribution:hash_failed({rel}:{exc.message})"]
             if actual_hash != expected_hash:
                 return [f"ambiguous_dirty_attribution:external_modification({rel})"]
         else:
@@ -352,14 +398,16 @@ def reconcile_dirty_workspace(cwd, intent, allowed_paths):
     return []
 
 
-def verify_complete_scope(cwd, pre_snap, post_snap, allowed_paths, allow_commit=False):
+def verify_complete_scope(cwd, pre_snap, post_snap, allowed_paths, allow_commit=False, runner_owned_paths=()):
     """Verify HEAD, per-commit diffs, staged, unstaged, untracked, and ignored paths."""
     violations = []
-    pre_head = pre_snap.get("head")
-    post_head = post_snap.get("head")
+    pre_head = (pre_snap or {}).get("head")
+    post_head = (post_snap or {}).get("head")
     commits_checked = []
 
-    if pre_head and post_head and post_head != pre_head:
+    if not isinstance(pre_head, str) or not pre_head.strip() or not isinstance(post_head, str) or not post_head.strip():
+        violations.append("missing_git_head")
+    elif post_head != pre_head:
         if not allow_commit:
             violations.append(f"head_moved_without_commit_authorization:{pre_head}->{post_head}")
         else:
@@ -367,17 +415,20 @@ def verify_complete_scope(cwd, pre_snap, post_snap, allowed_paths, allow_commit=
             if rc_anc != 0:
                 violations.append(f"non_fast_forward_head_movement:{pre_head}->{post_head}")
             else:
-                commits = _git_lines(cwd, "rev-list", f"{pre_head}..{post_head}")
-                for commit in commits:
-                    commits_checked.append(commit)
-                    diff_lines = _git_lines(
-                        cwd, "-c", "core.quotePath=false",
-                        "diff-tree", "--no-commit-id", "--name-status", "-r", "-m", "--root", commit,
-                    )
-                    for _st, p1, p2 in _parse_name_status_entries(diff_lines):
-                        for p in (p1, p2):
-                            if p and not path_in_allowed(cwd, p, allowed_paths):
-                                violations.append(f"commit:{commit[:12]}:{p}")
+                try:
+                    commits = _git_lines_strict(cwd, "rev-list", f"{pre_head}..{post_head}")
+                    for commit in commits:
+                        commits_checked.append(commit)
+                        diff_lines = _git_lines_strict(
+                            cwd, "-c", "core.quotePath=false",
+                            "diff-tree", "--no-commit-id", "--name-status", "-r", "-m", "--root", commit,
+                        )
+                        for _st, p1, p2 in _parse_name_status_entries(diff_lines):
+                            for p in (p1, p2):
+                                if p and not path_in_allowed(cwd, p, allowed_paths):
+                                    violations.append(f"commit:{commit[:12]}:{p}")
+                except DispatchClaimError as exc:
+                    violations.append(f"git_query_failed:{exc.message}")
 
     dirty_paths = []
     for _xy, p1, p2 in _parse_porcelain_entries(post_snap.get("porcelain") or []):
@@ -422,6 +473,7 @@ def verify_complete_scope(cwd, pre_snap, post_snap, allowed_paths, allow_commit=
         "staged_paths": sorted(set(staged_paths)),
         "ignored_changes": ignored_changes,
         "allowed_paths": [os.path.abspath(p) for p in (allowed_paths or ())],
+        "runner_owned_paths": sorted(set(runner_owned_paths or ())),
         "violations": unique_violations,
     }
     return unique_violations, receipt
@@ -433,13 +485,13 @@ def collect_checkpoint_files(cwd, allowed_paths):
     for allowed in allowed_paths or ():
         if os.path.isfile(allowed):
             rel = _norm_rel(cwd, allowed)
-            cp[rel] = common.sha256_file(allowed) if common else ag.sha256_file(allowed)
+            cp[rel] = _strict_sha256_file(allowed)
         elif os.path.isdir(allowed):
             for root_dir, _dirs, files in os.walk(allowed):
                 for fname in sorted(files):
                     fpath = os.path.join(root_dir, fname)
                     rel = _norm_rel(cwd, fpath)
-                    cp[rel] = common.sha256_file(fpath) if common else ag.sha256_file(fpath)
+                    cp[rel] = _strict_sha256_file(fpath)
     return cp
 
 
@@ -513,40 +565,122 @@ def write_intent_file(path, intent):
     atomic_write(path, json.dumps(intent, ensure_ascii=False, indent=2) + "\n")
 
 
-def find_intent_by_id(project, intent_id_or_path):
-    """Locate an active intent.json by file path or intent_id."""
+def find_intent_canonically(project, intent_id_or_path, *, task_id=None, node_id=None):
+    """Locate and load an active intent.json canonically under node_claim_lock."""
+    dispatch_root = Path(os.path.realpath(project)) / "_work" / "dispatch"
+    if task_id and node_id:
+        ipath = intent_file_path(project, task_id, node_id)
+        lpath = intent_lock_path(project, task_id, node_id)
+        if not os.path.isfile(ipath):
+            return None, None, None
+        with node_claim_lock(lpath):
+            data = read_intent_file(ipath)
+            if intent_id_or_path and data.get("intent_id") != intent_id_or_path:
+                # Allow matching by canonical path if caller passed the canonical path
+                if os.path.realpath(str(intent_id_or_path)) != os.path.realpath(ipath):
+                    return None, None, None
+            return ipath, lpath, data
+
     candidate = str(intent_id_or_path or "").strip()
-    if not candidate:
-        return None, None
+    if not candidate or not dispatch_root.is_dir():
+        return None, None, None
+
+    matched_path = None
     if os.path.isfile(candidate):
-        return os.path.abspath(candidate), read_intent_file(candidate)
-    dispatch_root = Path(os.path.abspath(project)) / "_work" / "dispatch"
+        real_cand = os.path.realpath(candidate)
+        real_root = os.path.realpath(str(dispatch_root))
+        if os.path.commonpath([real_cand, real_root]) != real_root or not real_cand.endswith(".intent.json"):
+            return None, None, None
+        # Must be <dispatch_root>/<task_id>/<node_id>.intent.json (not history/)
+        rel_parts = Path(real_cand).relative_to(real_root).parts
+        if len(rel_parts) != 2:
+            return None, None, None
+        matched_path = real_cand
+    else:
+        for path in sorted(dispatch_root.glob("*/*.intent.json")):
+            try:
+                data = read_intent_file(str(path))
+            except Exception:  # noqa: BLE001
+                continue
+            if data.get("intent_id") == candidate:
+                matched_path = os.path.realpath(str(path))
+                break
+
+    if not matched_path:
+        return None, None, None
+    rel_parts = Path(matched_path).relative_to(os.path.realpath(str(dispatch_root))).parts
+    if len(rel_parts) != 2:
+        return None, None, None
+    found_task_id = rel_parts[0]
+    found_node_id = rel_parts[1][:-len(".intent.json")]
+    lpath = intent_lock_path(project, found_task_id, found_node_id)
+    with node_claim_lock(lpath):
+        data = read_intent_file(matched_path)
+        if not os.path.isfile(matched_path):
+            return None, None, None
+        if task_id and str(data.get("task_id") or "") != str(task_id):
+            return None, None, None
+        if node_id and str(data.get("node_id") or "") != str(node_id):
+            return None, None, None
+        return matched_path, lpath, data
+
+
+def find_intent_by_conversation(project, conversation_id, *, task_id=None, node_id=None):
+    """Locate and load an active intent.json by remote_session_id under node_claim_lock."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return None, None, None
+    if task_id and node_id:
+        ipath = intent_file_path(project, task_id, node_id)
+        lpath = intent_lock_path(project, task_id, node_id)
+        if not os.path.isfile(ipath):
+            return None, None, None
+        with node_claim_lock(lpath):
+            data = read_intent_file(ipath)
+            if data.get("remote_session_id") == cid:
+                return ipath, lpath, data
+        return None, None, None
+    dispatch_root = Path(os.path.realpath(project)) / "_work" / "dispatch"
     if not dispatch_root.is_dir():
-        return None, None
+        return None, None, None
     for path in sorted(dispatch_root.glob("*/*.intent.json")):
         try:
             data = read_intent_file(str(path))
         except Exception:  # noqa: BLE001
             continue
-        if data.get("intent_id") == candidate:
-            return str(path), data
-    return None, None
+        if data.get("remote_session_id") == cid:
+            rel_parts = Path(os.path.realpath(str(path))).relative_to(os.path.realpath(str(dispatch_root))).parts
+            if len(rel_parts) != 2:
+                continue
+            lpath = intent_lock_path(project, rel_parts[0], rel_parts[1][:-len(".intent.json")])
+            with node_claim_lock(lpath):
+                locked_data = read_intent_file(str(path))
+                if locked_data.get("remote_session_id") == cid:
+                    return str(path), lpath, locked_data
+    return None, None, None
 
 
 def reconcile_existing_intent(existing, runtime, client):
-    """Verify whether an existing intent is provably terminated or must block re-dispatch."""
+    """Verify whether an existing intent is provably terminated or must block re-dispatch.
+
+    Never reuses predecessor supersession proof; always verifies terminal evidence
+    bound to the active intent's own request_id, binding_nonce, and remote_session_id.
+    """
     owner = existing.get("owner")
-    if owner not in (None, "gemini"):
+    if owner != "gemini":
         raise DispatchClaimError("owner_mismatch", f"intent owned by {owner!r}; Gemini cannot take ownership")
 
     phase = existing.get("phase")
     cid = existing.get("remote_session_id")
     old_nonce = existing.get("binding_nonce")
+    submitted = bool(existing.get("submitted_attempt"))
 
-    if phase == "claimed" and not cid:
+    if phase == "claimed" and not cid and not submitted:
+        return "never_sent", False
+    if phase in ("failed", "interrupted") and not cid and not submitted:
         return "never_sent", False
 
-    if phase == "submitting" and not cid:
+    if (phase == "submitting" or submitted) and not cid:
         try:
             found = ag.find_conversation_by_nonce(runtime, old_nonce, client=client)
         except ag.AntigravityError as exc:
@@ -565,11 +699,6 @@ def reconcile_existing_intent(existing, runtime, client):
         recovered_cid = False
 
     if cid:
-        if (
-            existing.get("termination_proof") in ("never_sent", "remote_terminated", "remote_cancelled_confirmed")
-            and phase in ("completed", "recorded", "failed", "interrupted")
-        ):
-            return existing["termination_proof"], recovered_cid
         try:
             info = ag.inspect_conversation(runtime, client, cid, nonce=old_nonce)
         except ag.AntigravityError as exc:
@@ -611,6 +740,7 @@ def claim_dispatch_intent(
     runtime,
     client,
     checkpoint_files=None,
+    pre_snapshot=None,
 ):
     """Execute the shared atomic claim protocol for a Gemini dispatch."""
     ipath = intent_file_path(project, task_id, node_id)
@@ -618,21 +748,29 @@ def claim_dispatch_intent(
     with node_claim_lock(lpath):
         supersedes_intent_id = None
         supersedes_request_id = None
-        termination_proof = None
+        supersession_proof = None
         if os.path.isfile(ipath):
             existing = read_intent_file(ipath)
-            if existing.get("request_id") == request_id and existing.get("phase") in ("completed", "recorded"):
-                raise DispatchClaimError("already_recorded", f"request_id {request_id} is already recorded")
+            if existing.get("request_id") == request_id:
+                if existing.get("phase") in ("completed", "recorded"):
+                    raise DispatchClaimError("already_recorded", f"request_id {request_id} is already recorded")
+                if existing.get("phase") in ("claimed", "submitting", "dispatched"):
+                    raise DispatchClaimError("duplicate_in_flight", f"request_id {request_id} is already in phase {existing.get('phase')!r}")
             proof, recovered_cid = reconcile_existing_intent(existing, runtime, client)
             if recovered_cid:
                 write_intent_file(ipath, existing)
             old_rid = existing.get("request_id") or f"unknown-{uuid.uuid4().hex[:8]}"
             existing["termination_proof"] = proof
+            existing["termination_bound_to"] = {
+                "request_id": existing.get("request_id"),
+                "binding_nonce": existing.get("binding_nonce"),
+                "remote_session_id": existing.get("remote_session_id"),
+            }
             existing["archived_at"] = now_iso()
             write_intent_file(intent_history_path(project, task_id, old_rid), existing)
             supersedes_intent_id = existing.get("intent_id")
             supersedes_request_id = existing.get("request_id")
-            termination_proof = proof
+            supersession_proof = proof
 
         intent_id = f"I{datetime.now().strftime('%Y%m%d')}-{node_id}-a{attempt}-{uuid.uuid4().hex[:6]}"
         intent = {
@@ -649,13 +787,16 @@ def claim_dispatch_intent(
             "binding_nonce": binding_nonce,
             "supersedes_intent_id": supersedes_intent_id,
             "supersedes_request_id": supersedes_request_id,
-            "termination_proof": termination_proof,
+            "supersession_proof": supersession_proof,
+            "termination_proof": None,
+            "submitted_attempt": False,
             "phase": "claimed",
             "remote_session_id": None,
             "rollout_path": None,
             "rollout_offset": None,
             "base_head": base_head,
             "allowed_paths": [os.path.abspath(p) for p in (allowed_paths or ())],
+            "pre_snapshot": pre_snapshot,
             "checkpoint_files": dict(checkpoint_files or {}),
             "known_partial_files": dict(checkpoint_files or {}),
             "call_record_path": os.path.abspath(call_record_path),
@@ -667,13 +808,116 @@ def claim_dispatch_intent(
         return ipath, lpath, intent
 
 
-def update_intent_phase(ipath, lpath, updates):
-    """Atomically update fields on an existing intent.json under node lock."""
+_ALLOWED_PHASE_TRANSITIONS = {
+    "claimed": {"submitting", "failed", "interrupted"},
+    "submitting": {"dispatched", "failed", "interrupted"},
+    "dispatched": {"completed", "recorded", "failed", "interrupted"},
+    "completed": {"recorded", "failed"},
+}
+
+
+def update_intent_phase(
+    ipath,
+    lpath,
+    updates,
+    *,
+    expected_intent_id,
+    expected_request_id,
+    expected_phases,
+    expected_owner="gemini",
+):
+    """Atomically advance intent.json under node lock after verifying ownership, identity, and phase."""
     with node_claim_lock(lpath):
         intent = read_intent_file(ipath)
+        if intent.get("owner") != expected_owner:
+            raise DispatchClaimError(
+                "owner_mismatch",
+                f"intent owner {intent.get('owner')!r} != expected {expected_owner!r}",
+            )
+        if intent.get("intent_id") != expected_intent_id:
+            raise DispatchClaimError(
+                "intent_superseded",
+                f"intent_id {intent.get('intent_id')!r} != expected {expected_intent_id!r}",
+            )
+        if intent.get("request_id") != expected_request_id:
+            raise DispatchClaimError(
+                "request_mismatch",
+                f"request_id {intent.get('request_id')!r} != expected {expected_request_id!r}",
+            )
+        current_phase = intent.get("phase")
+        if current_phase not in expected_phases:
+            raise DispatchClaimError(
+                "phase_conflict",
+                f"intent phase {current_phase!r} not in expected {sorted(expected_phases)}",
+            )
+        next_phase = updates.get("phase")
+        if next_phase is not None:
+            allowed_next = _ALLOWED_PHASE_TRANSITIONS.get(current_phase, set())
+            if next_phase not in allowed_next:
+                raise DispatchClaimError(
+                    "invalid_phase_transition",
+                    f"cannot transition intent phase from {current_phase!r} to {next_phase!r}",
+                )
         intent.update(updates)
         write_intent_file(ipath, intent)
         return intent
+
+
+def check_runtime_health(runtime, since=0.0, verify_live=False):
+    """Monitor runtime health for visible interactive windows, auth failures, and location refusals."""
+    if not isinstance(runtime, dict):
+        return
+    app_root = runtime.get("app_root")
+    if app_root and os.path.isdir(str(app_root)):
+        matching = ag._matching_processes(Path(str(app_root)))
+        if matching.get("conflicts"):
+            raise ag.AntigravityError("instance_invalid", "; ".join(matching["conflicts"][:3]))
+        ag_pids = [int(p["pid"]) for p in matching.get("antigravity") or () if p.get("pid")]
+        windows = ag._process_main_window_handles(ag_pids) if ag_pids else {}
+        if windows:
+            raise ag.AntigravityError(
+                "interactive_window_detected",
+                f"Antigravity opened a visible interactive window (handles={list(windows.values())})",
+            )
+    auth_log = ag._recent_auth_failure(runtime, since=since) if app_root else None
+    if auth_log:
+        raise ag.AntigravityError("auth_required", f"Antigravity authentication required (see {auth_log})")
+    if app_root and ag._recent_location_refusal(runtime):
+        raise ag.AntigravityError("location_cn", "Antigravity log reported CN location refusal")
+    if verify_live:
+        ag._verify_live_runtime(runtime)
+
+
+def poll_conversation_readonly(runtime, client, conversation_id, nonce, timeout=1200, poll_interval=0.5, since=0.0):
+    """Read-only polling of an existing conversation; never cancels the remote conversation."""
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    last_state = None
+    while time.monotonic() < deadline:
+        check_runtime_health(runtime, since=since, verify_live=False)
+        info = ag.inspect_conversation(runtime, client, conversation_id, nonce=nonce)
+        state = info.get("run_state") or ""
+        last_state = state
+        if state == "RUN_STATE_IDLE" and info.get("transcript_ready"):
+            final, steps, meta = ag.parse_transcript_full(info["transcript_path"], nonce=nonce)
+            return {
+                "status": "ok",
+                "final_message": final,
+                "transcript_path": info["transcript_path"],
+                "events": steps,
+                "meta": meta,
+                "run_state": state,
+                "planner_models": meta.get("planner_models", []),
+            }
+        if state in ("RUN_STATE_FAILED", "RUN_STATE_CANCELLED"):
+            raise ag.AntigravityError(
+                "run_failed",
+                f"conversation {conversation_id} ended in state {state}",
+            )
+        time.sleep(max(0.05, float(poll_interval)))
+    raise ag.AntigravityError(
+        "timeout",
+        f"conversation {conversation_id} did not finish within {timeout}s (last state {last_state})",
+    )
 
 
 def main():
@@ -824,8 +1068,13 @@ def main():
 
     if args.poll_conversation and role == "probe":
         try:
+            check_runtime_health(runtime, since=0.0, verify_live=False)
             if args.wait:
-                res = ag.wait_for_result(runtime, client, args.poll_conversation, args.binding_nonce, timeout=args.timeout)
+                res = poll_conversation_readonly(
+                    runtime, client, args.poll_conversation, args.binding_nonce,
+                    timeout=args.timeout, since=time.time(),
+                )
+                check_runtime_health(runtime, since=0.0, verify_live=True)
                 payload = {
                     "ok": True,
                     "conversation_id": args.poll_conversation,
@@ -851,7 +1100,11 @@ def main():
                 "reuse_supported": False,
                 "reuse_limitation": agent_sessions.GEMINI_REUSE_LIMITATION,
             }, ensure_ascii=False))
-            return 124 if exc.code == "timeout" else 1
+            if exc.code == "timeout":
+                return 124
+            if exc.code in ("interactive_window_detected", "auth_required", "location_cn"):
+                return 4
+            return 1
     project_id = ag.find_project_id(cwd)
     if role in ("produce",) and not project_id:
         print("[FAIL] no Antigravity project is bound to --cd; bind the workspace in the app first", file=sys.stderr)
@@ -893,27 +1146,47 @@ def main():
     head_before = None
     allowed_paths = []
     resume_intent_obj = None
+    adopt_intent_path = None
+    adopt_intent_lock = None
+    adopt_intent_obj = None
     if role == "produce":
         allowed_paths = [args.produce_artifact]
         if args.sandbox == "danger-full-access":
             print("[FAIL] governed production must use workspace-write", file=sys.stderr)
             return 2
-        if common:
-            head_before = common.git_output(cwd, "rev-parse", "HEAD")
-        else:
-            rc_h, out_h, _ = _git_run(cwd, "rev-parse", "HEAD")
-            head_before = out_h.strip() if rc_h == 0 else None
-        if args.resume_intent:
-            _rip, resume_intent_obj = find_intent_by_id(project, args.resume_intent)
-            if not resume_intent_obj:
-                print(f"[FAIL] resume intent not found: {args.resume_intent}", file=sys.stderr)
+        try:
+            head_before = _git_rev_parse_head(cwd)
+        except DispatchClaimError as exc:
+            print(f"[FAIL] {exc.code}: {exc.message}", file=sys.stderr)
+            return 4
+        if args.resume_intent and not args.poll_conversation:
+            try:
+                _rip, _rlp, resume_intent_obj = find_intent_canonically(
+                    project, args.resume_intent, task_id=args.task_id, node_id=args.node_id,
+                )
+            except DispatchClaimError as exc:
+                print(f"[FAIL] resume intent load failed ({exc.code}): {exc.message}", file=sys.stderr)
                 return 4
-            reconcile_errs = reconcile_dirty_workspace(cwd, resume_intent_obj, allowed_paths)
+            if not resume_intent_obj:
+                print(f"[FAIL] resume intent not found canonically: {args.resume_intent}", file=sys.stderr)
+                return 4
+            reconcile_errs = reconcile_dirty_workspace(
+                cwd,
+                resume_intent_obj,
+                allowed_paths,
+                expected_task_id=args.task_id or resume_intent_obj.get("task_id"),
+                expected_node_id=args.node_id or resume_intent_obj.get("node_id"),
+                expected_attempt=args.attempt,
+            )
             if reconcile_errs:
                 print(f"[FAIL] dirty workspace attribution failed: {', '.join(reconcile_errs)}", file=sys.stderr)
                 return 4
         elif not args.poll_conversation:
-            dirty_lines = _git_lines(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
+            try:
+                dirty_lines = _git_lines_strict(cwd, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall")
+            except DispatchClaimError as exc:
+                print(f"[FAIL] {exc.code}: {exc.message}", file=sys.stderr)
+                return 4
             if dirty_lines:
                 print("[FAIL] writable workspace is dirty; commit or stash before produce", file=sys.stderr)
                 return 4
@@ -928,6 +1201,48 @@ def main():
         if problem:
             print(f"[FAIL] {problem}", file=sys.stderr)
             return 2
+
+    if args.poll_conversation and not (role == "probe" or args.probe):
+        try:
+            if args.resume_intent:
+                adopt_intent_path, adopt_intent_lock, adopt_intent_obj = find_intent_canonically(
+                    project, args.resume_intent, task_id=args.task_id, node_id=args.node_id,
+                )
+            else:
+                adopt_intent_path, adopt_intent_lock, adopt_intent_obj = find_intent_by_conversation(
+                    project, args.poll_conversation, task_id=args.task_id, node_id=args.node_id,
+                )
+        except DispatchClaimError as exc:
+            print(f"[FAIL] adoption intent load failed ({exc.code}): {exc.message}", file=sys.stderr)
+            return 4
+        if not adopt_intent_obj:
+            print(f"[FAIL] result adoption requires original dispatch intent for conversation {args.poll_conversation}", file=sys.stderr)
+            return 4
+        if adopt_intent_obj.get("owner") != "gemini":
+            print(f"[FAIL] adoption intent owner mismatch: {adopt_intent_obj.get('owner')!r}", file=sys.stderr)
+            return 4
+        if not args.request_id or args.request_id != adopt_intent_obj.get("request_id"):
+            print("[FAIL] result adoption requires --request-id matching original intent request_id", file=sys.stderr)
+            return 4
+        if not args.binding_nonce or args.binding_nonce != adopt_intent_obj.get("binding_nonce"):
+            print("[FAIL] result adoption requires --binding-nonce matching original intent binding_nonce", file=sys.stderr)
+            return 4
+        if adopt_intent_obj.get("remote_session_id") != args.poll_conversation:
+            print("[FAIL] result adoption conversation_id does not match original intent remote_session_id", file=sys.stderr)
+            return 4
+        if adopt_intent_obj.get("phase") not in ("dispatched", "completed", "interrupted"):
+            print(f"[FAIL] result adoption invalid intent phase: {adopt_intent_obj.get('phase')!r}", file=sys.stderr)
+            return 4
+        if role == "produce":
+            if not adopt_intent_obj.get("base_head"):
+                print("[FAIL] result adoption missing original base_head", file=sys.stderr)
+                return 4
+            if not path_in_allowed(cwd, args.produce_artifact, adopt_intent_obj.get("allowed_paths") or []):
+                print("[FAIL] result adoption produce_artifact outside original intent allowed_paths", file=sys.stderr)
+                return 4
+            if not isinstance(adopt_intent_obj.get("pre_snapshot"), dict) or not adopt_intent_obj["pre_snapshot"].get("head"):
+                print("[FAIL] result adoption missing original pre-dispatch scope baseline", file=sys.stderr)
+                return 4
 
     budget_info = None
     reserved = False
@@ -982,6 +1297,46 @@ def main():
     intent_obj = None
     dispatch_task_id = args.task_id or "_standalone"
     dispatch_node_id = args.node_id or args.work_package or request_id
+
+    # Compute exact runner-owned bookkeeping paths so all other files under
+    # _work/dispatch, _work/calls, and _work/agents/gemini remain monitored.
+    candidate_intent_path = intent_file_path(project, dispatch_task_id, dispatch_node_id)
+    candidate_intent_lock = intent_lock_path(project, dispatch_task_id, dispatch_node_id)
+    runner_owned_abs = [
+        events_path,
+        record_path,
+        os.path.join(calls_dir, f"{request_id}.binding.json"),
+        candidate_intent_path,
+        candidate_intent_lock,
+    ]
+    if not is_probe:
+        runner_owned_abs.extend([
+            agent_sessions.workspace_file_path(project, "gemini"),
+            agent_sessions.session_file_path(project, "gemini"),
+            agent_sessions.context_file_path(project, "gemini"),
+            os.path.join(str(agent_sessions.agent_dir(project, "gemini")), ".session.lock"),
+        ])
+    if not args.no_ledger and args.ledger:
+        runner_owned_abs.append(os.path.abspath(args.ledger))
+    if output:
+        runner_owned_abs.append(output)
+    if adopt_intent_path:
+        runner_owned_abs.append(adopt_intent_path)
+    if adopt_intent_lock:
+        runner_owned_abs.append(adopt_intent_lock)
+    runner_owned_rel_paths = tuple(sorted({_norm_rel(cwd, p) for p in runner_owned_abs if p}))
+
+    pre_snapshot = None
+    if role == "produce":
+        if args.poll_conversation:
+            pre_snapshot = adopt_intent_obj["pre_snapshot"]
+        else:
+            try:
+                pre_snapshot = capture_workspace_snapshot(cwd, exclude_ignored_paths=runner_owned_rel_paths)
+            except DispatchClaimError as exc:
+                print(f"[FAIL] pre-dispatch snapshot failed ({exc.code}): {exc.message}", file=sys.stderr)
+                return 4
+
     initial_checkpoint = collect_checkpoint_files(cwd, allowed_paths) if role == "produce" else {}
     if not is_probe and not args.poll_conversation:
         try:
@@ -1000,17 +1355,17 @@ def main():
                 runtime=runtime,
                 client=client,
                 checkpoint_files=initial_checkpoint,
+                pre_snapshot=pre_snapshot,
             )
         except DispatchClaimError as exc:
             print(f"[FAIL] dispatch claim blocked ({exc.code}): {exc.message}", file=sys.stderr)
             return 4
-
-    pre_snapshot = None
-    if role == "produce":
-        pre_snapshot = capture_workspace_snapshot(
-            cwd,
-            exclude_ignored_prefixes=("_work/dispatch", "_work/calls", "_work/agents/gemini"),
-        )
+    elif adopt_intent_obj is not None:
+        intent_path = adopt_intent_path
+        intent_lock = adopt_intent_lock
+        intent_obj = adopt_intent_obj
+        dispatch_task_id = intent_obj.get("task_id") or dispatch_task_id
+        dispatch_node_id = intent_obj.get("node_id") or dispatch_node_id
 
     title = f"DSH coordination {request_id} [{role}]"
     started = time.time()
@@ -1027,8 +1382,12 @@ def main():
     tool_calls = []
     try:
         if args.poll_conversation:
+            check_runtime_health(runtime, since=started, verify_live=False)
             if args.wait:
-                result = ag.wait_for_result(runtime, client, conv_id, args.binding_nonce, timeout=args.timeout)
+                result = poll_conversation_readonly(
+                    runtime, client, conv_id, args.binding_nonce,
+                    timeout=args.timeout, since=started,
+                )
             else:
                 inspected = ag.inspect_conversation(runtime, client, conv_id, nonce=args.binding_nonce)
                 if inspected.get("run_state") == "RUN_STATE_IDLE" and inspected.get("transcript_ready"):
@@ -1047,17 +1406,32 @@ def main():
                     )
             event_log.append({"type": "polled", "at": now_iso(), "conversation_id": conv_id})
         else:
-            if intent_path and intent_lock:
-                intent_obj = update_intent_phase(intent_path, intent_lock, {"phase": "submitting"})
+            if intent_path and intent_lock and intent_obj:
+                try:
+                    intent_obj = update_intent_phase(
+                        intent_path,
+                        intent_lock,
+                        {"phase": "submitting", "submitted_attempt": True},
+                        expected_intent_id=intent_obj["intent_id"],
+                        expected_request_id=request_id,
+                        expected_phases=("claimed",),
+                    )
+                except DispatchClaimError as exc:
+                    print(f"[FAIL] dispatch phase conflict ({exc.code}): {exc.message}", file=sys.stderr)
+                    return 4
             conv_id, _conv = client.create_conversation(wire_prompt, title, resolved_model, project_id=project_id,
                                                         tags=[ag.TAG, role, request_id])
-            if intent_path and intent_lock:
+            if intent_path and intent_lock and intent_obj:
                 intent_obj = update_intent_phase(
-                    intent_path, intent_lock,
+                    intent_path,
+                    intent_lock,
                     {"remote_session_id": conv_id, "phase": "dispatched"},
+                    expected_intent_id=intent_obj["intent_id"],
+                    expected_request_id=request_id,
+                    expected_phases=("submitting",),
                 )
             event_log.append({"type": "created", "at": now_iso(), "conversation_id": conv_id})
-            result = ag.wait_for_result(runtime, client, conv_id, nonce, timeout=args.timeout)
+            result = poll_conversation_readonly(runtime, client, conv_id, nonce, timeout=args.timeout, since=started)
         raw_message = result["final_message"]
         transcript_path = result["transcript_path"]
         transcript_hash = ag.sha256_file(transcript_path)
@@ -1067,9 +1441,26 @@ def main():
                           "transcript_path": transcript_path})
         status = "ok"
     except ag.AntigravityError as exc:
-        status = "timeout" if exc.code == "timeout" else "failed"
+        if exc.code == "timeout":
+            status = "timeout"
+        elif exc.code in ("interactive_window_detected", "auth_required", "location_cn"):
+            status = exc.code
+        else:
+            status = "failed"
         err = f"{exc.code}: {exc.message}"
         event_log.append({"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message})
+    except DispatchClaimError as exc:
+        status = "failed"
+        err = f"{exc.code}: {exc.message}"
+        event_log.append({"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message})
+
+    if status == "ok":
+        try:
+            check_runtime_health(runtime, since=started, verify_live=True)
+        except ag.AntigravityError as exc:
+            status = exc.code if exc.code in ("interactive_window_detected", "auth_required", "location_cn") else "failed"
+            err = f"{exc.code}: {exc.message}"
+            event_log.append({"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message})
 
     actual_model = None
     model_verified = None if is_probe else False
@@ -1142,25 +1533,50 @@ def main():
     scope_receipt = None
     post_checkpoint = {}
     if role == "produce":
-        post_snapshot = capture_workspace_snapshot(
-            cwd,
-            exclude_ignored_prefixes=("_work/dispatch", "_work/calls", "_work/agents/gemini"),
-        )
-        scope_violation, scope_receipt = verify_complete_scope(
-            cwd, pre_snapshot, post_snapshot, allowed_paths, allow_commit=args.allow_commit,
-        )
-        post_checkpoint = collect_checkpoint_files(cwd, allowed_paths)
+        try:
+            post_snapshot = capture_workspace_snapshot(cwd, exclude_ignored_paths=runner_owned_rel_paths)
+            scope_violation, scope_receipt = verify_complete_scope(
+                cwd,
+                pre_snapshot,
+                post_snapshot,
+                allowed_paths,
+                allow_commit=args.allow_commit,
+                runner_owned_paths=runner_owned_rel_paths,
+            )
+            post_checkpoint = collect_checkpoint_files(cwd, allowed_paths)
+        except DispatchClaimError as exc:
+            scope_violation = [f"{exc.code}:{exc.message}"]
+            scope_receipt = {"ok": False, "violations": scope_violation}
         if scope_violation:
             status = "scope-violation"
             if not err:
                 err = f"scope_violation: {', '.join(scope_violation[:10])}"
         elif status == "ok" and os.path.isfile(args.produce_artifact):
-            produced_hash = common.sha256_file(args.produce_artifact) if common else ag.sha256_file(args.produce_artifact)
+            produced_hash = _strict_sha256_file(args.produce_artifact)
         elif status == "ok":
             scope_violation.append("declared produce artifact was not created")
             status = "failed"
             if not err:
                 err = "declared produce artifact was not created"
+
+    verified_attempt = (
+        int(intent_obj["attempt"])
+        if intent_obj and intent_obj.get("attempt") is not None
+        else (
+            int(resume_intent_obj["attempt"])
+            if resume_intent_obj and resume_intent_obj.get("attempt") is not None
+            else int(args.attempt)
+        )
+    )
+    trusted_checkpoint_out = (
+        post_checkpoint
+        if (status == "ok" and not scope_violation)
+        else (
+            dict(intent_obj.get("checkpoint_files") or {})
+            if intent_obj
+            else (dict(resume_intent_obj.get("checkpoint_files") or {}) if resume_intent_obj else {})
+        )
+    )
 
     record = {
         "request_id": request_id,
@@ -1172,6 +1588,7 @@ def main():
         "task_owner": task_owner,
         "milestone": args.milestone,
         "work_package": args.work_package,
+        "attempt": verified_attempt,
         "produce_request_id": args.produce_request_id,
         "produce_artifact": os.path.abspath(args.produce_artifact) if args.produce_artifact else None,
         "produce_artifact_hash": produced_hash,
@@ -1222,7 +1639,7 @@ def main():
         "schema_path": os.path.abspath(args.schema) if args.schema else None,
         "schema_valid": schema_valid,
         "schema_errors": schema_errors[:20],
-        "exit_code": None if status == "ok" else (4 if status in ("model-mismatch", "scope-violation") else 1),
+        "exit_code": None if status == "ok" else (4 if status in ("model-mismatch", "scope-violation", "interactive_window_detected", "auth_required", "location_cn") else 1),
         "final_message": raw_message,
         "binding_nonce": nonce,
         "contract": run_gpt.contract_info(),
@@ -1231,7 +1648,7 @@ def main():
         "authority": {
             "head_before": head_before,
             "scope_violation": scope_violation,
-            "checkpoint_files": post_checkpoint,
+            "checkpoint_files": trusted_checkpoint_out,
             "allow_commit": bool(args.allow_commit),
         },
         "scope_receipt": scope_receipt,
@@ -1240,9 +1657,10 @@ def main():
             "intent_path": intent_path,
             "task_id": dispatch_task_id if intent_obj else None,
             "node_id": dispatch_node_id if intent_obj else None,
-            "attempt": args.attempt if intent_obj else None,
+            "attempt": verified_attempt if intent_obj else None,
             "supersedes_intent_id": intent_obj.get("supersedes_intent_id") if intent_obj else None,
             "supersedes_request_id": intent_obj.get("supersedes_request_id") if intent_obj else None,
+            "supersession_proof": intent_obj.get("supersession_proof") if intent_obj else None,
             "termination_proof": intent_obj.get("termination_proof") if intent_obj else None,
             "resumed_from_intent": resume_intent_obj.get("intent_id") if resume_intent_obj else None,
         } if (intent_obj or resume_intent_obj) else None,
@@ -1305,19 +1723,27 @@ def main():
             print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
     with open(record_path, "w", encoding="utf-8") as fh:
         json.dump(record, fh, ensure_ascii=False, indent=2)
-    if intent_path and intent_lock:
+    if intent_path and intent_lock and intent_obj:
         final_phase = "recorded" if status == "ok" else ("interrupted" if status in ("timeout", "incomplete") else "failed")
-        update_intent_phase(
-            intent_path,
-            intent_lock,
-            {
-                "phase": final_phase,
-                "checkpoint_files": post_checkpoint,
-                "known_partial_files": post_checkpoint,
-                "error_code": status if status != "ok" else None,
-                "blocked_reason": err if status != "ok" else None,
-            },
-        )
+        intent_updates = {
+            "phase": final_phase,
+            "error_code": status if status != "ok" else None,
+            "blocked_reason": err if status != "ok" else None,
+        }
+        if status == "ok" and not scope_violation:
+            intent_updates["checkpoint_files"] = post_checkpoint
+            intent_updates["known_partial_files"] = post_checkpoint
+        try:
+            update_intent_phase(
+                intent_path,
+                intent_lock,
+                intent_updates,
+                expected_intent_id=intent_obj["intent_id"],
+                expected_request_id=request_id,
+                expected_phases=("claimed", "submitting", "dispatched", "completed"),
+            )
+        except DispatchClaimError as exc:
+            print(f"[WARN] final intent update skipped ({exc.code}): {exc.message}", file=sys.stderr)
     if reserved and review_budget:
         review_budget.finalize(project, request_id)
     print(json.dumps(record, ensure_ascii=False))
@@ -1327,7 +1753,7 @@ def main():
         return 124
     if status == "schema-invalid":
         return 3
-    if status in ("model-mismatch", "scope-violation"):
+    if status in ("model-mismatch", "scope-violation", "interactive_window_detected", "auth_required", "location_cn"):
         return 4
     if scope_violation:
         return 4
