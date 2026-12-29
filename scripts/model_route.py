@@ -172,6 +172,44 @@ def _caps(record, model_id, setting):
     return caps
 
 
+def _gemini_block_reason(lane_cfg, state, slug=None):
+    """Return a blocking reason if Gemini is over budget, cooling, in error, or quota-exhausted."""
+    budget = cfg_mod.budget_block(lane_cfg, state, "gemini")
+    if budget:
+        return budget
+    lane_cooling = cfg_mod.cooling(state, "gemini")
+    if lane_cooling:
+        health = cfg_mod.provider_health(state, "gemini")
+        return (
+            f"cooling down for {cfg_mod.seconds_to_text(lane_cooling)} after "
+            f"{health.get('kind') or 'a failure'}: {health.get('reason') or ''}".strip()
+        )
+    health = cfg_mod.provider_health(state, "gemini")
+    if health.get("status") == "error":
+        kind = health.get("kind") or "error"
+        reason = health.get("reason") or "gemini lane is in error state"
+        return f"{kind}: {reason}"
+    quota_entry = (state.get("quota") or {}).get("gemini")
+    quota_data = (quota_entry.get("data")
+                  if isinstance(quota_entry, dict) and "data" in quota_entry
+                  else quota_entry)
+    if isinstance(quota_data, dict):
+        remaining = quota_data.get("remaining")
+        if (quota_data.get("exhausted") is True
+                or quota_data.get("tier") in ("exhausted", "blocked")
+                or (isinstance(remaining, (int, float)) and remaining <= 0)):
+            return "gemini quota exhausted"
+    if slug:
+        model_cooling = cfg_mod.cooling(state, "gemini", slug)
+        if model_cooling:
+            model_health = (state.get("models", {}).get(f"gemini/{slug}") or {})
+            return (
+                f"model cooling down for {cfg_mod.seconds_to_text(model_cooling)} "
+                f"after {model_health.get('kind') or 'a failure'}"
+            )
+    return None
+
+
 def catalog(cfg, state, project="."):
     """Every configured model as one entry, usable or not (with the reason).
 
@@ -194,6 +232,9 @@ def catalog(cfg, state, project="."):
             effort = efforts.get(slug) or lane_cfg.get("effort")
             if lane == "gemini" and slug == "auto":
                 effort = effort or "medium"
+            reason = None if enabled else f"lane {lane!r} is disabled"
+            if reason is None and lane == "gemini":
+                reason = _gemini_block_reason(lane_cfg, state, slug)
             entry = {
                 "id": f"{lane}:{slug}",
                 "lane": lane,
@@ -211,8 +252,8 @@ def catalog(cfg, state, project="."):
                 "effort": effort,
                 "source": "default" if slug == "auto" else "config",
                 "configured": enabled,
-                "usable": enabled,
-                "reason": None if enabled else f"lane {lane!r} is disabled",
+                "usable": enabled and reason is None,
+                "reason": reason,
                 "inTeam": True,
                 "capabilities": {
                     "vision": lane in ("codex", "gemini"),
@@ -434,6 +475,15 @@ def _lane_default(cfg, lane):
     return None
 
 
+def _role_configured_model(cfg, role):
+    raw = (cfg.get("roles") or {}).get(role)
+    if isinstance(raw, dict):
+        return _text(raw.get("model"))
+    if isinstance(raw, str):
+        return _text(raw)
+    return ""
+
+
 def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project=".",
           read_quota=True, force_quota=False, max_fallback=None,
           allow_unknown_family=False):
@@ -477,7 +527,7 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
     quota = quota_snapshot(cfg, state, project, read=read_quota, force=force_quota)
     tier = quota.get("tier")
 
-    role_model = _text(((cfg.get("roles") or {}).get(role) or {}).get("model"))
+    role_model = _role_configured_model(cfg, role)
     if pin:
         preferred = _text(pin)
     elif role_model and role_model != "auto":
@@ -577,6 +627,11 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
             raise RouteError(f"--pin {target!r} is not in this project's catalog; "
                              f"`models.py list` shows the ids")
         if not entry.get("usable"):
+            if role == "produce":
+                raise RouteError(
+                    f"gemini_unavailable: --pin {target!r} is unusable "
+                    f"(owner remains 'gemini'; fallback to dsh is forbidden): {entry.get('reason')}"
+                )
             raise RouteError(f"--pin {target!r} is unusable: {entry.get('reason')}")
         reason = next((why for mid, why in excluded if mid == target), None)
         if reason:
@@ -696,6 +751,11 @@ def route(cfg, state, role, needs=None, exclude_families=(), pin=None, project="
 
     if not ordered:
         detail = "; ".join(f"{mid}: {why}" for mid, why in excluded[:8]) or "no providers configured"
+        if role == "produce":
+            raise RouteError(
+                f"gemini_unavailable: no usable model for role 'produce' "
+                f"(owner remains 'gemini'; fallback to dsh is forbidden): {detail}"
+            )
         raise RouteError(f"no usable model for role {role!r} ({detail})")
 
     primary = ordered[0]
@@ -760,7 +820,7 @@ def chain_models(name, cfg):
     return models, _text(chain.get("strategy")) or "fallback", int(chain.get("stickyLimit") or 1)
 
 
-def plan_chain(name, cfg, state, project=".", read_quota=True):
+def plan_chain(name, cfg, state, project=".", read_quota=True, role=None):
     """Resolve a chain into an ordered list of ids plus the reasons links dropped.
 
     Strategies mirror the reference project: `fallback` is a fixed quality ladder;
@@ -784,6 +844,13 @@ def plan_chain(name, cfg, state, project=".", read_quota=True):
                             "reason": "the lead session cannot be called from a script; "
                                       "run that step in the session"})
             continue
+        if role and role in ROLE_LANES:
+            allowed = set(ROLE_LANES.get(role) or ())
+            if entry["lane"] not in allowed:
+                dropped.append({"id": model_id,
+                                "reason": f"policy_denied: role {role!r} is restricted to "
+                                          f"lane(s) {', '.join(sorted(allowed))}"})
+                continue
         if not entry.get("usable"):
             dropped.append({"id": model_id, "reason": entry.get("reason")})
             continue
