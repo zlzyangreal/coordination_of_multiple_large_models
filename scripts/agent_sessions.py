@@ -121,9 +121,12 @@ def task_owner_for(role: str | None, agent: str | None = None, lane: str | None 
     if r == "produce":
         a = str(agent or "").strip().lower()
         l = str(lane or "").strip().lower()
-        if a == "gemini" or l == "gemini":
+        if (a == "gemini" and l in ("", "gemini")) or (l == "gemini" and a in ("", "gemini")):
             return "gemini"
-        return "deepseek"
+        raise AgentSessionError(
+            "policy_denied",
+            f"role 'produce' belongs exclusively to gemini (got agent={agent!r}, lane={lane!r}); deepseek/gpt cannot produce",
+        )
     return "deepseek"
 
 
@@ -142,6 +145,10 @@ def session_file_path(project: str | os.PathLike[str], agent: str) -> str:
 
 def context_file_path(project: str | os.PathLike[str], agent: str) -> str:
     return str(agent_dir(project, agent) / "context.md")
+
+
+def recovery_capsule_file_path(project: str | os.PathLike[str], agent: str) -> str:
+    return str(agent_dir(project, agent) / "recovery_capsule.md")
 
 
 def _atomic_write_text(path: str | Path, text: str) -> str:
@@ -436,24 +443,143 @@ def select_session(
     )
 
 
+def _bound_capsule_text(text: str, limit: int) -> str:
+    clean = text.strip()
+    if not clean:
+        return ""
+    if len(clean) > limit:
+        clean = clean[: max(0, limit - 18)].rstrip() + "\n... [truncated]"
+    return clean
+
+
+def _read_bounded_capsule(path_str: str, tag: str, agent: str, limit: int) -> str:
+    path = Path(path_str)
+    if not path.is_file():
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    bounded = _bound_capsule_text(raw, limit)
+    if not bounded:
+        return ""
+    return f"<!-- {tag} agent={validate_agent(agent)} -->\n{bounded}\n<!-- /{tag} -->"
+
+
 def context_capsule(
     project: str | os.PathLike[str],
     agent: str,
     limit: int = DEFAULT_CAPSULE_LIMIT,
 ) -> str:
     """Return a bounded context capsule from `_work/agents/<agent>/context.md`, or ''."""
-    path = Path(context_file_path(project, agent))
-    if not path.is_file():
-        return ""
-    try:
-        text = path.read_text(encoding="utf-8-sig").strip()
-    except OSError:
-        return ""
-    if not text:
-        return ""
-    if len(text) > limit:
-        text = text[: max(0, limit - 18)].rstrip() + "\n... [truncated]"
-    return f"<!-- MMC-CONTEXT-CAPSULE agent={validate_agent(agent)} -->\n{text}\n<!-- /MMC-CONTEXT-CAPSULE -->"
+    return _read_bounded_capsule(context_file_path(project, agent), "MMC-CONTEXT-CAPSULE", agent, limit)
+
+
+def recovery_capsule(
+    project: str | os.PathLike[str],
+    agent: str,
+    limit: int = DEFAULT_CAPSULE_LIMIT,
+) -> str:
+    """Return a bounded interrupted-recovery capsule from `_work/agents/<agent>/recovery_capsule.md`, or ''."""
+    return _read_bounded_capsule(
+        recovery_capsule_file_path(project, agent), "MMC-RECOVERY-CAPSULE", agent, limit
+    )
+
+
+def _normalize_text_items(value: object) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value]
+    else:
+        items = [line.strip() for line in str(value).splitlines()]
+    return [item for item in items if item]
+
+
+def _normalize_partial_files(partial_files: object) -> list[tuple[str, str]]:
+    if not partial_files:
+        return []
+    result: list[tuple[str, str]] = []
+    if isinstance(partial_files, dict):
+        for file_path, digest in partial_files.items():
+            p = str(file_path or "").strip()
+            if p:
+                result.append((p, str(digest or "").strip() or "unknown"))
+        return result
+    if isinstance(partial_files, (list, tuple)):
+        for entry in partial_files:
+            if isinstance(entry, dict):
+                p = str(entry.get("path") or entry.get("file") or "").strip()
+                h = str(entry.get("sha256") or entry.get("hash") or entry.get("digest") or "").strip() or "unknown"
+                if p:
+                    result.append((p, h))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 1:
+                p = str(entry[0] or "").strip()
+                h = str(entry[1] or "").strip() if len(entry) >= 2 else ""
+                if p:
+                    result.append((p, h or "unknown"))
+            else:
+                p = str(entry or "").strip()
+                if p:
+                    result.append((p, "unknown"))
+    return result
+
+
+def build_recovery_capsule(
+    agent: str,
+    *,
+    prior_conversation_id: str | None = None,
+    work_package: str | None = None,
+    target_artifact: str | list[str] | tuple[str, ...] | None = None,
+    completed_steps: str | list[str] | tuple[str, ...] | None = None,
+    partial_files: object = None,
+    review_notes: str | list[str] | tuple[str, ...] | None = None,
+    request_id: str | None = None,
+    reason: str | None = None,
+    workspace: str | None = None,
+) -> str:
+    """Build structured markdown for an interrupted-recovery context capsule."""
+    key = validate_agent(agent)
+    spec = AGENT_SPECS[key]
+    targets = _normalize_text_items(target_artifact)
+    steps = _normalize_text_items(completed_steps)
+    files = _normalize_partial_files(partial_files)
+    notes = _normalize_text_items(review_notes)
+
+    lines = [
+        f"## Interrupted Recovery Capsule ({key})",
+        f"- lane: {spec['lane']}",
+        f"- owner_role: {spec['owner_role']}",
+        f"- reuse_supported: {str(spec['reuse_supported']).lower()}",
+        f"- prior_conversation_id: {prior_conversation_id or '-'}",
+        f"- request_id: {request_id or '-'}",
+        f"- work_package: {work_package or '-'}",
+        f"- reason: {reason or 'interrupted'}",
+        f"- target_artifact: {', '.join(targets) if targets else '-'}",
+    ]
+    if workspace:
+        lines.append(f"- canonical_workspace: {workspace}")
+    lines.append(f"- updated_at: {now_iso()}")
+
+    lines.extend(["", "### Completed Steps Summary"])
+    if steps:
+        lines.extend(f"- {step}" for step in steps)
+    else:
+        lines.append("- (none recorded)")
+
+    lines.extend(["", "### Known Partially Changed Files"])
+    if files:
+        lines.extend(f"- {path} | sha256={digest}" for path, digest in files)
+    else:
+        lines.append("- (none recorded)")
+
+    lines.extend(["", "### GPT Review & Constraint Notes"])
+    if notes:
+        lines.extend(f"- {note}" for note in notes)
+    else:
+        lines.append("- (none recorded)")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _render_context_md(
@@ -461,6 +587,7 @@ def _render_context_md(
     workspace: str,
     history: list[dict],
     latest_summary: str | None = None,
+    recovery_section: str | None = None,
 ) -> str:
     spec = AGENT_SPECS[agent]
     recent = history[-MAX_CONTEXT_ENTRIES:]
@@ -469,6 +596,7 @@ def _render_context_md(
         "",
         f"- lane: {spec['lane']}",
         f"- owner_role: {spec['owner_role']}",
+        f"- reuse_supported: {str(spec['reuse_supported']).lower()}",
         f"- canonical_workspace: {workspace}",
         f"- updated_at: {now_iso()}",
         "",
@@ -485,7 +613,81 @@ def _render_context_md(
         clean = " ".join(str(latest_summary).split())[:360]
         if clean:
             lines.extend(["", "## Latest Conclusion Snippet", clean])
+    if recovery_section:
+        lines.extend(["", recovery_section.strip()])
     return "\n".join(lines).rstrip() + "\n"
+
+
+def write_recovery_capsule(
+    project: str | os.PathLike[str],
+    agent: str,
+    *,
+    prior_conversation_id: str | None = None,
+    work_package: str | None = None,
+    target_artifact: str | list[str] | tuple[str, ...] | None = None,
+    completed_steps: str | list[str] | tuple[str, ...] | None = None,
+    partial_files: object = None,
+    review_notes: str | list[str] | tuple[str, ...] | None = None,
+    request_id: str | None = None,
+    reason: str | None = None,
+    workspace: str | None = None,
+    limit: int = DEFAULT_CAPSULE_LIMIT,
+) -> dict:
+    """Persist structured recovery context to `recovery_capsule.md` and `context.md`."""
+    key = validate_agent(agent)
+    spec = AGENT_SPECS[key]
+    proj_root = canonical_path(project)
+    lock_path = agent_dir(proj_root, key) / ".session.lock"
+
+    with _state_lock(lock_path):
+        existing_ws = load_workspace(proj_root, key) or {}
+        existing_sess = load_session(proj_root, key) or {}
+        active = existing_sess.get("active") if isinstance(existing_sess.get("active"), dict) else {}
+        history = list(existing_sess.get("history") or [])
+
+        ws_raw = workspace or active.get("workspace") or existing_ws.get("canonical_workspace") or proj_root
+        ws_canon = canonical_path(ws_raw)
+        prior_cid = prior_conversation_id or active.get("session_id") or existing_sess.get("session_id")
+
+        recovery_md = build_recovery_capsule(
+            key,
+            prior_conversation_id=prior_cid,
+            work_package=work_package,
+            target_artifact=target_artifact,
+            completed_steps=completed_steps,
+            partial_files=partial_files,
+            review_notes=review_notes,
+            request_id=request_id,
+            reason=reason,
+            workspace=ws_canon,
+        )
+        rec_path = _atomic_write_text(recovery_capsule_file_path(proj_root, key), recovery_md)
+        ctx_md = _render_context_md(
+            key,
+            ws_canon,
+            history,
+            recovery_section=recovery_md,
+        )
+        ctx_path = _atomic_write_text(context_file_path(proj_root, key), ctx_md)
+
+    bounded = _bound_capsule_text(recovery_md, limit)
+    tagged = (
+        f"<!-- MMC-RECOVERY-CAPSULE agent={key} -->\n{bounded}\n<!-- /MMC-RECOVERY-CAPSULE -->"
+        if bounded
+        else ""
+    )
+    return {
+        "agent": key,
+        "lane": spec["lane"],
+        "reuse_supported": spec["reuse_supported"],
+        "reuse_limitation": spec["reuse_limitation"],
+        "prior_conversation_id": prior_cid,
+        "work_package": work_package,
+        "target_artifact": _normalize_text_items(target_artifact),
+        "context_file": ctx_path,
+        "recovery_capsule_file": rec_path,
+        "capsule": tagged,
+    }
 
 
 def update_session(
