@@ -2044,14 +2044,48 @@ def cmd_call(args):
         with open(request_path, "w", encoding="utf-8") as fh:
             fh.write(prompt)
 
+    # The lead role is the session, not a callable model: a script must not
+    # produce as the lead (and must not substitute codex for it silently).
+    if args.role in ("lead", "mechanical", "plan"):
+        return fail(f"role {args.role!r} is not a generic call"
+                    + ("; use `models.py plan --requirements <file>`"
+                       if args.role == "plan" else
+                       f"; role {args.role!r} is the lead session itself"), 2)
+    role_source = "explicit" if args.role else "inferred"
+    if not args.role and (args.schema or args.envelope or args.result_path):
+        return fail("review flags require an explicit --role review|plan-review; an "
+                    "omitted role is production and runs the plan gate", 2)
+    effective_role = args.role or "produce"
+
     entries = model_route.catalog(cfg, state, project)
+    if args.model and effective_role != "probe":
+        requested_entry = model_route.find(entries, args.model)
+        requested_lane = (requested_entry.get("lane") if requested_entry is not None
+                          else (args.model.split(":", 1)[0] if ":" in args.model else None))
+        if requested_lane and not model_route.cfg_mod.role_lane_allowed(effective_role, requested_lane):
+            allowed = model_route.cfg_mod.ROLE_LANES.get(effective_role) or ()
+            return fail(f"policy_denied: role {effective_role!r} is restricted to "
+                        f"lane(s) {', '.join(allowed)}; {args.model!r} is not allowed", 2)
+
     dropped = []
     if args.chain:
         try:
+            if effective_role == "produce":
+                chain_model_ids, _, _ = model_route.chain_models(args.chain, cfg)
+                for mid in chain_model_ids:
+                    chain_entry = model_route.find(entries, mid)
+                    chain_lane = (chain_entry.get("lane") if chain_entry is not None
+                                  else (mid.split(":", 1)[0] if ":" in mid else None))
+                    if chain_lane == "dsh":
+                        allowed = model_route.cfg_mod.ROLE_LANES.get(effective_role) or ()
+                        return fail(
+                            f"policy_denied: role {effective_role!r} is restricted to "
+                            f"lane(s) {', '.join(allowed)}; chain {args.chain!r} "
+                            f"routes production to {mid!r}", 2)
             plan = model_route.plan_chain(args.chain, cfg, state, project,
                                           read_quota=not args.no_quota)
         except model_route.RouteError as exc:
-            return fail(str(exc), 3)
+            return fail(str(exc), 2 if "policy_denied" in str(exc) else 3)
         dropped = plan["dropped"]
         links = plan["links"]
         if not links:
@@ -2071,7 +2105,7 @@ def cmd_call(args):
                 project=project, read_quota=not args.no_quota,
                 allow_unknown_family=args.allow_unknown_family)
         except model_route.RouteError as exc:
-            return fail(str(exc), 3)
+            return fail(str(exc), 2 if "policy_denied" in str(exc) else 3)
         links = [plan["primary"]] + plan["fallback"]
     elif args.model:
         entry = model_route.find(entries, args.model)
@@ -2088,18 +2122,6 @@ def cmd_call(args):
     else:
         return fail("choose --model, --chain or --role", 2)
 
-    # The lead role is the session, not a callable model: a script must not
-    # produce as the lead (and must not substitute codex for it silently).
-    if args.role in ("lead", "mechanical", "plan"):
-        return fail(f"role {args.role!r} is not a generic call"
-                    + ("; use `models.py plan --requirements <file>`"
-                       if args.role == "plan" else
-                       f"; role {args.role!r} is the lead session itself"), 2)
-    role_source = "explicit" if args.role else "inferred"
-    if not args.role and (args.schema or args.envelope or args.result_path):
-        return fail("review flags require an explicit --role review|plan-review; an "
-                    "omitted role is production and runs the plan gate", 2)
-    effective_role = args.role or "produce"
     if effective_role != "probe":
         for entry in links:
             if not model_route.cfg_mod.role_lane_allowed(effective_role, entry.get("lane")):
@@ -2120,9 +2142,6 @@ def cmd_call(args):
                         f"or --role review", 2)
         if not (args.model or args.chain):
             return fail("role 'probe' needs an explicit --model or --chain", 2)
-    if effective_role == "produce" and links and links[0]["lane"] == "dsh" and args.role:
-        return fail("the quota tier assigns production to the lead; do the work in the "
-                    "session (or pin a codex/HTTP model explicitly).", 2)
     if effective_role in ("review", "plan-review"):
         missing = [flag for flag, value in (("--schema", args.schema),
                                             ("--envelope", args.envelope),
