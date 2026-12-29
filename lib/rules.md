@@ -1,8 +1,8 @@
-# Multi-model coordination contract (v3.4.0)
+# Multi-model coordination contract (v3.4.2)
 
 Read this before acting. Then call `coordination({action:"contract"})`; until then the host denies every other tool call.
 
-1. **Human-owned, one lead.** The human project owner retains major decisions and final approval. One lead — the DeepSeek execution supervisor — owns the deliverable; other models are roles, not co-commanders.
+1. **Human-owned, one lead.** The human project owner retains major decisions and final approval. One lead — the DeepSeek execution supervisor — owns governance, scheduling, board maintenance, dispatch, lightweight `delivery-check`, tracking and delivery summary, and never produces artifacts; other models are roles, not co-commanders.
 
 2. **Production ≠ review.** A producer never signs off its own artifact. Advisory work the lead adopts (designs, outlines, scaffolds, patches, sample text) counts as production for the units it shapes: findings there are `origin: advisory-derived` and never count as independent review.
 
@@ -18,11 +18,11 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 8. **Version is hash + mtime.** Reviewer must echo `artifact_mtime`; a mismatch means wrong version, discard the round.
 
-9. **Persist every call.** GPT review/plan-review goes through `scripts/run_gpt.py`; Gemini production through `scripts/run_gemini.py`; DeepSeek planning, supervision and production stay in the DSH host session. No protected path uses an ephemeral production call. An ephemeral call leaves an incomplete audit trail; `--probe` is connectivity only.
+9. **Persist every call.** GPT review/plan-review goes through `scripts/run_gpt.py`; Gemini production through `scripts/run_gemini.py`; DeepSeek supervision, planning-dispatch, board governance and lightweight `delivery-check` stay in the DSH host session (no DeepSeek production). No protected path uses an ephemeral production call. An ephemeral call leaves an incomplete audit trail; `--probe` is connectivity only.
 
 10. **Pin the contract and the root.** `scripts/session.py pin` at session start records the version, absolute workspace root, drive, volume id and git HEAD. Compare each turn, log drift, never switch mid-session. A pin from another root/disk, or a legacy pin without identity, blocks work until re-pinned. Read only the pinned root's `_work`; never scan or merge a same-named directory on another disk. Delivery states "pinned vX (drive), repository vY".
 
-11. **Quota before routing.** Read the 5 h pool before choosing GPT's work; it governs GPT plan-review, code-review and acceptance allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the final visual gate when the artifact has one.
+11. **Quota before routing.** Read the 5 h pool before choosing GPT's work; it governs GPT plan-review, code-review and acceptance allocation and never silently replaces Gemini production (and DeepSeek never produces). Hold 8–12% for the final visual gate when the artifact has one.
 
 12. **Network before waiting.** TCP/proxy/short-call triage; report to the user instead of idling 20 minutes. Set `HTTPS_PROXY`/`HTTP_PROXY` for child processes when the host uses Clash: without it codex may retry WebSockets for minutes before falling back to HTTPS.
 
@@ -34,7 +34,7 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 16. **Delete temp files** (logs, intermediate builds, exports) when a stage ends.
 
-17. **Three protected call paths, one lane each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and `plan-review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`. `plan-review` still excludes the actual planner family, so GPT cannot review a GPT-authored plan. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute.
+17. **Three protected call paths, one lane each.** GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and `plan-review` to `codex:*`; `produce` and `vision` are fixed to `gemini:*` only and never `dsh:*` or `codex:*`. `plan-review` still excludes the actual planner family, so GPT cannot review a GPT-authored plan. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute.
 
 18. **Credentials never leave the store.** `models.py key set` writes a 0600 file (ACL-hardened on Windows); status output is `hasKey` + `…last4`; provider errors are redacted before print/log; a read-only view (`list`/`route`/`doctor`) never executes a configured credential command.
 
@@ -42,7 +42,7 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 20. **Team changes need a yes.** At task start run `models.py team scan`, show the candidates (availability, family, context/limits, verified state) and ask the user which may join. Add only approved candidates (`team add`), record refusals (`team decline`). The protected lanes `dsh`/`codex`/`gemini` and the fixed role policy are never team members and are not affected by team approval. A changed endpoint, wire, auth mode or model invalidates the scan; rescan and ask again. Never add a provider silently.
 
-21. **DeepSeek plans and dispatches; GPT reviews the plan.** The lead (DeepSeek execution supervisor) turns requirements into the technical route and development plan, decomposes tasks and dependencies, assigns producers, and owns the board, interfaces and integration. It may produce directly for specialist development, complex logic, tooling, small independent modules and fill-in work, but prioritizes supervision. The planner/dispatcher never signs off its own plan: GPT gives the independent strategic review before production, and the plan gate applies.
+21. **DeepSeek plans and dispatches; GPT reviews the plan.** The lead (DeepSeek execution supervisor) is a pure supervisor: it turns requirements into the technical route and development plan, decomposes tasks and dependencies, assigns Gemini as sole producer, owns the board, tracking, lightweight `delivery-check` and delivery summary, and never produces requirements analysis, design, code, tests, docs, release/integration, or silently takes over Gemini's work. The planner/dispatcher never signs off its own plan: GPT gives the independent strategic review before production, and the plan gate applies.
 
 22. **Plan first, and gate it.** `scripts/plan_gate.py check` binds the current plan hash/mtime, its envelope, its result and its call record, then compares the reviewer's family with the planner's (or the lead's, for a lead-authored plan). Every production call on any lane requires the reviewed plan; the runners (`models.py`, `run_gpt.py`, `run_gemini.py`) enforce it before credentials or network, and DeepSeek host production is tied to the reviewed plan on the orchestration board. No production waiver. Exit codes: 3 no review, 4 stale/mixed evidence, 5 an open high/medium finding, 6 not independent. A plan changes only by re-review.
 
@@ -50,7 +50,7 @@ Read this before acting. Then call `coordination({action:"contract"})`; until th
 
 24. **A reviewer must see behaviour.** The lead records tests with `scripts/test_evidence.py record -- <command>`; `build_envelope.py --test-evidence` embeds the record and adds each log as a review unit. When evidence exists, `validate_result.py` requires `test_refs` with the log hash and a verbatim excerpt that is present in the log but absent from the envelope summary. A review with no evidence is static-only and must say so.
 
-25. **Production evidence is exact.** Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT does not produce by default.
+25. **Production evidence is exact.** Every work package is produced by Gemini and names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. Before GPT `review` at S/A, the DeepSeek supervisor performs a lightweight `delivery-check` (format, path, hash, test-evidence presence) without replacing GPT's technical audit; each unit then needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery. DeepSeek never produces or holds a production-waiver path; probes never count and GPT does not produce by default.
 
 26. **Facts are versioned.** The facts pack carries `facts_version`, `facts_hash`, `frozen_at`. `facts_pack.py freeze|bump|check` is the only writer; a stale or unversioned pack cannot build an envelope; the runner rehashes before launch and the validator after; the result echoes `facts_version`. Any scope or budget change bumps the version and appends a version-log row.
 
