@@ -6,9 +6,25 @@ version is allowed to take effect. The plugin lives in the DSH right sidebar, so
 model choice and the version review all happen in the UI.
 
 - Repository: <https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- Version: 3.4.1 (2026-12-27)
+- Version: 3.4.2 (2026-12-29)
 - Offline self-test: 376 checks plus 59 hotpatch checks (`selftest_hotpatch.py`, mock providers, no network) and 66 Gemini/role checks; Node tests recorded in verification
 - Previous generation: `多模型协作Spec.md` v2.4.1, frozen and kept for reference only
+
+## What's new in 3.4.2 (coordination hotpatch)
+
+- **DeepSeek pure execution supervisor boundary (R4)**: Fixed three-role split — DeepSeek (V4.1 Flash / Thinking) is a pure execution supervisor responsible only for requirement breakdown and scheduling plans, board maintenance, task dispatch and handoff, lightweight delivery checks (`delivery-check`), progress tracking, and delivery summaries; it is **prohibited** from producing requirement analysis, proposals/designs, code, tests, documentation, or releases/integrations, and does not fall back to take over when Gemini is unavailable. Gemini (4 Hydrogen, Medium) is the **sole producer**. GPT (6.2 Sol, 6.3 Astra for complex tasks) is the **independent supervisor and strategic advisor**. Rules `1/9/11/17/21/25` are amended with approval and locked on both Python and JS sides against the `assets/rule-parent-v341.json` parent baseline chain.
+- **Lightweight `delivery-check` gate (R1)**: DeepSeek's initial check is downgraded to 4 lightweight delivery checks (`task_completed`, `artifacts_complete`, `basic_requirements_covered`, `verification_evidence_submitted`); once passed, the task goes immediately to GPT for independent review, GPT findings return directly to the original producer Gemini for remediation, and no second same-depth check is performed after GPT passes.
+- **Gemini background non-interactive execution (R2)**: `scripts/antigravity_local.py` (`ensure_background_runtime` / `--status`) and `scripts/run_gemini.py` support background connection/startup, task submission, status polling, and exact-model/persistent-grant/tool-capability verification without a foreground window, terminal occupancy, or manual input; due to Antigravity's public API limitations, `reuse_supported:false` continues to be recorded honestly.
+- **Multi-model interruption & one-command "continue" recovery (R3)**: Added `scripts/recovery.py` to resume the entire multi-model workflow with a single "continue" — inspecting each model's status/progress/artifacts, waiting on in-flight tasks, skipping completed tasks, resuming original sessions first, migrating context and restarting under the original owner when unrecoverable, verifying dirty workspace ownership, and advancing newly unblocked dependencies without taking over others' work.
+
+### `delivery-check` and `recover` commands
+
+- **`delivery-check` (lightweight delivery check)**:
+  - Plugin entry: `coordination` tool `workflow` action (`op: "delivery-check"`), passing `task`, `node`, `artifact`, `commit`, `evidence_id`, `evidence_sha256`, and `checks` (`task_completed`, `artifacts_complete`, `basic_requirements_covered`, `verification_evidence_submitted`); `verdict` is derived server-side, and the host automatically completes the two-phase `delivery-check-confirm` / `delivery-check-abort` over a controlled proof channel.
+  - CLI entry: `python scripts/orchestration.py delivery-check --node <node> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha256> --checks-json <json> --supervisor-session <id> --supervisor-proof-stdin` (paired with `delivery-check-confirm` / `delivery-check-abort`).
+- **`recover` (one-command "continue" recovery)**:
+  - Plugin entry: `coordination` tool `workflow` action (`op: "recover"`, optional `task`).
+  - CLI entry: `python scripts/recovery.py recover --project <root> [--task <task_id>] [--json]`.
 
 ## What's new in 3.4.1 (coordination hotpatch)
 
@@ -55,11 +71,10 @@ model choice and the version review all happen in the UI.
 - **Protected local Gemini production**: `gemini:auto` runs through the local Google
   Antigravity app and `scripts/run_gemini.py`; startup preflight rejects CN-classified
   proxy egress, fresh CN refusal logs and unverifiable egress. There is no HTTP Gemini
-  second path. DeepSeek is the execution supervisor plus specialist development/integration
-  engineer; Gemini is the primary production engineer plus technical research/solution design
-  engineer (and remediates its own work); GPT is the independent supervisor and strategic advisor
-  and does not plan, produce or remediate by default. The human project owner retains major
-  decisions and final approval.
+  second path. DeepSeek is the pure execution supervisor (no production, remediation, or fallback
+  takeover); Gemini is the sole producer (and remediates its own work); GPT is the independent
+  supervisor and strategic advisor and does not plan, produce or remediate by default. The human
+  project owner retains major decisions and final approval.
 - **40-rule contract gate**, default OFF: ON injects the contract and registers a single
   `coordination` tool; until the session acknowledges it, every other tool call is denied by a
   host-level guard.
@@ -174,9 +189,13 @@ running. A fresh machine: `git clone https://github.com/zlzyangreal/coordination
 - `scripts/build_envelope.py`
 - `scripts/iteration.py`
 - `scripts/orchestration.py`
+- `scripts/recovery.py`
+- `scripts/agent_sessions.py`
+- `scripts/role_policy.py`
 - `scripts/families.py`
 - `scripts/eligibility.py`
 - `scripts/selftest_models.py`
+- `scripts/selftest_gemini.py`
 
 The full command table is in `SKILL.md`.
 
@@ -184,6 +203,7 @@ The full command table is in `SKILL.md`.
 
 | Version | Date | Change |
 |---|---|---|
+| 3.4.2 | 2026-12-29 | Hotpatch v3.4.2: DeepSeek pure execution supervisor boundary (Gemini sole producer, GPT independent review, approved rules 1/9/11/17/21/25 locked against parent baseline), lightweight two-phase `delivery-check` gate, Gemini background non-interactive execution (`antigravity_local.py` / `run_gemini.py`), and one-command "continue" recovery (`scripts/recovery.py` / `recover`) |
 | 3.2.0 | 2026-11-17 | Multi-task workflow panel on one page, typable model picker, rule-disabled options with reasons, one-click version review; 94 Node tests |
 | 3.1.0 | 2026-11-17 | Executable collaboration board (`orchestration.py`, T1–T11, I1–I8), live DAG, per-node model pin, receipt chain; 78 Node tests |
 | 3.0.0 | 2026-11-10 | DSH-native bundle: default-OFF switch, 40-rule contract gate, version lock with verified activation, declared optional extensions, local I0–I3 logs |
@@ -203,37 +223,37 @@ interception, OS sandbox or official certification is claimed.
 MIT licensed. The Python engine, references and schemas retain the project's v2.4.0 provenance;
 third-party plugins are never bundled.
 
-## v3.4.1 model positioning
+## v3.4.2 model positioning
 
-This follows the user's detailed role document:
+This follows the v3.4.2 pure-supervisor and sole-producer role boundaries:
 
-| Model | Default | Primary role | Secondary role |
+| Model | Default | Primary role | Responsibilities & boundaries |
 |---|---|---|---|
-| DeepSeek | V4.1 Flash (Thinking for complex tasks) | Execution supervisor | Specialist development and integration engineer |
-| Gemini | 4 Hydrogen (Medium) | Primary production engineer | Technical research and solution design engineer |
-| GPT | 6.2 Sol (Medium) | Independent supervisor | Strategic advisor |
-| Human | — | Project owner | Major decisions and final approval |
+| DeepSeek | V4.1 Flash (higher Thinking depth for complex tasks) | Pure execution supervisor | Governance, scheduling plan / WP table, board maintenance, task dispatch and handoff, lightweight `delivery-check`, progress tracking, and delivery summary (**prohibited from production and remediation**) |
+| Gemini | 4 Hydrogen (Medium) | Sole producer | Requirement analysis, technical research, solution design, documentation, code implementation, test writing and fixes, release/integration, and self-remediation (**prohibited from `plan`/`review`/`plan-review`/`delivery-check`**) |
+| GPT | 6.2 Sol (Medium; 6.3 Astra for complex tasks) | Independent supervisor and strategic advisor | `plan-review`, `review`, strategic risk assessment, and acceptance verification (**prohibited from planning, production, and remediation**) |
+| Human | — | Project owner | L1/L2 major decisions, hard constraint changes, budget/scope approval, release/push/activation, and final acceptance |
 
-- **DeepSeek:** requirements analysis, project goals/research direction, research integration,
-  feasibility assessment, technical route/development plan, task decomposition/dependencies,
-  dispatch, quota/resources, progress, interfaces and integration, scheduling remediation from
-  GPT findings, final report; specialist production covers algorithms, business logic, tools,
-  small independent modules, difficult bugs, interface adaptation/integration. Prefer calling
-  Gemini/GPT for their responsibilities; do not take over viable Gemini production/remediation.
-  Initial suggested production share: 30% (not a hard quota). `lead`, `mechanical` and `plan`
-  are fixed to `dsh:*`.
-- **Gemini:** technical material/official-docs/open-source research, codebase analysis, technology
-  selection, candidate solution/design documents, main implementation, edits/refactors/tests/debug,
-  and remediation of its own designs/documents/code after GPT review. Initial suggested production
-  share: 70%. Default `gemini:auto` (Hydrogen Low/Medium, complex upgrade Carbon); only
-  `run_gemini.py`, no HTTP second path.
-- **GPT:** technology-direction analysis, strategic advice on major decisions, independent plan
-  review/risk assessment, code/architecture/quality review, test-result audit, remediation
-  re-check and acceptance assessment. It does not plan, produce or remediate by default and is
-  used at key nodes instead of every edit. Default `gpt-6.2-sol` (Low/Medium), complex upgrade `gpt-6.3-astra`;
-  `review`/`plan-review` are fixed to `codex:*`, with `plan-review` excluding the actual
-  planner family. GPT-5.6 is no longer used.
-- **Human:** project owner; retains major decisions and final approval. Not a routable model
-  lane; authority is exercised through governance gates and package verification/activation.
-- DeepSeek production is subject to independent GPT review; DeepSeek's own initial check
-  never substitutes for quality acceptance.
+- **DeepSeek (pure execution supervisor):** requirement breakdown and research-direction clarity,
+  scheduling plan and WP table authoring, board maintenance, task dispatch and handoff, lightweight
+  `delivery-check`, progress tracking, blocker escalation, and delivery summary. **Prohibited** from
+  producing requirement analysis, technical proposals/design documents, code, tests, product docs,
+  releases, or integrations; **prohibited** from taking `work`/`integrate`/remediation nodes or
+  falling back to producer when Gemini is unavailable (the node keeps its original owner and is
+  marked blocked for user escalation).
+- **Gemini (sole producer):** handles all production work — requirement analysis, technical
+  material/official-docs/open-source research, codebase analysis, technology selection and solution
+  design documents, core and peripheral code implementation, test writing and fixes, releases and
+  integrations, and revising its own designs/documents/code after GPT review for re-review.
+- **GPT (independent supervisor and strategic advisor):** strategic advice on major decisions,
+  independent plan review (`plan-review`) and risk assessment, code/architecture/quality/test-result
+  audit, and remediation re-check (`review`). It does not plan, take over remediation of reviewed
+  work, participate in routine production, or replace human decisions.
+- **Human (project owner):** retains major technical decisions and final approval. Not a routable
+  model lane; authority is exercised through governance gates, user verification, and promotion
+  approval. See `docs/hotpatch-v342-design.md` for detailed hotpatch constraints, session/grant/recovery,
+  and gate designs.
+- **Boundary:** `plan-review` is fixed to the GPT strategic advisor lane with independence exclusion
+  based on the actual planner family; `produce`/`vision` are fixed to `gemini:*`; DeepSeek's
+  lightweight `delivery-check` verifies only the 4 basic delivery conditions and never substitutes
+  for independent GPT review.
