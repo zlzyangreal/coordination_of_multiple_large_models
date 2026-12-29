@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from typing import Any, NoReturn
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import authority  # noqa: E402
 import gate_common  # noqa: E402
 import role_policy  # noqa: E402
 import validate_result  # noqa: E402
@@ -134,6 +136,9 @@ NODE_ALLOWED_FIELDS = {
 TRUSTED_PROOF_ISSUERS = {"dsh_host", "governance_authority", "authority"}
 PROOF_MAX_TTL_SECONDS = 60
 V342_CUTOFF_ISO = "2026-12-28T00:00:00+08:00"
+EVIDENCE_PASS_STATUSES = {"ok", "pass", "passed", "success"}
+EVIDENCE_FAIL_STATUSES = {"fail", "failed", "error", "aborted", "rejected"}
+FILE_TYPE_PIPE = 0x0003
 
 
 class BoardError(Exception):
@@ -323,6 +328,7 @@ def load_board(project: str, task_id: str) -> dict[str, Any]:
         raise BoardError(4, "board history must be an array")
     if not isinstance(value.get("review_policy"), dict):
         raise BoardError(4, "board review_policy must be an object")
+    _validate_invariants(value)
     return value
 
 
@@ -436,16 +442,24 @@ def _parse_iso(value: Any, label: str = "timestamp") -> datetime:
     return dt
 
 
-def _proof_secret() -> str:
-    secret = os.environ.get("DSH_SUPERVISOR_PROOF_SECRET") or os.environ.get(
-        "DSH_GOVERNANCE_SECRET"
-    )
-    if not isinstance(secret, str) or not secret.strip():
-        raise BoardError(
-            4,
-            "supervisor_credential_missing: trusted supervisor signing secret is not configured",
-        )
-    return secret
+def _host_authority_records() -> list[dict[str, Any]]:
+    candidates: list[str] = []
+    if os.name == "nt":
+        prog_data = os.environ.get("ProgramData")
+        if prog_data:
+            candidates.append(os.path.join(prog_data, "DSH", "supervisor_authority.json"))
+    else:
+        candidates.append("/etc/dsh/supervisor_authority.json")
+    home_dir = os.path.expanduser("~")
+    if home_dir:
+        candidates.append(os.path.join(home_dir, ".dsh", "supervisor_authority.json"))
+    records: list[dict[str, Any]] = []
+    for path in candidates:
+        if os.path.isfile(path):
+            data = _read_json(path, "host supervisor authority")
+            if isinstance(data, dict):
+                records.append(data)
+    return records
 
 
 def _verify_proof_signature(proof: dict[str, Any], secret: str) -> None:
@@ -461,36 +475,161 @@ def _verify_proof_signature(proof: dict[str, Any], secret: str) -> None:
         raise BoardError(4, "supervisor_proof_invalid: proof signature verification failed")
 
 
-def _load_supervisor_binding(root: str, board: dict[str, Any]) -> str:
-    binding_path = os.path.join(root, SUPERVISOR_BINDING_PATH)
-    bound_session: str | None = None
-    if os.path.isfile(binding_path):
-        data = _read_json(binding_path, "supervisor binding")
-        if not isinstance(data, dict):
-            raise BoardError(4, "supervisor_binding_invalid: binding must be a JSON object")
-        if data.get("active") is False:
-            raise BoardError(4, "supervisor_binding_inactive: supervisor binding is inactive")
-        issuer = data.get("issuer")
-        if not isinstance(issuer, str) or issuer not in TRUSTED_PROOF_ISSUERS:
-            raise BoardError(
-                4,
-                "supervisor_binding_untrusted: binding issuer must be a trusted host or governance authority",
-            )
-        sid = data.get("supervisor_session")
-        if not isinstance(sid, str) or not sid.strip():
-            raise BoardError(4, "supervisor_binding_invalid: missing supervisor_session")
-        bound_session = sid.strip()
-    board_sid = board.get("supervisor_session")
-    if isinstance(board_sid, str) and board_sid.strip():
-        if bound_session is not None and board_sid.strip() != bound_session:
-            raise BoardError(4, "supervisor_binding_mismatch: board supervisor does not match project binding")
-        bound_session = board_sid.strip()
-    if not bound_session:
+def _resolve_supervisor_authority(
+    root: str, board: dict[str, Any], at: str
+) -> tuple[str, str]:
+    """Resolve bound supervisor session and verification key via trusted host/governance authority."""
+
+    expected_key_sha256: str | None = None
+    direct_key: str | None = None
+    authority_session: str | None = None
+    authority_verified = False
+
+    # 1. Check governance authority (mandate + control + pin + hash chains).
+    mandate, control, problem = authority.load_governance(root)
+    if problem is not None:
+        raise BoardError(4, f"supervisor_authority_invalid: governance error: {problem}")
+    if mandate is not None and control is not None:
+        if control.get("enabled") is not True or control.get("paused") is True:
+            raise BoardError(4, "supervisor_authority_inactive: governance is disabled or paused")
+        auth_block = mandate.get("authority") or {}
+        pin_data = gate_common.load_pin(root) or {}
+        pin_gov = pin_data.get("governance") if isinstance(pin_data, dict) else {}
+        key_sha = (
+            auth_block.get("supervisor_key_sha256")
+            or (pin_gov.get("supervisor_key_sha256") if isinstance(pin_gov, dict) else None)
+        )
+        if isinstance(key_sha, str) and HEX64_RE.fullmatch(key_sha):
+            expected_key_sha256 = key_sha.lower()
+            authority_verified = True
+        gov_sid = auth_block.get("supervisor_session")
+        if isinstance(gov_sid, str) and gov_sid.strip():
+            authority_session = gov_sid.strip()
+
+    # 2. Check trusted host authority store outside the project tree.
+    for host_auth in _host_authority_records():
+        if host_auth.get("active") is False:
+            continue
+        auth_root = host_auth.get("project_root")
+        if isinstance(auth_root, str) and auth_root.strip() and _norm(auth_root) != root:
+            continue
+        vkey = host_auth.get("verification_key")
+        ksha = host_auth.get("key_sha256")
+        if isinstance(vkey, str) and vkey.strip():
+            direct_key = vkey
+            expected_key_sha256 = hashlib.sha256(vkey.encode("utf-8")).hexdigest().lower()
+            authority_verified = True
+        elif isinstance(ksha, str) and HEX64_RE.fullmatch(ksha):
+            if expected_key_sha256 is None:
+                expected_key_sha256 = ksha.lower()
+            authority_verified = True
+        h_sid = host_auth.get("supervisor_session")
+        if isinstance(h_sid, str) and h_sid.strip() and authority_session is None:
+            authority_session = h_sid.strip()
+        if authority_verified:
+            break
+
+    if not authority_verified or not expected_key_sha256:
         raise BoardError(
             4,
-            "supervisor_binding_missing: no trusted supervisor session is bound to this project/board",
+            "supervisor_credential_missing: no trusted host or governance authority key is configured",
         )
-    return bound_session
+
+    verification_key = direct_key
+    if verification_key is None:
+        env_secret = os.environ.get("DSH_SUPERVISOR_PROOF_SECRET") or os.environ.get(
+            "DSH_GOVERNANCE_SECRET"
+        )
+        if not isinstance(env_secret, str) or not env_secret.strip():
+            raise BoardError(
+                4,
+                "supervisor_credential_missing: trusted supervisor signing key is not available",
+            )
+        actual_sha = hashlib.sha256(env_secret.encode("utf-8")).hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, expected_key_sha256):
+            raise BoardError(
+                4,
+                "supervisor_credential_untrusted: verification key does not match authority digest",
+            )
+        verification_key = env_secret
+
+    binding_path = os.path.join(root, SUPERVISOR_BINDING_PATH)
+    if not os.path.isfile(binding_path):
+        raise BoardError(
+            4,
+            "supervisor_binding_missing: no signed supervisor binding found for this project",
+        )
+    data = _read_json(binding_path, "supervisor binding")
+    if not isinstance(data, dict):
+        raise BoardError(4, "supervisor_binding_invalid: binding must be a JSON object")
+    if data.get("active") is False:
+        raise BoardError(4, "supervisor_binding_inactive: supervisor binding is inactive")
+    issuer = data.get("issuer")
+    if not isinstance(issuer, str) or issuer not in TRUSTED_PROOF_ISSUERS:
+        raise BoardError(
+            4,
+            "supervisor_binding_untrusted: binding issuer must be a trusted host or governance authority",
+        )
+    bind_root = data.get("project_root")
+    if not isinstance(bind_root, str) or _norm(bind_root) != root:
+        raise BoardError(4, "supervisor_binding_invalid: project_root mismatch")
+    if data.get("expires_at") is not None:
+        now_dt = _parse_iso(at)
+        exp_dt = _parse_iso(data.get("expires_at"), "binding expires_at")
+        if now_dt > exp_dt:
+            raise BoardError(4, "supervisor_binding_expired: supervisor binding has expired")
+    sid = data.get("supervisor_session")
+    if not isinstance(sid, str) or not sid.strip():
+        raise BoardError(4, "supervisor_binding_invalid: missing supervisor_session")
+    bound_session = sid.strip()
+    if authority_session is not None and bound_session != authority_session:
+        raise BoardError(
+            4,
+            "supervisor_binding_mismatch: binding session does not match authority session",
+        )
+    _verify_proof_signature(data, verification_key)
+
+    board_sid = board.get("supervisor_session")
+    if isinstance(board_sid, str) and board_sid.strip() and board_sid.strip() != bound_session:
+        raise BoardError(
+            4, "supervisor_binding_mismatch: board supervisor does not match authority binding"
+        )
+    return bound_session, verification_key
+
+
+def _authenticate_pipe_peer(handle: Any) -> int:
+    if os.name != "nt":
+        raise BoardError(4, "supervisor_proof_pipe_unsupported: named pipe channel requires Windows")
+    import ctypes.wintypes
+    import msvcrt
+
+    try:
+        osfhandle = msvcrt.get_osfhandle(handle.fileno())
+    except (OSError, ValueError) as exc:
+        raise BoardError(4, f"supervisor_proof_pipe_unauthenticated: invalid pipe handle: {exc}") from exc
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    file_type = kernel32.GetFileType(ctypes.wintypes.HANDLE(osfhandle))
+    if file_type != FILE_TYPE_PIPE:
+        raise BoardError(
+            4, "supervisor_proof_pipe_unauthenticated: target is not a Windows named pipe"
+        )
+    server_pid = ctypes.wintypes.ULONG(0)
+    ok = kernel32.GetNamedPipeServerProcessId(
+        ctypes.wintypes.HANDLE(osfhandle), ctypes.byref(server_pid)
+    )
+    if not ok or server_pid.value == 0:
+        raise BoardError(
+            4,
+            "supervisor_proof_pipe_unauthenticated: cannot establish named pipe peer identity",
+        )
+    expected_pid = os.getppid()
+    if expected_pid <= 0 or server_pid.value != expected_pid:
+        raise BoardError(
+            4,
+            "supervisor_proof_pipe_unauthenticated: named pipe server PID does not match parent host",
+        )
+    return int(server_pid.value)
 
 
 def _read_proof_from_channel(
@@ -499,6 +638,7 @@ def _read_proof_from_channel(
     channel_info: dict[str, Any] = {
         "mode": "stdin" if use_stdin else "pipe",
         "is_anonymous_stream": False,
+        "peer_authenticated": False,
         "closed": False,
     }
     raw_bytes = b""
@@ -510,7 +650,13 @@ def _read_proof_from_channel(
                 raise BoardError(4, "supervisor_proof_invalid: stdin cannot be a tty")
             fd = sys.stdin.fileno()
             st = os.fstat(fd)
-            channel_info["is_anonymous_stream"] = not stat.S_ISREG(st.st_mode)
+            if stat.S_ISREG(st.st_mode):
+                raise BoardError(
+                    4,
+                    "supervisor_proof_invalid: regular-file-backed stdin is rejected",
+                )
+            channel_info["is_anonymous_stream"] = stat.S_ISFIFO(st.st_mode) or not stat.S_ISREG(st.st_mode)
+            channel_info["peer_authenticated"] = bool(channel_info["is_anonymous_stream"])
             raw_bytes = sys.stdin.buffer.read()
             sys.stdin.close()
             channel_info["closed"] = True
@@ -525,8 +671,13 @@ def _read_proof_from_channel(
             raise BoardError(4, "supervisor_proof_pipe_invalid: invalid named pipe path")
         try:
             with open(pipe_name, "rb") as handle:
+                peer_pid = _authenticate_pipe_peer(handle)
+                channel_info["peer_authenticated"] = True
+                channel_info["peer_pid"] = peer_pid
                 raw_bytes = handle.read()
             channel_info["closed"] = True
+        except BoardError:
+            raise
         except OSError as exc:
             raise BoardError(4, f"supervisor_proof_pipe_error: {exc}") from exc
     else:
@@ -543,6 +694,17 @@ def _read_proof_from_channel(
     return payload, channel_info
 
 
+def _nonce_file_path(root: str, nonce: Any) -> str:
+    if not isinstance(nonce, str) or not nonce.strip() or not SAFE_TOKEN_RE.fullmatch(nonce) or ".." in nonce:
+        raise BoardError(4, "supervisor_proof_invalid: invalid nonce")
+    nonce_dir = os.path.join(root, NONCES_DIR)
+    os.makedirs(nonce_dir, exist_ok=True)
+    nonce_path = os.path.join(nonce_dir, f"{nonce}.used")
+    if not _within(nonce_path, root):
+        raise BoardError(4, "supervisor_proof_invalid: nonce path escapes project")
+    return nonce_path
+
+
 def _consume_nonce(
     root: str,
     nonce: Any,
@@ -552,37 +714,68 @@ def _consume_nonce(
     node_id: str,
     request_id: str,
     at: str,
-) -> str:
-    if not isinstance(nonce, str) or not nonce.strip() or not SAFE_TOKEN_RE.fullmatch(nonce) or ".." in nonce:
-        raise BoardError(4, "supervisor_proof_invalid: invalid nonce")
-    nonce_dir = os.path.join(root, NONCES_DIR)
-    os.makedirs(nonce_dir, exist_ok=True)
-    nonce_path = os.path.join(nonce_dir, f"{nonce}.used")
-    if not _within(nonce_path, root):
-        raise BoardError(4, "supervisor_proof_invalid: nonce path escapes project")
+    attempt: int | None = None,
+    pending_revision: int | None = None,
+    state: str = "committed",
+    allow_in_progress_recovery: bool = False,
+) -> tuple[str, bool]:
+    nonce_path = _nonce_file_path(root, nonce)
+    record = {
+        "nonce": nonce,
+        "op": op,
+        "task_id": task_id,
+        "node_id": node_id,
+        "attempt": attempt,
+        "request_id": request_id,
+        "pending_revision": pending_revision,
+        "state": state,
+        "consumed_at": at,
+    }
     try:
         fd = os.open(nonce_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
+        if allow_in_progress_recovery:
+            try:
+                existing = _read_json(nonce_path, "nonce record")
+            except BoardError:
+                existing = None
+            if (
+                isinstance(existing, dict)
+                and existing.get("state") == "in_progress"
+                and existing.get("op") == op
+                and existing.get("task_id") == task_id
+                and existing.get("node_id") == node_id
+                and existing.get("attempt") == attempt
+                and existing.get("request_id") == request_id
+                and existing.get("pending_revision") == pending_revision
+            ):
+                return nonce_path, True
         raise BoardError(4, "nonce_replayed: proof nonce has already been consumed") from None
     except OSError as exc:
         raise BoardError(1, f"cannot record nonce consumption: {exc}") from exc
     try:
-        record = json.dumps(
-            {
-                "nonce": nonce,
-                "op": op,
-                "task_id": task_id,
-                "node_id": node_id,
-                "request_id": request_id,
-                "consumed_at": at,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        ).encode("utf-8")
-        os.write(fd, record)
+        os.write(fd, _canonical_bytes(record))
     finally:
         os.close(fd)
-    return nonce
+    return nonce_path, False
+
+
+def _finalize_nonce(nonce_path: str) -> None:
+    try:
+        record = _read_json(nonce_path, "nonce record")
+        if isinstance(record, dict):
+            record["state"] = "committed"
+            _write_gate_confirm(nonce_path, record)
+    except (BoardError, OSError):
+        pass
+
+
+def _rollback_nonce(nonce_path: str | None) -> None:
+    if nonce_path and os.path.exists(nonce_path):
+        try:
+            os.unlink(nonce_path)
+        except OSError:
+            pass
 
 
 def _gate_confirm_path(root: str, task_id: str, node_id: str, attempt: int) -> str:
@@ -646,6 +839,146 @@ def _resolve_evidence_file(root: str, evidence_id: str) -> str:
         if _within(normed, root) and os.path.isfile(normed):
             return normed
     raise BoardError(4, f"evidence_not_found: cannot find evidence file for {evidence_id}")
+
+
+def _validate_evidence_applicability(
+    root: str,
+    ev_abs: str,
+    *,
+    artifact_abs: str,
+    artifact_sha256: str,
+    commit: str,
+    node: dict[str, Any],
+) -> None:
+    """Verify evidence has a successful validation outcome and applies to this artifact/commit/WP."""
+
+    node_id = str(node.get("id") or "")
+    rel_artifact = os.path.relpath(artifact_abs, root).replace(os.sep, "/")
+    artifact_base = os.path.basename(artifact_abs)
+
+    if ev_abs.lower().endswith(".json"):
+        ev = _read_json(ev_abs, "evidence file")
+        if not isinstance(ev, dict):
+            raise BoardError(4, "evidence_invalid: JSON evidence must be an object")
+
+        # Outcome must be successful.
+        if ev.get("ok") is False:
+            raise BoardError(4, "evidence_failed: evidence reports ok=false")
+        status_val = ev.get("status")
+        if isinstance(status_val, str) and status_val.strip().lower() in EVIDENCE_FAIL_STATUSES:
+            raise BoardError(4, f"evidence_failed: evidence status is {status_val}")
+        verdict_val = ev.get("verdict")
+        if isinstance(verdict_val, str) and verdict_val.strip().lower() in EVIDENCE_FAIL_STATUSES:
+            raise BoardError(4, f"evidence_failed: evidence verdict is {verdict_val}")
+        for rc_key in ("exit_code", "returncode"):
+            if rc_key in ev and ev[rc_key] is not None and ev[rc_key] != 0:
+                raise BoardError(4, f"evidence_failed: evidence {rc_key} is {ev[rc_key]}")
+
+        has_positive_outcome = (
+            ev.get("ok") is True
+            or (isinstance(status_val, str) and status_val.strip().lower() in EVIDENCE_PASS_STATUSES)
+            or (isinstance(verdict_val, str) and verdict_val.strip().lower() in EVIDENCE_PASS_STATUSES)
+            or ev.get("exit_code") == 0
+            or ev.get("returncode") == 0
+        )
+        if not has_positive_outcome:
+            raise BoardError(
+                4,
+                "evidence_unverified: JSON evidence lacks a successful validation outcome",
+            )
+
+        # Applicability: any declared binding must match, and at least one binding must match.
+        matched_bindings = 0
+        for art_key in ("artifact", "produce_artifact", "target_artifact", "file"):
+            if ev.get(art_key):
+                if _input_path(root, str(ev[art_key])) != artifact_abs:
+                    raise BoardError(4, f"evidence_mismatch: {art_key} does not match artifact")
+                matched_bindings += 1
+        for hash_key in ("artifact_sha256", "artifact_hash", "produce_artifact_hash"):
+            if ev.get(hash_key):
+                if str(ev[hash_key]).lower() != artifact_sha256.lower():
+                    raise BoardError(4, f"evidence_mismatch: {hash_key} does not match artifact")
+                matched_bindings += 1
+        for commit_key in ("commit", "head_commit", "git_commit"):
+            if ev.get(commit_key):
+                if str(ev[commit_key]).strip() != commit:
+                    raise BoardError(4, f"evidence_mismatch: {commit_key} does not match commit")
+                matched_bindings += 1
+        for wp_key in ("work_package", "node_id"):
+            if ev.get(wp_key):
+                if str(ev[wp_key]).strip() != node_id:
+                    raise BoardError(4, f"evidence_mismatch: {wp_key} does not match node {node_id}")
+                matched_bindings += 1
+        if matched_bindings == 0:
+            raise BoardError(
+                4,
+                "evidence_not_applicable: JSON evidence has no binding to artifact, commit, or node",
+            )
+    else:
+        try:
+            with open(ev_abs, "r", encoding="utf-8-sig") as handle:
+                text = handle.read()
+        except (OSError, UnicodeError) as exc:
+            raise BoardError(4, f"evidence_unreadable: {exc}") from exc
+        if not text.strip():
+            raise BoardError(4, "evidence_invalid: evidence file is empty")
+        if not any(tok and tok in text for tok in (rel_artifact, artifact_base, commit, node_id)):
+            raise BoardError(
+                4,
+                "evidence_not_applicable: evidence file does not reference artifact, commit, or node",
+            )
+
+
+def _verify_supervisor_proof_envelope(
+    proof: dict[str, Any],
+    *,
+    expected_op: str,
+    bound_session: str,
+    root: str,
+    task_id: str,
+    node: dict[str, Any],
+    at: str,
+    expected_revision: int | None = None,
+    expected_request_id: str | None = None,
+    cli_request_id: str | None = None,
+) -> str:
+    if proof.get("issuer") not in TRUSTED_PROOF_ISSUERS:
+        raise BoardError(4, "supervisor_proof_untrusted: untrusted proof issuer")
+    if proof.get("op") != expected_op:
+        raise BoardError(4, "supervisor_proof_invalid: op mismatch")
+    if proof.get("supervisor_session") != bound_session:
+        raise BoardError(4, "supervisor_proof_invalid: supervisor_session mismatch")
+    proof_root = proof.get("project_root")
+    if not isinstance(proof_root, str) or _norm(proof_root) != root:
+        raise BoardError(4, "supervisor_proof_invalid: project_root mismatch")
+    if proof.get("task_id") != task_id or proof.get("node_id") != node["id"]:
+        raise BoardError(4, "supervisor_proof_invalid: task_id or node_id mismatch")
+    if proof.get("attempt") != node.get("attempt"):
+        raise BoardError(4, "supervisor_proof_invalid: attempt missing or mismatch")
+    if expected_revision is not None:
+        rev_val = proof.get("expected_revision")
+        if rev_val is None and expected_op == "delivery-check-confirm":
+            rev_val = proof.get("pending_revision")
+        if rev_val != expected_revision:
+            raise BoardError(4, "supervisor_proof_invalid: expected_revision missing or mismatch")
+
+    now_dt = _parse_iso(at)
+    issued_dt = _parse_iso(proof.get("issued_at"), "issued_at")
+    expires_dt = _parse_iso(proof.get("expires_at"), "expires_at")
+    if expires_dt <= issued_dt or (expires_dt - issued_dt) > timedelta(seconds=PROOF_MAX_TTL_SECONDS):
+        raise BoardError(4, "supervisor_proof_invalid: proof TTL exceeds maximum 60s")
+    if now_dt > expires_dt or issued_dt > now_dt + timedelta(seconds=5):
+        raise BoardError(4, "supervisor_proof_expired: proof is expired or not yet valid")
+
+    request_id = proof.get("request_id")
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise BoardError(4, "supervisor_proof_invalid: missing request_id")
+    request_id = request_id.strip()
+    if expected_request_id is not None and request_id != expected_request_id:
+        raise BoardError(4, "supervisor_proof_invalid: request_id mismatch")
+    if cli_request_id is not None and str(cli_request_id).strip() != request_id:
+        raise BoardError(4, "supervisor_proof_invalid: --request-id does not match proof request_id")
+    return request_id
 
 
 def _validate_checks_dict(checks: Any) -> dict[str, bool]:
@@ -761,46 +1094,144 @@ def _legacy_exempt_valid(
     review_obj = review_node.get("review")
     if not isinstance(review_obj, dict) or review_obj.get("attempt") != producer.get("attempt"):
         return False
+
+    cutoff = _parse_iso(V342_CUTOFF_ISO, "cutoff")
+    task_id = board.get("task_id")
+    producer_id = producer.get("id")
+    review_id = review_node.get("id")
+    attempt = producer.get("attempt")
+    prod_res = producer.get("result") if isinstance(producer.get("result"), dict) else {}
+    prod_artifact_abs: str | None = None
+    if isinstance(prod_res.get("artifact"), str) and prod_res["artifact"].strip():
+        try:
+            prod_artifact_abs = _input_path(root, prod_res["artifact"])
+        except BoardError:
+            return False
+
     calls_dir = os.path.join(root, "_work", "calls")
     if not os.path.isdir(calls_dir):
         return False
-    cutoff = _parse_iso(V342_CUTOFF_ISO, "cutoff")
-    has_pre_cutoff_gpt_call = False
-    try:
-        for fname in os.listdir(calls_dir):
-            if not fname.endswith(".json"):
+
+    req_id = review_obj.get("request_id")
+    candidate_files: list[str] = []
+    if isinstance(req_id, str) and req_id.strip() and TASK_RE.fullmatch(req_id.strip()):
+        candidate_files = [f"{req_id.strip()}.json"]
+    else:
+        try:
+            candidate_files = [f for f in os.listdir(calls_dir) if f.endswith(".json")]
+        except OSError:
+            return False
+
+    matched_call_id: str | None = None
+    for fname in candidate_files:
+        fpath = os.path.join(calls_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8-sig") as handle:
+                call = json.load(handle)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(call, dict) or call.get("role") != "review":
+            continue
+        if call.get("status") not in {None, "ok"}:
+            continue
+        is_gpt = call.get("task_owner") == "gpt" or role_policy.is_gpt_assignee(
+            {"lane": str(call.get("lane") or ""), "model": str(call.get("model") or "")}
+        )
+        if not is_gpt:
+            continue
+        ts = call.get("started_at") or call.get("finished_at") or call.get("at")
+        if not isinstance(ts, str) or not ts.strip():
+            continue
+        try:
+            if _parse_iso(ts) >= cutoff:
                 continue
-            fpath = os.path.join(calls_dir, fname)
+        except BoardError:
+            continue
+
+        # Bind call / envelope to exact board, node, attempt, and artifact.
+        call_task = call.get("board_task")
+        call_node = call.get("board_node")
+        call_attempt = call.get("attempt")
+        env_ref = call.get("envelope_path") or call.get("envelope") or call.get("envelope_file")
+        env_dict: dict[str, Any] = {}
+        if isinstance(env_ref, str) and env_ref.strip():
             try:
-                with open(fpath, "r", encoding="utf-8-sig") as handle:
-                    call = json.load(handle)
-            except (OSError, UnicodeError, json.JSONDecodeError):
+                env_abs = _input_path(root, env_ref)
+                if os.path.isfile(env_abs):
+                    env_dict = _load_envelope_dict(env_abs)
+            except (BoardError, OSError, ValueError, json.JSONDecodeError):
                 continue
-            if not isinstance(call, dict):
-                continue
-            if call.get("role") != "review":
-                continue
-            is_gpt = call.get("task_owner") == "gpt" or role_policy.is_gpt_assignee(
-                {"lane": str(call.get("lane") or ""), "model": str(call.get("model") or "")}
+        bound_task = env_dict.get("board_task") or call_task
+        bound_node = env_dict.get("board_node") or call_node
+        bound_attempt = env_dict.get("attempt") if env_dict.get("attempt") is not None else call_attempt
+        if bound_task != task_id or bound_node != producer_id or bound_attempt != attempt:
+            continue
+        if prod_artifact_abs is not None:
+            call_art = (
+                env_dict.get("artifact")
+                or env_dict.get("produce_artifact")
+                or call.get("artifact")
+                or call.get("produce_artifact")
             )
-            if not is_gpt:
+            if not isinstance(call_art, str) or not call_art.strip():
                 continue
-            ts = call.get("started_at") or call.get("finished_at") or call.get("at")
-            if isinstance(ts, str) and ts.strip():
-                try:
-                    if _parse_iso(ts) < cutoff:
-                        has_pre_cutoff_gpt_call = True
-                        break
-                except BoardError:
+            try:
+                if _input_path(root, call_art) != prod_artifact_abs:
                     continue
-    except OSError:
+            except BoardError:
+                continue
+        matched_call_id = str(call.get("request_id") or fname[:-5])
+        break
+
+    if not matched_call_id:
         return False
-    if not has_pre_cutoff_gpt_call:
-        return False
+
+    # Require an audit record specifically bound to this board/node/attempt before cutoff.
     events_path = os.path.join(root, EVENTS_PATH)
-    has_events = os.path.isfile(events_path) and os.path.getsize(events_path) > 0
-    has_history = len(board.get("history") or []) > 0
-    return has_events or has_history
+    if os.path.isfile(events_path):
+        try:
+            with open(events_path, "r", encoding="utf-8-sig") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_ts = ev.get("at")
+                    if not isinstance(ev_ts, str):
+                        continue
+                    try:
+                        if _parse_iso(ev_ts) >= cutoff:
+                            continue
+                    except BoardError:
+                        continue
+                    if ev.get("task_id") == task_id and ev.get("node_id") in {producer_id, review_id}:
+                        if ev.get("attempt") is None or ev.get("attempt") == attempt:
+                            return True
+        except OSError:
+            pass
+
+    for h in board.get("history") or []:
+        if not isinstance(h, dict):
+            continue
+        h_ts = h.get("at")
+        if not isinstance(h_ts, str):
+            continue
+        try:
+            if _parse_iso(h_ts) >= cutoff:
+                continue
+        except BoardError:
+            continue
+        detail = str(h.get("detail") or "")
+        if f"node={review_id}" in detail or f"producer={producer_id}" in detail or f"node={producer_id}" in detail:
+            return True
+    return False
 
 
 def _delivery_check_status(
@@ -1062,11 +1493,42 @@ def _validate_invariants(board: dict[str, Any]) -> None:
                 for entry in fb_hist:
                     if not isinstance(entry, dict):
                         raise BoardError(4, f"invalid fallback_history entry on node {node['id']}")
+                    from_owner = entry.get("from_owner")
+                    from_assignee = entry.get("from_assignee")
                     to_owner = entry.get("to_owner")
                     to_assignee = entry.get("to_assignee")
-                    if to_owner in {"deepseek", "gpt"} or role_policy.is_deepseek_assignee(to_assignee) or role_policy.is_gpt_assignee(to_assignee):
+                    if from_owner is not None and from_owner != "gemini":
                         raise BoardError(
-                            4, f"work/integrate node {node['id']} fallback_history cannot reassign to DeepSeek or GPT"
+                            4, f"work/integrate node {node['id']} fallback_history source owner must be gemini"
+                        )
+                    if isinstance(from_assignee, dict) and (
+                        from_assignee.get("lane") or from_assignee.get("model") or from_assignee.get("provider")
+                    ):
+                        if role_policy.normalize_owner(from_assignee) != "gemini":
+                            raise BoardError(
+                                4, f"work/integrate node {node['id']} fallback_history source must resolve to gemini"
+                            )
+                    if to_owner is not None and to_owner != "gemini":
+                        raise BoardError(
+                            4, f"work/integrate node {node['id']} fallback_history destination owner must be gemini"
+                        )
+                    if isinstance(to_assignee, dict) and (
+                        to_assignee.get("lane") or to_assignee.get("model") or to_assignee.get("provider")
+                    ):
+                        if role_policy.normalize_owner(to_assignee) != "gemini":
+                            raise BoardError(
+                                4, f"work/integrate node {node['id']} fallback_history destination must resolve to gemini"
+                            )
+                    if (
+                        to_owner in {"deepseek", "gpt"}
+                        or role_policy.is_deepseek_assignee(to_assignee)
+                        or role_policy.is_gpt_assignee(to_assignee)
+                        or from_owner in {"deepseek", "gpt"}
+                        or role_policy.is_deepseek_assignee(from_assignee)
+                        or role_policy.is_gpt_assignee(from_assignee)
+                    ):
+                        raise BoardError(
+                            4, f"work/integrate node {node['id']} fallback_history cannot involve DeepSeek or GPT"
                         )
             dc = node.get("delivery_check")
             if dc is not None:
@@ -1088,6 +1550,15 @@ def _validate_invariants(board: dict[str, Any]) -> None:
                         label=f"node {node['id']} delivery_check_history[{idx}]",
                     )
         else:
+            r_assignee = node.get("assignee")
+            if isinstance(r_assignee, dict) and (
+                r_assignee.get("lane") or r_assignee.get("model") or r_assignee.get("provider")
+            ):
+                if role_policy.normalize_owner(r_assignee) != "gpt":
+                    raise BoardError(
+                        4,
+                        f"review node {node['id']} assignee must resolve to GPT",
+                    )
             for forbidden_on_review in (
                 "delivery_check",
                 "delivery_check_history",
@@ -1392,23 +1863,63 @@ def _finish_mutation(
     _validate_invariants(board)
 
 
-def _load_closed_ids(root: str, closure_path: str | None) -> set[str]:
-    if closure_path:
-        abs_path = _input_path(root, closure_path)
-        if not os.path.isfile(abs_path):
-            raise BoardError(4, f"closure file not found: {closure_path}")
-        if abs_path.lower().endswith(".json"):
-            data = _read_json(abs_path, "closure file")
-            if isinstance(data, dict) and isinstance(data.get("closed_finding_ids"), list):
-                return {str(x).strip() for x in data["closed_finding_ids"] if str(x).strip()}
-            if isinstance(data, list):
-                return {str(x).strip() for x in data if str(x).strip()}
-            raise BoardError(4, "closure JSON must be a list or object with closed_finding_ids")
-        return set(gate_common.closed_finding_ids(abs_path))
-    default_ledger = os.path.join(root, "_work", "plan", "review_ledger.md")
-    if os.path.isfile(default_ledger):
-        return set(gate_common.closed_finding_ids(default_ledger))
-    return set()
+def _load_authorized_closed_ids(
+    root: str,
+    *,
+    call: dict[str, Any],
+    request_id: str,
+    task_id: str,
+    producer_id: str,
+    review_id: str,
+    attempt: int,
+    result_sha256: str,
+) -> set[str]:
+    closure_obj: dict[str, Any] | None = None
+    inline_rec = call.get("closure_record")
+    if isinstance(inline_rec, dict):
+        closure_obj = inline_rec
+    else:
+        closure_ref = call.get("closure_path") or call.get("closure_file")
+        if isinstance(closure_ref, str) and closure_ref.strip():
+            abs_path = _input_path(root, closure_ref)
+            gates_dir = _norm(os.path.join(root, GATES_DIR))
+            calls_dir = _norm(os.path.join(root, "_work", "calls"))
+            if not (_within(abs_path, gates_dir) or _within(abs_path, calls_dir)):
+                raise BoardError(
+                    4, "untrusted_closure_file: closure record must reside under _work/gates or _work/calls"
+                )
+            if not os.path.isfile(abs_path):
+                raise BoardError(4, f"closure_record_missing: {closure_ref}")
+            data = _read_json(abs_path, "authorized closure record")
+            if not isinstance(data, dict):
+                raise BoardError(4, "closure_record_invalid: closure record must be a JSON object")
+            closure_obj = data
+        else:
+            default_closure = os.path.join(root, GATES_DIR, "closures", f"{request_id}.json")
+            if os.path.isfile(default_closure):
+                data = _read_json(default_closure, "authorized closure record")
+                if not isinstance(data, dict):
+                    raise BoardError(4, "closure_record_invalid: closure record must be a JSON object")
+                closure_obj = data
+
+    if closure_obj is None:
+        return set()
+
+    if closure_obj.get("request_id") != request_id:
+        raise BoardError(4, "closure_record_mismatch: request_id mismatch")
+    if closure_obj.get("task_id") != task_id:
+        raise BoardError(4, "closure_record_mismatch: task_id mismatch")
+    if closure_obj.get("node_id") not in {producer_id, review_id}:
+        raise BoardError(4, "closure_record_mismatch: node_id mismatch")
+    if closure_obj.get("attempt") != attempt:
+        raise BoardError(4, "closure_record_mismatch: attempt mismatch")
+    rec_res_sha = closure_obj.get("result_sha256")
+    if not isinstance(rec_res_sha, str) or rec_res_sha.lower() != result_sha256.lower():
+        raise BoardError(4, "closure_record_mismatch: result_sha256 mismatch")
+    ids = closure_obj.get("closed_finding_ids")
+    if not isinstance(ids, list):
+        raise BoardError(4, "closure_record_invalid: closed_finding_ids must be a list")
+    return {str(x).strip() for x in ids if str(x).strip()}
 
 
 def _load_envelope_dict(path: str) -> dict[str, Any]:
@@ -1428,6 +1939,10 @@ def _validate_review_call_and_derive(
     producer: dict[str, Any],
     options: dict[str, Any],
 ) -> tuple[str, list[dict[str, str]], str, str]:
+    if options.get("closure_file"):
+        raise BoardError(
+            4, "untrusted_closure_file: caller-selected --closure-file is not allowed"
+        )
     request_id = options.get("request_id")
     if not isinstance(request_id, str) or not request_id.strip():
         raise BoardError(4, "review_request_id_required: review requires --request-id <gpt_call_id>")
@@ -1441,6 +1956,8 @@ def _validate_review_call_and_derive(
     call = _read_json(call_path, "GPT review call record")
     if not isinstance(call, dict):
         raise BoardError(4, "review_call_invalid: call record must be a JSON object")
+    if call.get("request_id") != request_id:
+        raise BoardError(4, "review_call_mismatch: call record request_id does not match --request-id")
 
     task_owner = call.get("task_owner")
     is_gpt = task_owner == "gpt" or role_policy.is_gpt_assignee(
@@ -1453,24 +1970,36 @@ def _validate_review_call_and_derive(
     if call.get("status") != "ok":
         raise BoardError(4, f"review_call_not_ok: call status is {call.get('status')}")
 
-    result_ref = (
-        call.get("result_file")
-        or call.get("result_path")
-        or call.get("output_file")
-        or options.get("result_file")
-    )
-    envelope_ref = call.get("envelope") or call.get("envelope_file") or options.get("envelope_file")
+    result_ref = call.get("result_path") or call.get("result_file") or call.get("output_file")
+    envelope_ref = call.get("envelope_path") or call.get("envelope") or call.get("envelope_file")
     if not isinstance(result_ref, str) or not result_ref.strip():
-        raise BoardError(4, "review_result_missing: call record has no result file")
+        raise BoardError(4, "review_result_missing: canonical call record has no result_path")
     if not isinstance(envelope_ref, str) or not envelope_ref.strip():
-        raise BoardError(4, "review_envelope_missing: call record has no envelope file")
+        raise BoardError(4, "review_envelope_missing: canonical call record has no envelope_path")
 
     result_abs = _input_path(root, result_ref)
     envelope_abs = _input_path(root, envelope_ref)
+    if options.get("result_file") and _input_path(root, options["result_file"]) != result_abs:
+        raise BoardError(4, "review_result_mismatch: caller --result-file does not match call record")
+    if options.get("envelope_file") and _input_path(root, options["envelope_file"]) != envelope_abs:
+        raise BoardError(4, "review_envelope_mismatch: caller --envelope-file does not match call record")
     if not os.path.isfile(result_abs):
         raise BoardError(4, f"review_result_missing: {result_ref}")
     if not os.path.isfile(envelope_abs):
         raise BoardError(4, f"review_envelope_missing: {envelope_ref}")
+
+    actual_result_sha = _sha256_file(result_abs)
+    actual_env_sha = _sha256_file(envelope_abs)
+    call_res_sha = call.get("result_sha256")
+    if not isinstance(call_res_sha, str) or not HEX64_RE.fullmatch(call_res_sha):
+        raise BoardError(4, "review_call_invalid: call record missing valid result_sha256")
+    if call_res_sha.lower() != actual_result_sha.lower():
+        raise BoardError(4, "review_result_sha256_mismatch: result file hash != call record")
+    call_env_sha = call.get("envelope_sha256")
+    if not isinstance(call_env_sha, str) or not HEX64_RE.fullmatch(call_env_sha):
+        raise BoardError(4, "review_call_invalid: call record missing valid envelope_sha256")
+    if call_env_sha.lower() != actual_env_sha.lower():
+        raise BoardError(4, "review_envelope_sha256_mismatch: envelope file hash != call record")
 
     try:
         result_data, errors, _warnings = validate_result.validate_files(
@@ -1499,20 +2028,74 @@ def _validate_review_call_and_derive(
     produce_req_id = env.get("produce_request_id")
     if not isinstance(produce_req_id, str) or not produce_req_id.strip():
         raise BoardError(4, "review_envelope_mismatch: missing produce_request_id")
+    produce_req_id = produce_req_id.strip()
 
+    # Verify call binding record matches envelope and current board attempt.
+    binding = call.get("binding")
+    if not isinstance(binding, dict):
+        raise BoardError(4, "review_call_invalid: call record missing binding object")
+    if binding.get("board_task") != board.get("task_id"):
+        raise BoardError(4, "review_binding_mismatch: binding board_task mismatch")
+    if binding.get("board_node") != producer.get("id"):
+        raise BoardError(4, "review_binding_mismatch: binding board_node mismatch")
+    if binding.get("attempt") != producer.get("attempt"):
+        raise BoardError(4, "review_binding_mismatch: binding attempt mismatch")
+    if binding.get("produce_request_id") != produce_req_id:
+        raise BoardError(4, "review_binding_mismatch: binding produce_request_id mismatch")
+
+    # Verify produce_request_id against producer result and canonical production call record.
+    prod_res = producer.get("result") if isinstance(producer.get("result"), dict) else {}
+    recorded_prod_req = (
+        prod_res.get("produce_request_id")
+        or prod_res.get("request_id")
+        or prod_res.get("child_session")
+    )
+    if isinstance(recorded_prod_req, str) and recorded_prod_req.strip():
+        if recorded_prod_req.strip() != produce_req_id:
+            raise BoardError(
+                4,
+                "review_produce_request_mismatch: envelope produce_request_id != producer result request",
+            )
+    if not TASK_RE.fullmatch(produce_req_id):
+        raise BoardError(4, "review_produce_request_invalid: invalid produce_request_id")
+    prod_call_path = os.path.join(root, "_work", "calls", f"{produce_req_id}.json")
+    if not _within(prod_call_path, root) or not os.path.isfile(prod_call_path):
+        raise BoardError(
+            4, f"review_produce_call_missing: production call record not found for {produce_req_id}"
+        )
+    prod_call = _read_json(prod_call_path, "production call record")
+    if not isinstance(prod_call, dict) or prod_call.get("status") != "ok":
+        raise BoardError(4, "review_produce_call_invalid: production call is not ok")
+    if prod_call.get("role") not in {None, "produce"}:
+        raise BoardError(4, "review_produce_call_invalid: production call role mismatch")
+    if prod_call.get("task_owner") not in {None, "gemini"}:
+        raise BoardError(4, "review_produce_call_unauthorized: production call not owned by gemini")
+
+    # Require either a live passing delivery_check or a verified legacy exemption.
+    dc_ok, blocked_reason = _delivery_check_status(root, board, producer)
+    if not dc_ok:
+        raise BoardError(
+            4,
+            f"{blocked_reason}: delivery_check pass or verified legacy_exempt required for review write-back",
+        )
     dc = producer.get("delivery_check")
     if isinstance(dc, dict):
-        dc_ok, blocked_reason = _delivery_check_status(root, board, producer)
-        if not dc_ok:
-            raise BoardError(4, f"{blocked_reason}: producer delivery_check is invalid")
         if str(result_data.get("artifact_hash", "")).lower() != str(dc["artifact_sha256"]).lower():
             raise BoardError(4, "review_artifact_hash_mismatch: result artifact_hash != delivery_check")
         env_ev_sha = str(env.get("evidence_sha256") or "").lower()
         if not env_ev_sha or env_ev_sha != str(dc["evidence_sha256"]).lower():
             raise BoardError(4, "review_evidence_hash_mismatch: envelope evidence_sha256 != delivery_check")
 
-    closure_ref = options.get("closure_file") or call.get("closure_file") or call.get("ledger")
-    closed_ids = _load_closed_ids(root, closure_ref)
+    closed_ids = _load_authorized_closed_ids(
+        root,
+        call=call,
+        request_id=request_id,
+        task_id=str(board.get("task_id") or ""),
+        producer_id=str(producer.get("id") or ""),
+        review_id=str(node.get("id") or ""),
+        attempt=int(producer["attempt"]),
+        result_sha256=actual_result_sha,
+    )
 
     open_items: list[str] = []
     board_findings: list[dict[str, str]] = []
@@ -1681,12 +2264,20 @@ def _apply_op(
                 "source": "manual" if op == "pin" else "auto",
             }
             if node.get("kind") in {"work", "integrate"}:
-                if role_policy.is_deepseek_assignee(next_assignee) or role_policy.is_gpt_assignee(
-                    next_assignee
+                if (
+                    role_policy.is_deepseek_assignee(next_assignee)
+                    or role_policy.is_gpt_assignee(next_assignee)
+                    or role_policy.normalize_owner(next_assignee) != "gemini"
                 ):
                     raise BoardError(
                         4,
                         f"work/integrate node {node['id']} can only be owned by gemini",
+                    )
+            elif node.get("kind") == "review":
+                if role_policy.normalize_owner(next_assignee) != "gpt":
+                    raise BoardError(
+                        4,
+                        f"review node {node['id']} can only be owned by gpt",
                     )
             fallback_reason = options.get("fallback_reason")
             transition = role_policy.validate_transition(
@@ -1854,50 +2445,31 @@ def _apply_op(
             if not isinstance(supervisor_session, str) or not supervisor_session.strip():
                 raise BoardError(2, "--supervisor-session must not be empty")
             supervisor_session = supervisor_session.strip()
-            bound_session = _load_supervisor_binding(root, board)
+            bound_session, secret = _resolve_supervisor_authority(root, board, at)
             if supervisor_session != bound_session:
                 raise BoardError(4, "supervisor_session_mismatch: session is not the bound supervisor")
-            secret = _proof_secret()
             proof, channel_info = _read_proof_from_channel(
                 bool(options.get("supervisor_proof_stdin")),
                 options.get("supervisor_proof_pipe"),
             )
             _verify_proof_signature(proof, secret)
-            if proof.get("issuer") not in TRUSTED_PROOF_ISSUERS:
-                raise BoardError(4, "supervisor_proof_untrusted: untrusted proof issuer")
-            if proof.get("op") != "delivery-check":
-                raise BoardError(4, "supervisor_proof_invalid: op mismatch")
-            if proof.get("supervisor_session") != bound_session:
-                raise BoardError(4, "supervisor_proof_invalid: supervisor_session mismatch")
-            proof_root = proof.get("project_root")
-            if not isinstance(proof_root, str) or _norm(proof_root) != root:
-                raise BoardError(4, "supervisor_proof_invalid: project_root mismatch")
-            if proof.get("task_id") != task or proof.get("node_id") != node["id"]:
-                raise BoardError(4, "supervisor_proof_invalid: task_id or node_id mismatch")
-            if proof.get("expected_revision") is not None and proof.get("expected_revision") != board["revision"]:
-                raise BoardError(4, "supervisor_proof_invalid: expected_revision mismatch")
-
-            now_dt = _parse_iso(at)
-            issued_dt = _parse_iso(proof.get("issued_at"), "issued_at")
-            expires_dt = _parse_iso(proof.get("expires_at"), "expires_at")
-            if expires_dt <= issued_dt or (expires_dt - issued_dt) > timedelta(seconds=PROOF_MAX_TTL_SECONDS):
-                raise BoardError(4, "supervisor_proof_invalid: proof TTL exceeds maximum 60s")
-            if now_dt > expires_dt or issued_dt > now_dt + timedelta(seconds=5):
-                raise BoardError(4, "supervisor_proof_expired: proof is expired or not yet valid")
-
-            request_id = proof.get("request_id")
-            if not isinstance(request_id, str) or not request_id.strip():
-                raise BoardError(4, "supervisor_proof_invalid: missing request_id")
-            request_id = request_id.strip()
-            cli_request_id = options.get("request_id")
-            if cli_request_id is not None and str(cli_request_id).strip() != request_id:
-                raise BoardError(4, "supervisor_proof_invalid: --request-id does not match proof request_id")
+            request_id = _verify_supervisor_proof_envelope(
+                proof,
+                expected_op="delivery-check",
+                bound_session=bound_session,
+                root=root,
+                task_id=task,
+                node=node,
+                at=at,
+                expected_revision=board["revision"],
+                cli_request_id=options.get("request_id"),
+            )
             if existing_dc is not None and request_id == existing_dc.get("request_id"):
                 raise BoardError(
                     4, "recheck_requires_fresh_request_id: cannot reuse aborted request_id"
                 )
 
-            nonce = _consume_nonce(
+            nonce, _ = _consume_nonce(
                 root,
                 proof.get("nonce"),
                 op="delivery-check",
@@ -1905,6 +2477,7 @@ def _apply_op(
                 node_id=node["id"],
                 request_id=request_id,
                 at=at,
+                attempt=node["attempt"],
             )
 
             checks_arg = options.get("checks_json")
@@ -1939,15 +2512,57 @@ def _apply_op(
                 raise BoardError(4, f"delivery_check artifact not found: {artifact_arg}")
             artifact_sha256 = _sha256_file(artifact_abs)
             res = node["result"]
-            if res.get("artifact") and _input_path(root, res["artifact"]) != artifact_abs:
-                raise BoardError(4, "delivery_check artifact does not match node result artifact")
-            if res.get("commit") and res["commit"] != commit_arg.strip():
-                raise BoardError(4, "delivery_check commit does not match node result commit")
+            has_prod_binding = False
+            if res.get("artifact"):
+                if _input_path(root, res["artifact"]) != artifact_abs:
+                    raise BoardError(4, "delivery_check artifact does not match node result artifact")
+                has_prod_binding = True
+            if res.get("commit"):
+                if res["commit"] != commit_arg.strip():
+                    raise BoardError(4, "delivery_check commit does not match node result commit")
+                has_prod_binding = True
+            prod_req = res.get("produce_request_id") or res.get("request_id") or res.get("child_session")
+            if isinstance(prod_req, str) and prod_req.strip() and TASK_RE.fullmatch(prod_req.strip()):
+                prod_call_path = os.path.join(root, "_work", "calls", f"{prod_req.strip()}.json")
+                if os.path.isfile(prod_call_path):
+                    prod_call = _read_json(prod_call_path, "production call record")
+                    if not isinstance(prod_call, dict) or prod_call.get("status") != "ok":
+                        raise BoardError(4, "delivery_check_produce_call_invalid: production call is not ok")
+                    if prod_call.get("task_owner") not in {None, "gemini"}:
+                        raise BoardError(4, "delivery_check_produce_call_unauthorized: owner must be gemini")
+                    call_art = prod_call.get("produce_artifact") or prod_call.get("artifact")
+                    if isinstance(call_art, str) and call_art.strip():
+                        if _input_path(root, call_art) != artifact_abs:
+                            raise BoardError(4, "delivery_check artifact does not match production call")
+                        has_prod_binding = True
+                    call_hash = prod_call.get("produce_artifact_hash") or prod_call.get("artifact_sha256")
+                    if isinstance(call_hash, str) and call_hash.strip():
+                        if call_hash.lower() != artifact_sha256.lower():
+                            raise BoardError(4, "delivery_check artifact_sha256 != production call hash")
+                        has_prod_binding = True
+                    call_commit = prod_call.get("commit")
+                    if isinstance(call_commit, str) and call_commit.strip():
+                        if call_commit.strip() != commit_arg.strip():
+                            raise BoardError(4, "delivery_check commit != production call commit")
+                        has_prod_binding = True
+            if not has_prod_binding:
+                raise BoardError(
+                    4,
+                    "delivery_check_unverified_result: node result/receipt lacks verifiable artifact or commit binding",
+                )
 
             ev_abs = _resolve_evidence_file(root, evidence_id.strip())
             actual_ev_sha = _sha256_file(ev_abs)
             if actual_ev_sha.lower() != evidence_sha256.lower():
                 raise BoardError(4, "evidence_sha256_mismatch: evidence file hash does not match")
+            _validate_evidence_applicability(
+                root,
+                ev_abs,
+                artifact_abs=artifact_abs,
+                artifact_sha256=artifact_sha256,
+                commit=commit_arg.strip(),
+                node=node,
+            )
 
             # Server decides whether two-phase confirmation is required.
             channel_mode = proof.get("channel_mode")
@@ -2071,7 +2686,7 @@ def _apply_op(
             if node.get("kind") not in {"work", "integrate"} or node.get("status") != "review":
                 raise BoardError(4, "delivery-check-confirm requires work/integrate node in review")
             dc = node.get("delivery_check")
-            if not isinstance(dc, dict) or dc.get("verdict") != "pending_confirm":
+            if not isinstance(dc, dict) or dc.get("verdict") not in {"pending_confirm", "pass"}:
                 raise BoardError(
                     4, "delivery_check_not_pending: node does not have a pending_confirm delivery_check"
                 )
@@ -2079,44 +2694,27 @@ def _apply_op(
             if not isinstance(supervisor_session, str) or not supervisor_session.strip():
                 raise BoardError(2, "--supervisor-session must not be empty")
             supervisor_session = supervisor_session.strip()
-            bound_session = _load_supervisor_binding(root, board)
+            bound_session, secret = _resolve_supervisor_authority(root, board, at)
             if supervisor_session != bound_session:
                 raise BoardError(4, "supervisor_session_mismatch: session is not the bound supervisor")
-            secret = _proof_secret()
             proof, _ = _read_proof_from_channel(
                 bool(options.get("supervisor_proof_stdin")),
                 options.get("supervisor_proof_pipe"),
             )
             _verify_proof_signature(proof, secret)
-            if proof.get("issuer") not in TRUSTED_PROOF_ISSUERS:
-                raise BoardError(4, "cleanup_proof_untrusted: untrusted proof issuer")
-            if proof.get("op") != "delivery-check-confirm":
-                raise BoardError(4, "cleanup_proof_invalid: op mismatch")
-            if proof.get("supervisor_session") != bound_session:
-                raise BoardError(4, "cleanup_proof_invalid: supervisor_session mismatch")
-            proof_root = proof.get("project_root")
-            if not isinstance(proof_root, str) or _norm(proof_root) != root:
-                raise BoardError(4, "cleanup_proof_invalid: project_root mismatch")
-            if proof.get("task_id") != task or proof.get("node_id") != node["id"]:
-                raise BoardError(4, "cleanup_proof_invalid: task_id or node_id mismatch")
-            if proof.get("attempt") != node.get("attempt"):
-                raise BoardError(4, "cleanup_proof_invalid: attempt mismatch")
-            request_id = proof.get("request_id")
-            if not isinstance(request_id, str) or request_id != dc.get("request_id"):
-                raise BoardError(4, "cleanup_proof_invalid: request_id mismatch")
-            cli_request_id = options.get("request_id")
-            if cli_request_id is not None and str(cli_request_id).strip() != request_id:
-                raise BoardError(4, "cleanup_proof_invalid: --request-id mismatch")
+            request_id = _verify_supervisor_proof_envelope(
+                proof,
+                expected_op="delivery-check-confirm",
+                bound_session=bound_session,
+                root=root,
+                task_id=task,
+                node=node,
+                at=at,
+                expected_request_id=str(dc.get("request_id") or ""),
+                cli_request_id=options.get("request_id"),
+            )
             if proof.get("cleanup_status") != "cleaned":
                 raise BoardError(4, "cleanup_not_confirmed: cleanup_status must be 'cleaned'")
-
-            now_dt = _parse_iso(at)
-            issued_dt = _parse_iso(proof.get("issued_at"), "issued_at")
-            expires_dt = _parse_iso(proof.get("expires_at"), "expires_at")
-            if expires_dt <= issued_dt or (expires_dt - issued_dt) > timedelta(seconds=PROOF_MAX_TTL_SECONDS):
-                raise BoardError(4, "cleanup_proof_invalid: proof TTL exceeds maximum 60s")
-            if now_dt > expires_dt or issued_dt > now_dt + timedelta(seconds=5):
-                raise BoardError(4, "cleanup_proof_expired: proof is expired or not yet valid")
 
             gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
             if not os.path.isfile(gate_path):
@@ -2130,8 +2728,21 @@ def _apply_op(
                 or gate.get("supervisor_session") != bound_session
             ):
                 raise BoardError(4, "delivery_confirm_gate_mismatch: gate binding mismatch")
-            if proof.get("pending_revision") != gate.get("pending_revision") or proof.get("pending_revision") != board["revision"]:
+
+            pending_rev = gate.get("pending_revision")
+            if proof.get("pending_revision") != pending_rev:
                 raise BoardError(4, "cleanup_proof_invalid: pending_revision mismatch")
+
+            # Normal pending_confirm requires board["revision"] == pending_rev;
+            # crash-recovery allows board["revision"] == pending_rev + 1 when verdict == "pass" and gate still exists.
+            is_crash_recovery = (
+                dc.get("verdict") == "pass"
+                and isinstance(pending_rev, int)
+                and board["revision"] == pending_rev + 1
+            )
+            if not is_crash_recovery:
+                if dc.get("verdict") != "pending_confirm" or board["revision"] != pending_rev:
+                    raise BoardError(4, "cleanup_proof_invalid: pending_revision mismatch")
 
             confirm_token = proof.get("confirm_token")
             if not isinstance(confirm_token, str) or not confirm_token:
@@ -2140,8 +2751,47 @@ def _apply_op(
             if not hmac.compare_digest(token_digest.lower(), str(gate.get("confirm_token_sha256", "")).lower()):
                 raise BoardError(4, "confirm_token_mismatch: confirm_token does not match gate")
 
+            # Recheck live artifact/evidence bindings before publishing pass.
+            res = node.get("result")
+            if not isinstance(res, dict):
+                raise BoardError(4, "delivery_check_result_missing: node result is missing")
+            artifact_abs = _input_path(root, str(dc.get("artifact") or ""))
+            if not os.path.isfile(artifact_abs):
+                raise BoardError(4, "delivery_check_artifact_missing: artifact no longer exists on disk")
+            live_art_sha = _sha256_file(artifact_abs)
+            if live_art_sha.lower() != str(dc.get("artifact_sha256") or "").lower():
+                raise BoardError(4, "delivery_check_artifact_stale: artifact changed before confirm")
+            if res.get("artifact") and _input_path(root, res["artifact"]) != artifact_abs:
+                raise BoardError(4, "delivery_check_artifact_mismatch: result artifact changed")
+            if res.get("commit") and res["commit"] != dc.get("commit"):
+                raise BoardError(4, "delivery_check_commit_mismatch: result commit changed")
+            ev_abs = _resolve_evidence_file(root, str(dc.get("evidence_id") or ""))
+            live_ev_sha = _sha256_file(ev_abs)
+            if live_ev_sha.lower() != str(dc.get("evidence_sha256") or "").lower():
+                raise BoardError(4, "delivery_check_evidence_stale: evidence changed before confirm")
+            _validate_evidence_applicability(
+                root,
+                ev_abs,
+                artifact_abs=artifact_abs,
+                artifact_sha256=live_art_sha,
+                commit=str(dc.get("commit") or ""),
+                node=node,
+            )
+
             cleanup_nonce = proof.get("cleanup_nonce") if proof.get("cleanup_nonce") is not None else proof.get("nonce")
-            _consume_nonce(
+            if not is_crash_recovery:
+                dc["verdict"] = "pass"
+                dc["confirmed_at"] = at
+                node["updated_at"] = at
+                _finish_mutation(
+                    board,
+                    op,
+                    f"node={node['id']} request_id={request_id} verdict=pass",
+                    at,
+                    project=root,
+                )
+
+            confirm_nonce_path, _recovered = _consume_nonce(
                 root,
                 cleanup_nonce,
                 op="delivery-check-confirm",
@@ -2149,19 +2799,43 @@ def _apply_op(
                 node_id=node["id"],
                 request_id=request_id,
                 at=at,
+                attempt=node["attempt"],
+                pending_revision=pending_rev,
+                state="in_progress",
+                allow_in_progress_recovery=True,
             )
-            _remove_gate_confirm(gate_path)
 
-            dc["verdict"] = "pass"
-            dc["confirmed_at"] = at
-            node["updated_at"] = at
-            _finish_mutation(
-                board,
-                op,
-                f"node={node['id']} request_id={request_id} verdict=pass",
-                at,
-                project=root,
-            )
+            if is_crash_recovery:
+                data = _board_bytes(root, board)
+                if receipt_path is not None and _chain_status(receipt_path, data) != "ok":
+                    _append_receipt(receipt_path, at, op, board["revision"], data)
+                _finalize_nonce(confirm_nonce_path)
+                _remove_gate_confirm(gate_path)
+                return board
+
+            prev_board_bytes = _board_bytes(root, load_board(root, task))
+            wrote_board = False
+            try:
+                data = write_board(root, board)
+                wrote_board = True
+                if receipt_path is not None:
+                    _append_receipt(receipt_path, at, op, board["revision"], data)
+            except Exception:
+                if wrote_board:
+                    try:
+                        tmp = board_path + ".rollback.tmp"
+                        with open(tmp, "wb") as handle:
+                            handle.write(prev_board_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp, board_path)
+                    except OSError:
+                        pass
+                _rollback_nonce(confirm_nonce_path)
+                raise
+            _finalize_nonce(confirm_nonce_path)
+            _remove_gate_confirm(gate_path)
+            return board
 
         elif op == "delivery-check-abort":
             node = _get_node(board, options.get("node", ""))
@@ -2176,32 +2850,43 @@ def _apply_op(
             if not isinstance(supervisor_session, str) or not supervisor_session.strip():
                 raise BoardError(2, "--supervisor-session must not be empty")
             supervisor_session = supervisor_session.strip()
-            bound_session = _load_supervisor_binding(root, board)
+            bound_session, secret = _resolve_supervisor_authority(root, board, at)
             if supervisor_session != bound_session:
                 raise BoardError(4, "supervisor_session_mismatch: session is not the bound supervisor")
-            request_id = options.get("request_id")
-            if not isinstance(request_id, str) or request_id.strip() != dc.get("request_id"):
+            request_id_cli = options.get("request_id")
+            if not isinstance(request_id_cli, str) or request_id_cli.strip() != dc.get("request_id"):
                 raise BoardError(4, "abort_request_id_mismatch: --request-id does not match pending_confirm")
             reason = options.get("reason") or "aborted"
             if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 120:
                 raise BoardError(4, "--reason must be a non-empty string <= 120 chars")
-            if options.get("supervisor_proof_stdin") or options.get("supervisor_proof_pipe"):
-                secret = _proof_secret()
-                proof, _ = _read_proof_from_channel(
-                    bool(options.get("supervisor_proof_stdin")),
-                    options.get("supervisor_proof_pipe"),
-                )
-                _verify_proof_signature(proof, secret)
-                if proof.get("issuer") not in TRUSTED_PROOF_ISSUERS:
-                    raise BoardError(4, "supervisor_proof_untrusted: untrusted proof issuer")
-                if proof.get("op") != "delivery-check-abort":
-                    raise BoardError(4, "supervisor_proof_invalid: op mismatch")
-                if proof.get("supervisor_session") != bound_session:
-                    raise BoardError(4, "supervisor_proof_invalid: supervisor_session mismatch")
-                if proof.get("task_id") != task or proof.get("node_id") != node["id"]:
-                    raise BoardError(4, "supervisor_proof_invalid: task_id or node_id mismatch")
-                if proof.get("request_id") != dc.get("request_id"):
-                    raise BoardError(4, "supervisor_proof_invalid: request_id mismatch")
+
+            proof, _ = _read_proof_from_channel(
+                bool(options.get("supervisor_proof_stdin")),
+                options.get("supervisor_proof_pipe"),
+            )
+            _verify_proof_signature(proof, secret)
+            request_id = _verify_supervisor_proof_envelope(
+                proof,
+                expected_op="delivery-check-abort",
+                bound_session=bound_session,
+                root=root,
+                task_id=task,
+                node=node,
+                at=at,
+                expected_revision=board["revision"],
+                expected_request_id=str(dc.get("request_id") or ""),
+                cli_request_id=request_id_cli,
+            )
+            _consume_nonce(
+                root,
+                proof.get("nonce"),
+                op="delivery-check-abort",
+                task_id=task,
+                node_id=node["id"],
+                request_id=request_id,
+                at=at,
+                attempt=node["attempt"],
+            )
 
             gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
             _remove_gate_confirm(gate_path)
@@ -2415,7 +3100,7 @@ def _parser() -> argparse.ArgumentParser:
     dca.add_argument("--supervisor-session", required=True)
     dca.add_argument("--request-id", required=True)
     dca.add_argument("--reason", default="aborted")
-    dca_proof = dca.add_mutually_exclusive_group(required=False)
+    dca_proof = dca.add_mutually_exclusive_group(required=True)
     dca_proof.add_argument("--supervisor-proof-stdin", action="store_true")
     dca_proof.add_argument("--supervisor-proof-pipe", default=None)
 
