@@ -440,36 +440,26 @@ def _discover_runtime_unlocked(root, process_lister=None):
         try:
             stem_parts = hub_path.stem.split("_", 1)
             if len(stem_parts) != 2 or not stem_parts[1].isdigit():
-                if not has_live_procs:
-                    dead_hub_count += 1
-                    continue
-                raise AntigravityError("instance_invalid", f"malformed hub filename {hub_path.name}")
+                dead_hub_count += 1
+                continue
             name_port = int(stem_parts[1])
             try:
                 payload = json.loads(hub_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                if not has_live_procs:
-                    dead_hub_count += 1
-                    continue
-                raise AntigravityError("instance_invalid", f"unreadable/invalid hub JSON: {exc}") from exc
+            except (OSError, UnicodeDecodeError, ValueError):
+                dead_hub_count += 1
+                continue
             if not isinstance(payload, dict):
-                if not has_live_procs:
-                    dead_hub_count += 1
-                    continue
-                raise AntigravityError("instance_invalid", "hub JSON payload is not an object")
+                dead_hub_count += 1
+                continue
             try:
                 name_pid = int(payload.get("pid") or -1)
                 http_port = int(payload.get("httpPort") or -1)
-            except (TypeError, ValueError) as exc:
-                if not has_live_procs:
-                    dead_hub_count += 1
-                    continue
-                raise AntigravityError("instance_invalid", f"invalid pid/httpPort in hub: {exc}") from exc
+            except (TypeError, ValueError):
+                dead_hub_count += 1
+                continue
             if name_pid <= 0:
-                if not has_live_procs:
-                    dead_hub_count += 1
-                    continue
-                raise AntigravityError("instance_invalid", "hub is missing valid pid/httpPort/csrfToken/lsVersion")
+                dead_hub_count += 1
+                continue
             try:
                 image, created = _process_info_windows(name_pid)
             except AntigravityError as exc:
