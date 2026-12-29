@@ -405,3 +405,329 @@ test('workflow: an unwatchable board directory never throws into the host', asyn
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
+
+test('workflow: delivery-check refuses when proof channel is unavailable', async () => {
+  const root = await workspace()
+  const bridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine: engineReturning({ ok: true }),
+    projectRoot: root, homeRoot: root, root,
+  })
+  const value = await bridge.run('delivery-check', { task: 't1', node: 'n1' })
+  assert.equal(value.ok, false)
+  assert.equal(value.code, 'proof_channel_unavailable')
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+test('workflow: delivery-check validates required fields and supervisor credentials', async () => {
+  const root = await workspace()
+  const prevDshSecret = process.env.DSH_SUPERVISOR_PROOF_SECRET
+  const prevGovSecret = process.env.DSH_GOVERNANCE_SECRET
+  delete process.env.DSH_SUPERVISOR_PROOF_SECRET
+  delete process.env.DSH_GOVERNANCE_SECRET
+  try {
+    const engine = {
+      spawn: async () => ({ ok: true, code: '0', stdout: '{}', stderr: '' }),
+      runTwoPhaseDeliveryCheck: async () => ({ ok: true }),
+    }
+    const bridge = new WorkflowBridge({
+      ctx: { get: () => undefined },
+      engine,
+      projectRoot: root, homeRoot: root, root,
+    })
+
+    const missingTaskNode = await bridge.run('delivery-check', { task: 't1' })
+    assert.equal(missingTaskNode.ok, false)
+    assert.equal(missingTaskNode.code, 2)
+
+    const missingSupervisor = await bridge.run('delivery-check', { task: 't1', node: 'n1' })
+    assert.equal(missingSupervisor.ok, false)
+    assert.equal(missingSupervisor.code, 2)
+    assert.match(missingSupervisor.message, /supervisor_session/)
+
+    const missingSecret = await bridge.run('delivery-check', {
+      task: 't1', node: 'n1', supervisor_session: 'sup-1',
+    })
+    assert.equal(missingSecret.ok, false)
+    assert.equal(missingSecret.code, 4)
+    assert.match(missingSecret.message, /supervisor_credential_missing/)
+
+    const missingChecks = await bridge.run('delivery-check', {
+      task: 't1', node: 'n1', supervisor_session: 'sup-1', proof_secret: 'sec-1',
+    })
+    assert.equal(missingChecks.ok, false)
+    assert.equal(missingChecks.code, 2)
+    assert.match(missingChecks.message, /checks_json/)
+
+    const missingEvidence = await bridge.run('delivery-check', {
+      task: 't1', node: 'n1', supervisor_session: 'sup-1', proof_secret: 'sec-1',
+      checks: { status: 'done' }, artifact: 'a.md',
+    })
+    assert.equal(missingEvidence.ok, false)
+    assert.equal(missingEvidence.code, 2)
+    assert.match(missingEvidence.message, /evidence_sha256/)
+
+    await bridge.close()
+  } finally {
+    if (prevDshSecret !== undefined) process.env.DSH_SUPERVISOR_PROOF_SECRET = prevDshSecret
+    if (prevGovSecret !== undefined) process.env.DSH_GOVERNANCE_SECRET = prevGovSecret
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('workflow: delivery-check bridges two-phase proof arguments without leaking secrets in argv', async () => {
+  const root = await workspace()
+  const twoPhaseCalls = []
+  const engine = {
+    spawn: async () => ({
+      ok: true,
+      code: '0',
+      stdout: JSON.stringify({
+        ok: true,
+        code: 0,
+        message: 'ok',
+        task: {
+          ...board('t1'),
+          revision: 5,
+          nodes: [{ id: 'n1', title: 'a', kind: 'work', status: 'done', attempt: 2, ready: false }],
+        },
+      }),
+      stderr: '',
+    }),
+    runTwoPhaseDeliveryCheck: async (opts) => {
+      twoPhaseCalls.push(opts)
+      return { ok: true, code: 0, verdict: 'pass', revision: 6 }
+    },
+  }
+  const bridge = new WorkflowBridge({
+    ctx: { get: (name) => (name === 'proofSecret' ? 'ctx-secret' : undefined) },
+    engine,
+    state: { get: () => ({ supervisor_session: 'sup-ctx' }) },
+    projectRoot: root, homeRoot: root, root,
+  })
+
+  const value = await bridge.run('delivery-check', {
+    task: 't1',
+    node: 'n1',
+    artifact: 'out.md',
+    commit: 'abc1234',
+    evidence_id: 'ev-1',
+    evidence_sha256: 'deadbeef',
+    checks: { completion_state: 'done', deliverables_complete: true },
+    note: 'verified',
+    request_id: 'req-42',
+  })
+
+  assert.equal(value.ok, true)
+  assert.equal(value.op, 'delivery-check')
+  assert.equal(value.verdict, 'pass')
+  assert.equal(twoPhaseCalls.length, 1)
+
+  const call = twoPhaseCalls[0]
+  assert.equal(call.supervisorSession, 'sup-ctx')
+  assert.equal(call.secret, 'ctx-secret')
+  assert.equal(call.expectedRevision, 5)
+  assert.equal(call.attempt, 2)
+  assert.equal(call.requestId, 'req-42')
+  assert.equal(call.deliveryCheckArgv[1], 'delivery-check')
+  assert.equal(call.confirmArgv[1], 'delivery-check-confirm')
+  assert.equal(call.abortArgv[1], 'delivery-check-abort')
+  assert.equal(call.confirmArgv[call.confirmArgv.indexOf('--expected-revision') + 1], '6')
+  assert.equal(call.abortArgv[call.abortArgv.indexOf('--expected-revision') + 1], '6')
+  assert.ok(call.deliveryCheckArgv.includes('--note'))
+  assert.ok(!call.deliveryCheckArgv.includes('ctx-secret'))
+  assert.ok(!call.confirmArgv.includes('ctx-secret'))
+  assert.ok(!call.abortArgv.includes('ctx-secret'))
+
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+test('workflow: delivery-check returns node-not-found when snapshot lacks target node', async () => {
+  const root = await workspace()
+  const engine = {
+    spawn: async () => ({
+      ok: true,
+      code: '0',
+      stdout: JSON.stringify({ ok: true, code: 0, message: 'ok', task: board('t1') }),
+      stderr: '',
+    }),
+    runTwoPhaseDeliveryCheck: async () => {
+      throw new Error('should not run')
+    },
+  }
+  const bridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine,
+    projectRoot: root, homeRoot: root, root,
+  })
+  const value = await bridge.run('delivery-check', {
+    task: 't1',
+    node: 'missing-node',
+    supervisor_session: 'sup-1',
+    proof_secret: 'sec-1',
+    checks: { ok: true },
+    artifact: 'a.md',
+    commit: 'abc1234',
+    evidence_id: 'ev-1',
+    evidence_sha256: 'deadbeef',
+  })
+  assert.equal(value.ok, false)
+  assert.equal(value.code, 4)
+  assert.match(value.message, /node missing-node not found/)
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+test('workflow: recover bridges recovery.py statuses and preserves structured fields', async () => {
+  const root = await workspace()
+  const calls = []
+  const bridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine: engineReturning({
+      ok: true,
+      code: 0,
+      status: 'needs_delivery_check',
+      recovered_tasks: ['t1'],
+      pending_checks: [{ task_id: 't1', node_id: 'n1' }],
+      in_flight_nodes: [],
+      actions: { t1: ['delivery_check_required'] },
+    }, calls),
+    projectRoot: root, homeRoot: root, root,
+  })
+  const value = await bridge.run('recover', { task: 't1' })
+  assert.equal(value.ok, true)
+  assert.equal(value.op, 'recover')
+  assert.equal(value.status, 'needs_delivery_check')
+  assert.deepEqual(value.recovered_tasks, ['t1'])
+  assert.deepEqual(value.pending_checks, [{ task_id: 't1', node_id: 'n1' }])
+  assert.deepEqual(value.actions, { t1: ['delivery_check_required'] })
+  assert.equal(calls[0].argv[0], path.join(root, 'scripts', 'recovery.py'))
+  assert.equal(calls[0].argv[1], 'recover')
+  assert.ok(calls[0].argv.includes('--task'))
+  assert.ok(calls[0].argv.includes('--json'))
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+test('workflow: recover treats locked, missing python, and invalid responses safely', async () => {
+  const root = await workspace()
+
+  const lockedBridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine: engineReturning({ status: 'locked', error_code: 'lock_busy', message: 'busy' }),
+    projectRoot: root, homeRoot: root, root,
+  })
+  const locked = await lockedBridge.run('recover', {})
+  assert.equal(locked.ok, false)
+  assert.equal(locked.op, 'recover')
+  assert.equal(locked.status, 'locked')
+  assert.equal(locked.error_code, 'lock_busy')
+  await lockedBridge.close()
+
+  const enoentBridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine: { spawn: async () => ({ ok: false, code: 'ENOENT', stdout: '', stderr: '' }) },
+    projectRoot: root, homeRoot: root, root,
+  })
+  const enoent = await enoentBridge.run('recover', {})
+  assert.equal(enoent.ok, false)
+  assert.equal(enoent.code, 'core_unavailable')
+  assert.equal(enoent.op, 'recover')
+  assert.equal(enoent.status, 'blocked')
+  await enoentBridge.close()
+
+  const badStatusBridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine: engineReturning({ ok: true, status: 'mystery_status' }),
+    projectRoot: root, homeRoot: root, root,
+  })
+  const badStatus = await badStatusBridge.run('recover', {})
+  assert.equal(badStatus.ok, false)
+  assert.equal(badStatus.op, 'recover')
+  assert.equal(badStatus.status, 'blocked')
+  assert.match(badStatus.message, /unsupported or missing status/)
+  await badStatusBridge.close()
+
+  await rm(root, { recursive: true, force: true })
+})
+
+test('workflow: assign and pin reject DeepSeek, GPT, and identity conflicts on work/integrate nodes', async () => {
+  const root = await workspace()
+  const workAndIntegrateBoard = {
+    ...board('t1'),
+    nodes: [
+      { id: 'n-work', title: 'work', kind: 'work', status: 'pending', attempt: 1, ready: true },
+      { id: 'n-int', title: 'integrate', kind: 'integrate', status: 'pending', attempt: 1, ready: false },
+    ],
+  }
+  const calls = []
+  const engine = {
+    spawn: async (argv, options) => {
+      calls.push({ argv, options })
+      if (argv[1] === 'state') {
+        return { ok: true, code: '0', stdout: JSON.stringify({ ok: true, code: 0, message: 'ok', task: workAndIntegrateBoard }), stderr: '' }
+      }
+      return { ok: true, code: '0', stdout: JSON.stringify({ ok: true, code: 0, message: 'assigned' }), stderr: '' }
+    },
+  }
+  const bridge = new WorkflowBridge({
+    ctx: { get: () => undefined },
+    engine,
+    projectRoot: root, homeRoot: root, root,
+  })
+
+  const dsAssign = await bridge.run('assign', {
+    task: 't1', node: 'n-work', lane: 'dsh', provider: 'deepseek-official', model: 'deepseek-chat', expected_revision: 3,
+  })
+  assert.equal(dsAssign.ok, false)
+  assert.equal(dsAssign.code, 'rule_violation')
+  assert.equal(dsAssign.rule, '40')
+  assert.equal(dsAssign.detail, 'deepseek_gpt_forbidden')
+
+  const gptPin = await bridge.run('pin', {
+    task: 't1', node: 'n-int', lane: 'codex', provider: 'openai', model: 'gpt-5.4', expected_revision: 3,
+  })
+  assert.equal(gptPin.ok, false)
+  assert.equal(gptPin.code, 'rule_violation')
+  assert.equal(gptPin.rule, '40')
+  assert.equal(gptPin.detail, 'deepseek_gpt_forbidden')
+
+  const spoofAssign = await bridge.run('assign', {
+    task: 't1', node: 'n-work', lane: 'gemini', provider: 'deepseek-official', model: 'deepseek-chat', expected_revision: 3,
+  })
+  assert.equal(spoofAssign.ok, false)
+  assert.equal(spoofAssign.code, 'rule_violation')
+  assert.equal(spoofAssign.detail, 'assignee_identity_conflict')
+
+  const unprotectedLane = await bridge.run('assign', {
+    task: 't1', node: 'n-work', lane: 'custom', provider: 'google', model: 'gemini-2.5-pro', expected_revision: 3,
+  })
+  assert.equal(unprotectedLane.ok, false)
+  assert.equal(unprotectedLane.code, 'rule_violation')
+  assert.equal(unprotectedLane.detail, 'unprotected_lane_spoof')
+
+  const unknownOwner = await bridge.run('assign', {
+    task: 't1', node: 'n-work', lane: 'other', provider: 'p', model: 'm1', expected_revision: 3,
+  })
+  assert.equal(unknownOwner.ok, false)
+  assert.equal(unknownOwner.code, 'rule_violation')
+  assert.equal(unknownOwner.detail, 'sole_producer_gemini_only')
+
+  // None of the rejected attempts should have spawned assign/pin
+  assert.equal(calls.filter((c) => c.argv[1] === 'assign' || c.argv[1] === 'pin').length, 0)
+
+  const geminiAssign = await bridge.run('assign', {
+    task: 't1', node: 'n-work', lane: 'gemini', provider: 'google', model: 'gemini-4-hydrogen-medium', expected_revision: 3,
+  })
+  assert.equal(geminiAssign.ok, true)
+  const geminiPin = await bridge.run('pin', {
+    task: 't1', node: 'n-int', lane: 'gemini', provider: 'google', model: 'gemini-4-hydrogen-medium', expected_revision: 3,
+  })
+  assert.equal(geminiPin.ok, true)
+  assert.equal(calls.filter((c) => c.argv[1] === 'assign' || c.argv[1] === 'pin').length, 2)
+
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
