@@ -202,9 +202,15 @@ def _process_info_windows(pid):
     if not handle:
         raise AntigravityError("not_running", f"hub PID {pid} is not alive")
     try:
+        exit_code = wt.DWORD(0)
+        still_active = 259
+        if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != still_active:
+            raise AntigravityError("not_running", f"hub PID {pid} has exited (code {exit_code.value})")
         size = wt.DWORD(32768)
         buf = ctypes.create_unicode_buffer(32768)
         if not kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != still_active:
+                raise AntigravityError("not_running", f"hub PID {pid} has exited (code {exit_code.value})")
             raise AntigravityError("instance_invalid", "cannot read language server process image")
         created = wt.FILETIME()
         exit_t = wt.FILETIME()
@@ -212,6 +218,8 @@ def _process_info_windows(pid):
         user_t = wt.FILETIME()
         if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exit_t),
                                       ctypes.byref(kernel_t), ctypes.byref(user_t)):
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != still_active:
+                raise AntigravityError("not_running", f"hub PID {pid} has exited (code {exit_code.value})")
             raise AntigravityError("instance_invalid", "cannot read language server process creation time")
         ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
         created_unix = ticks / 10_000_000 - 11644473600
@@ -424,32 +432,43 @@ def _discover_runtime_unlocked(root, process_lister=None):
     if proc_state["conflicts"]:
         raise AntigravityError("instance_invalid", "; ".join(proc_state["conflicts"][:3]))
 
+    has_live_procs = bool(proc_state["antigravity"] or proc_state["language_server"])
     invalid_errors = []
     dead_hub_count = 0
     for hub_path in candidates:
+        hub_real = _reject_reparse_chain(hub_path, root)
         try:
-            hub_real = _reject_reparse_chain(hub_path, root)
             stem_parts = hub_path.stem.split("_", 1)
             if len(stem_parts) != 2 or not stem_parts[1].isdigit():
+                if not has_live_procs:
+                    dead_hub_count += 1
+                    continue
                 raise AntigravityError("instance_invalid", f"malformed hub filename {hub_path.name}")
             name_port = int(stem_parts[1])
             try:
                 payload = json.loads(hub_path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, ValueError) as exc:
+                if not has_live_procs:
+                    dead_hub_count += 1
+                    continue
                 raise AntigravityError("instance_invalid", f"unreadable/invalid hub JSON: {exc}") from exc
             if not isinstance(payload, dict):
+                if not has_live_procs:
+                    dead_hub_count += 1
+                    continue
                 raise AntigravityError("instance_invalid", "hub JSON payload is not an object")
             try:
                 name_pid = int(payload.get("pid") or -1)
                 http_port = int(payload.get("httpPort") or -1)
             except (TypeError, ValueError) as exc:
+                if not has_live_procs:
+                    dead_hub_count += 1
+                    continue
                 raise AntigravityError("instance_invalid", f"invalid pid/httpPort in hub: {exc}") from exc
-            if http_port != name_port:
-                raise AntigravityError("instance_invalid", "hub filename port != payload httpPort")
-            port = http_port
-            token = str(payload.get("csrfToken") or "")
-            version = str(payload.get("lsVersion") or "")
-            if port <= 0 or not token or not version or name_pid <= 0:
+            if name_pid <= 0:
+                if not has_live_procs:
+                    dead_hub_count += 1
+                    continue
                 raise AntigravityError("instance_invalid", "hub is missing valid pid/httpPort/csrfToken/lsVersion")
             try:
                 image, created = _process_info_windows(name_pid)
@@ -457,15 +476,31 @@ def _discover_runtime_unlocked(root, process_lister=None):
                 if exc.code == "not_running":
                     dead_hub_count += 1
                     continue
+                if (
+                    exc.code == "instance_invalid"
+                    and not has_live_procs
+                    and "cannot read language server process" in exc.message
+                ):
+                    dead_hub_count += 1
+                    continue
                 raise
+            hub_mtime = hub_path.stat().st_mtime
+            if hub_mtime + 2 < created:
+                # Hub predates current process creation time: stale artifact from a dead PID later reused.
+                dead_hub_count += 1
+                continue
+            if http_port != name_port:
+                raise AntigravityError("instance_invalid", "hub filename port != payload httpPort")
+            port = http_port
+            token = str(payload.get("csrfToken") or "")
+            version = str(payload.get("lsVersion") or "")
+            if port <= 0 or not token or not version:
+                raise AntigravityError("instance_invalid", "hub is missing valid pid/httpPort/csrfToken/lsVersion")
             if not image.lower().endswith(os.path.join("resources", "bin", "language_server.exe").lower()):
                 raise AntigravityError("instance_invalid", "hub PID is not Antigravity language_server.exe")
             install_version = _install_version(image)
             if install_version and install_version != version:
                 raise AntigravityError("instance_invalid", f"language server version {version} != install {install_version}")
-            hub_mtime = hub_path.stat().st_mtime
-            if hub_mtime + 2 < created:
-                raise AntigravityError("instance_invalid", "stale hub: hub mtime predates process creation (PID reuse?)")
             if port not in _tcp_ports_for_pid(name_pid):
                 raise AntigravityError("instance_invalid", "hub port is not a loopback LISTEN socket owned by hub PID")
             ls_install = os.path.normcase(str(_install_dir_from_exe(image, "language_server.exe")))
