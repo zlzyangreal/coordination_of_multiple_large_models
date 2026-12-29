@@ -3,9 +3,25 @@
 把「2 个及以上大模型怎么协作」变成可执行、可审计的流程：谁负责哪个节点、模型按什么规则选、评审是不是真独立、结果能不能信、新版本什么时候允许生效。插件挂在 DSH 右侧栏，工作流、模型选择与版本审核都在界面里完成。
 
 - 仓库：<https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- 版本：3.4.1（2026-12-27）
+- 版本：3.4.2（2026-12-29）
 - 当前离线自测：376 项（mock providers，不联网）
 - 上一代：`多模型协作Spec.md` v2.4.1，已冻结，仅作留档
+
+## 3.4.2 热补丁更新
+
+- **DeepSeek 纯执行主管边界（R4）**：固定三角色分工——DeepSeek（V4.1 Flash / Thinking）为纯执行主管，仅负责需求拆解与调度计划、看板维护、任务分派与转交、轻量交付检查（`delivery-check`）、进度跟踪与交付汇总，**禁止**生产需求分析、方案/设计、代码、测试、文档或版本/集成，也不在 Gemini 不可用时回退接管；Gemini（4 Hydrogen，Medium）为**唯一生产者**；GPT（6.2 Sol，复杂任务 6.3 Astra）为**独立监工与战略顾问**。规则 `1/9/11/17/21/25` 经审批与 `assets/rule-parent-v341.json` 父基线链条修订并双端锁定。
+- **轻量 `delivery-check` 门禁（R1）**：DeepSeek 初审降级为 4 项轻量交付检查（`task_completed`、`artifacts_complete`、`basic_requirements_covered`、`verification_evidence_submitted`）；通过后立即交 GPT 独立评审，GPT 意见直接回原生产者 Gemini 整改，GPT 复审通过后不再做二次同深度审核。
+- **Gemini 后台非交互执行（R2）**：`scripts/antigravity_local.py`（`ensure_background_runtime` / `--status`）与 `scripts/run_gemini.py` 支持无前台窗口、不占终端、无人工输入的后台连接/启动、任务提交、状态查询与精确模型/持续授权/工具能力校验；受限于 Antigravity 公开接口仍诚实记录 `reuse_supported:false`。
+- **多模型中断与一次“继续”恢复（R3）**：新增 `scripts/recovery.py`，通过一次“继续”恢复整个多模型协作流——检查各模型状态/进度/成果、等待在途任务、跳过已完成任务、优先恢复原会话、不可恢复时由原 owner 迁移上下文并重启、核对脏工作区归属并推进新解锁依赖，不接管他人工作。
+
+### `delivery-check` 与 `recover` 命令说明
+
+- **`delivery-check`（轻量交付检查）**：
+  - 插件入口：`coordination` 工具 `workflow` 动作（`op: "delivery-check"`），传入 `task`、`node`、`artifact`、`commit`、`evidence_id`、`evidence_sha256` 与 `checks`（`task_completed`、`artifacts_complete`、`basic_requirements_covered`、`verification_evidence_submitted`）；`verdict` 由服务端推导，宿主通过受控证明通道自动完成两阶段 `delivery-check-confirm` / `delivery-check-abort`。
+  - CLI 入口：`python scripts/orchestration.py delivery-check --node <node> --artifact <path> --commit <sha> --evidence-id <id> --evidence-sha256 <sha256> --checks-json <json> --supervisor-session <id> --supervisor-proof-stdin`（配套 `delivery-check-confirm` / `delivery-check-abort`）。
+- **`recover`（一次“继续”恢复）**：
+  - 插件入口：`coordination` 工具 `workflow` 动作（`op: "recover"`，可选 `task`）。
+  - CLI 入口：`python scripts/recovery.py recover --project <root> [--task <task_id>] [--json]`。
 
 ## 3.4.1 热补丁更新
 
@@ -25,20 +41,20 @@
 - 迁移提示：旧 `gpt-5.6-sol` 默认全部替换为 `gpt-6.2-sol`；受保护家族 HTTP 直连不再可用。
 - Gemini 启动预检：`antigravity_local.py --bootstrap`/每次 `run_gemini` 都会检查代理出口与 Antigravity 日志；出口被判 CN 或出现 `Detected location: CN`/`User location is not supported` 时返回 `location_cn`，代理不可验证时 `egress_unverified`。已知 JP 节点出口会被判 CN，切到非 CN 节点（美国洛杉矶已验证）并重启 Antigravity。
 
-## 3.4.0 角色定位（按用户详细职责文档）
+## 3.4.2 角色定位与职责矩阵
 
-| 模型 | 默认型号 | 主角色 | 副角色 |
+| 模型 | 默认型号 | 主角色 | 职责与边界 |
 |---|---|---|---|
-| DeepSeek | V4.1 Flash（复杂任务提高 Thinking 深度） | 执行主管 | 专项开发与集成工程师 |
-| Gemini | 4 Hydrogen（Medium） | 主生产工程师 | 技术研究与方案设计工程师 |
-| GPT | 6.2 Sol（Medium） | 独立监工 | 战略顾问 |
-| 人类 | — | 项目所有者 | 重大决策与最终审批 |
+| DeepSeek | V4.1 Flash（复杂任务提高 Thinking 深度） | 纯执行主管 | 治理、调度计划/WP 表、看板维护、任务分派与转交、轻量 `delivery-check`、进度跟踪与交付汇总（**禁止生产与整改**） |
+| Gemini | 4 Hydrogen（Medium） | 唯一生产者 | 需求分析、技术研究、方案设计、资料文档、代码实现、测试编写与修复、版本/集成及自身整改（**禁止 `plan`/`review`/`plan-review`/`delivery-check`**） |
+| GPT | 6.2 Sol（Medium，复杂 6.3 Astra） | 独立监工与战略顾问 | `plan-review`、`review`、战略风险评估与验收复核（**禁止制定计划、生产与整改**） |
+| 人类 | — | 项目所有者 | L1/L2 重大决策、硬约束变更、预算/范围审批、发版/推送/激活与最终验收 |
 
-- **DeepSeek（执行主管＋专项开发与集成工程师）**：负责需求分析、明确项目目标与调研方向、整合调研成果、评估技术方案可行性；制定技术路线/开发计划、拆解任务、调度与资源管理；负责专项逻辑/算法/工具脚本/接口适配与系统集成；跟踪进度、组织整改、汇总交付。遇到 Gemini 或 GPT 职责范围的工作必须优先调用对应模型，不默认自行完成；不接管 Gemini 尚可履职的生产或整改。初始生产任务建议约 30%，不是硬指标。
-- **Gemini（主生产工程师＋技术研究与方案设计工程师）**：负责技术资料搜索、官方文档与开源项目调研、代码库分析；技术选型、候选方案设计与设计文档；主要功能开发、代码修改/重构、测试与调试；并按 GPT 评审意见自行修改完善其方案、文档、代码并重新提交复审。初始生产任务建议约 70%。
-- **GPT（独立监工＋战略顾问）**：技术发展方向分析、战略咨询与重大决策建议；技术方案独立评审与风险评估；代码/架构/质量审查；测试结果复核、整改结果复审与验收评估。GPT 不直接接管被评审内容的整改，不默认参与常规生产，也不替代人类决策。
-- **人类（项目所有者）**：保留重大技术决策与最终审批。人类不是可路由的模型 lane，通过治理门禁、用户验证与晋升审批行使权力。详细热补丁约束、会话/授权设计及平台限制见 `docs/hotpatch-v35-design.md`。
-- **边界**：DeepSeek 参与生产的成果同样必须独立审查，不能用 DeepSeek 自身初审替代质量验收；`plan-review` 为 GPT 战略顾问固定 lane，同时按实际 planner 家族做独立性排除。
+- **DeepSeek（纯执行主管）**：负责需求拆解与明确调研方向、制定调度计划与 WP 表、看板维护、任务分派与转交、轻量 `delivery-check`、进度跟踪、阻塞上报与汇总交付。**禁止**生产需求分析、技术方案/设计文档、代码、测试、产品文档、版本或集成；**禁止**承担 `work`/`integrate`/整改节点，也不在 Gemini 不可用时擅自回退为生产者（节点保持原 owner 并标记阻塞上报用户）。
+- **Gemini（唯一生产者）**：负责全部生产工作——需求分析、技术资料/官方文档与开源调研、代码库分析、技术选型与方案设计文档、核心与外围代码实现、测试编写与修复、版本与集成，并按 GPT 评审意见自行修改完善其方案、文档、代码并重新提交复审。
+- **GPT（独立监工与战略顾问）**：提供战略咨询与重大决策建议、技术方案独立评审（`plan-review`）与风险评估、代码/架构/质量/测试结果复核与整改复审（`review`）。GPT 不制定计划、不直接接管被评审内容的整改、不参与常规生产、也不替代人类决策。
+- **人类（项目所有者）**：保留重大技术决策与最终审批。人类不是可路由的模型 lane，通过治理门禁、用户验证与晋升审批行使权力。详细热补丁约束、会话/授权/恢复及门禁设计见 `docs/hotpatch-v342-design.md`。
+- **边界**：`plan-review` 为 GPT 战略顾问固定 lane，同时按实际 planner 家族做独立性排除；`produce`/`vision` 固定为 `gemini:*`；DeepSeek 轻量 `delivery-check` 仅核验 4 项基础交付条件，不替代 GPT 独立评审。
 
 
 ## 能力一览
@@ -160,6 +176,9 @@ New-Item -ItemType Junction `
 - `scripts/build_envelope.py`
 - `scripts/iteration.py`
 - `scripts/orchestration.py`
+- `scripts/recovery.py`
+- `scripts/agent_sessions.py`
+- `scripts/role_policy.py`
 - `scripts/families.py`
 - `scripts/eligibility.py`
 - `scripts/selftest_models.py`
@@ -186,6 +205,7 @@ python scripts/agensi_publish.py sync --yes # 首次提交；之后按次版本/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| 3.4.2 | 2026-12-29 | 热补丁 v3.4.2：DeepSeek 纯执行主管角色边界（Gemini 唯一生产、GPT 独立评审、规则 1/9/11/17/21/25 审批修订与双端基线锁定）、轻量 `delivery-check` 两阶段门禁、Gemini 后台非交互执行（`antigravity_local.py`/`run_gemini.py`）与一次“继续”断点恢复（`scripts/recovery.py` / `recover`）；376 项离线自测 |
 | 3.4.1 | 2026-12-27 | 热补丁 v3.4.1：三角色职责与谁生产谁整改、持久会话/上下文、实际型号校验、工作区授权与严格 schema 修复；已完成候选实现、独立评审与测试，版本号按用户更正为补丁版本 3.4.1；376 项离线自测 |
 | 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；按详细职责文档定位 DeepSeek 执行主管＋副生产/集成、Gemini 主生产＋测试调试、GPT 独立监工＋战略顾问、人类最终审批；DeepSeek 制定方案并由 GPT 独立审查；GPT 默认 6.2 Sol（复杂 6.3 Astra）；规则 1/9/11/17/20/21/22/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭；376 项离线自测 |
 | 3.3.0 | 2026-11-18 | 上架 Agensi：新增可移植协议层 `agensi/skill/`（SKILL.md + 信封/清单参考，中英双语）与 `scripts/agensi_publish.py`（OAuth 2.1 + PKCE 动态注册、MCP Streamable HTTP 客户端、submit/update、离线 `check`、zip 导出）；同步策略为次版本/大版本才发布（3.2.0 → 3.3.0），patch 不同步；373 项离线自测 |
