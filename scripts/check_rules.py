@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """Verify (or generate) the 40-rule manifest with a trusted parent anchor.
 
-v3.4.0 amends exactly rules 1, 9, 11, 17, 20, 21, 22 and 25 under the user's detailed
-role identity document. The trusted v3.3.0 parent snapshot is verified against the
-hardcoded full-40 digest and the preserved v2.4.0 1-38 digest; only those eight rules
-may differ. Source and installed-package loaders use the same anchors (see
-lib/contract.js).
+v3.4.2 amends exactly rules 1, 9, 11, 17, 21 and 25 under the user's v3.4.2 role
+amendment approval. The trusted v3.4.1 parent snapshot is verified against the
+hardcoded full-40 digest and the v3.4.0 1-38 digest (with the v2.4.0 1-38 historical
+anchor also verified); only those six rules may differ. Source and installed-package
+loaders use the same anchors (see lib/contract.js).
 """
 import argparse
 import hashlib
@@ -16,8 +16,9 @@ import re
 import sys
 
 V24_BASELINE_SHA256 = "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482"
-V330_PARENT_SHA256 = "1b82385525d95f6ff858b7eb75eb992bf524d804275b1d294ebbb560bdbcff0f"
-ALLOWED_RULE_IDS = (1, 9, 11, 17, 20, 21, 22, 25)
+V340_BASELINE_SHA256 = "81790ab4a2985a9c1c81344ae97298754bd7c564679cf9ffb962bd0e7c9a154d"
+V341_PARENT_SHA256 = "a361dc3247eae9b568df1220f6af08eb1725d2465e1aa182cd59bb07335920f5"
+ALLOWED_RULE_IDS = (1, 9, 11, 17, 21, 25)
 RULE_RE = re.compile(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$")
 MECHANISMS = {
     1: ["prompt"], 2: ["prompt", "python"], 3: ["python"], 4: ["python"], 5: ["python"],
@@ -79,7 +80,7 @@ def rule_hash(text):
 
 
 def load_trusted_parent(root, errors):
-    path = os.path.join(root, "assets", "rule-parent-v330.json")
+    path = os.path.join(root, "assets", "rule-parent-v341.json")
     try:
         parent = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -91,12 +92,13 @@ def load_trusted_parent(root, errors):
             errors.append("trusted parent snapshot must contain rule ids 1-40")
             return None
         actual_full = digest_1_40(prules)
-        actual_24 = digest_1_38(prules)
-        if actual_full != V330_PARENT_SHA256:
-            errors.append("trusted parent snapshot does not match V330_PARENT_SHA256")
-        if actual_24 != V24_BASELINE_SHA256:
-            errors.append("trusted parent snapshot 1-38 does not match V24_BASELINE_SHA256")
-        for fname, expected in (("rule-baseline.v330.sha256", V330_PARENT_SHA256),
+        actual_1_38 = digest_1_38(prules)
+        if actual_full != V341_PARENT_SHA256:
+            errors.append("trusted parent snapshot does not match V341_PARENT_SHA256")
+        if actual_1_38 != V340_BASELINE_SHA256:
+            errors.append("trusted parent snapshot 1-38 does not match V340_BASELINE_SHA256")
+        for fname, expected in (("rule-baseline.v341.sha256", V341_PARENT_SHA256),
+                                ("rule-baseline.v340.sha256", V340_BASELINE_SHA256),
                                 ("rule-baseline.v24.sha256", V24_BASELINE_SHA256)):
             fpath = os.path.join(root, "assets", fname)
             try:
@@ -113,14 +115,14 @@ def load_trusted_parent(root, errors):
 
 
 def load_amendments(root, errors):
-    path = os.path.join(root, "assets", "rule-amendments.v340.json")
+    path = os.path.join(root, "assets", "rule-amendments.v342.json")
     try:
         am = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError) as exc:
         errors.append(f"rule amendments unreadable: {exc}")
         return None
-    if am.get("parent_baseline_sha256") != V330_PARENT_SHA256:
-        errors.append("amendments parent_baseline_sha256 does not match V330_PARENT_SHA256")
+    if am.get("parent_baseline_sha256") != V341_PARENT_SHA256:
+        errors.append("amendments parent_baseline_sha256 does not match V341_PARENT_SHA256")
     if am.get("v24_baseline_sha256") != V24_BASELINE_SHA256:
         errors.append("amendments v24_baseline_sha256 does not match V24_BASELINE_SHA256")
     allowed = am.get("allowed_rule_ids")
@@ -160,13 +162,13 @@ def validate_all(root, rules, parent, amendments, errors):
     current = digest_1_38(rules)
     if amendments.get("baseline_sha256") != current:
         errors.append("amendments baseline_sha256 does not match the current 1-38 digest")
-    v340 = os.path.join(root, "assets", "rule-baseline.v340.sha256")
+    v342 = os.path.join(root, "assets", "rule-baseline.v342.sha256")
     try:
-        got = open(v340, encoding="utf-8").read().strip()
+        got = open(v342, encoding="utf-8").read().strip()
         if got != current:
-            errors.append("assets/rule-baseline.v340.sha256 does not match current rules")
+            errors.append("assets/rule-baseline.v342.sha256 does not match current rules")
     except OSError as exc:
-        errors.append(f"missing assets/rule-baseline.v340.sha256: {exc}")
+        errors.append(f"missing assets/rule-baseline.v342.sha256: {exc}")
 
 
 def render_rules_md(manifest):
@@ -207,9 +209,9 @@ def main():
                 print(f"[FAIL] {problem}", file=sys.stderr)
             return 1
         manifest = {
-            "version": "3.4.0",
-            "source": "SKILL.md v3.4.0 (rules 1/9/11/17/20/21/22/25 amended under approval; all other rules verbatim from v3.3.0/v2.4.0)",
-            "parent_baseline_sha256": V330_PARENT_SHA256,
+            "version": "3.4.2",
+            "source": "SKILL.md v3.4.2 (rules 1/9/11/17/21/25 amended under approval; all other rules verbatim from v3.4.1/v3.3.0/v2.4.0)",
+            "parent_baseline_sha256": V341_PARENT_SHA256,
             "v24_baseline_sha256": V24_BASELINE_SHA256,
             "baseline_sha256": digest_1_38(rules),
             "approval_sha256": (amendments or {}).get("approval_sha256"),
@@ -242,7 +244,9 @@ def main():
                     errors.append(f"rule {i} differs from SKILL.md")
                 if not entries[i].get("mechanism"):
                     errors.append(f"rule {i} has no mechanism")
-            if manifest.get("parent_baseline_sha256") != V330_PARENT_SHA256:
+            if manifest.get("version") != "3.4.2":
+                errors.append("manifest version mismatch: expected 3.4.2")
+            if manifest.get("parent_baseline_sha256") != V341_PARENT_SHA256:
                 errors.append("manifest parent_baseline_sha256 mismatch")
             if manifest.get("v24_baseline_sha256") != V24_BASELINE_SHA256:
                 errors.append("manifest v24_baseline_sha256 mismatch")
@@ -265,7 +269,7 @@ def main():
             if f"\n{i}. " not in rendered:
                 errors.append(f"rules.md is missing rule {i}")
         if rendered != render_rules_md({
-            "version": (json.load(open(manifest_path, encoding="utf-8")).get("version") if os.path.isfile(manifest_path) else "3.4.0"),
+            "version": (json.load(open(manifest_path, encoding="utf-8")).get("version") if os.path.isfile(manifest_path) else "3.4.2"),
             "rules": [{"id": i, "title": rules[i]["title"], "text": normalize(rules[i]["text"])} for i in range(1, 41)],
         }):
             errors.append("rules.md is not the exact rendered form of SKILL.md")
@@ -273,7 +277,7 @@ def main():
         for problem in errors:
             print(f"[FAIL] {problem}", file=sys.stderr)
         return 1
-    print(f"[OK] 40 rules verified; baseline {digest_1_38(rules)[:16]}...; parent {V330_PARENT_SHA256[:16]}...")
+    print(f"[OK] 40 rules verified; baseline {digest_1_38(rules)[:16]}...; parent {V341_PARENT_SHA256[:16]}...")
     return 0
 
 
