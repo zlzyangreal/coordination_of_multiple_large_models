@@ -18,8 +18,9 @@ import os
 import re
 import stat
 import sys
+import threading
 from datetime import datetime, timedelta
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -135,6 +136,7 @@ NODE_ALLOWED_FIELDS = {
 }
 TRUSTED_PROOF_ISSUERS = {"dsh_host", "governance_authority", "authority"}
 PROOF_MAX_TTL_SECONDS = 60
+PROOF_CHANNEL_TIMEOUT_SECONDS = 5.0
 PROOF_MAX_BYTES = 64 * 1024
 SHELL_EXECUTABLES = {"cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "bash", "sh", "zsh", "fish"}
 V342_CUTOFF_ISO = "2026-12-28T00:00:00+08:00"
@@ -170,6 +172,12 @@ def _now() -> str:
 def _canonical_bytes(value: Any) -> bytes:
     text = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     return text.encode("utf-8")
+
+
+def _compact_canonical_bytes(value: Any) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def _norm(path: str) -> str:
@@ -447,27 +455,181 @@ def _parse_iso(value: Any, label: str = "timestamp") -> datetime:
     return dt
 
 
+def _windows_system_drive() -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    buf = ctypes.create_unicode_buffer(32768)
+    n = kernel32.GetSystemWindowsDirectoryW(buf, 32768)
+    if n > 0 and buf.value:
+        drive = os.path.splitdrive(buf.value)[0]
+        if drive:
+            return drive
+    raise BoardError(4, "supervisor_authority_untrusted: cannot resolve Windows system drive")
+
+
 def _common_app_data_dir() -> str | None:
     if os.name != "nt":
         return None
+    sys_drive = _windows_system_drive()
     try:
-        import ctypes.wintypes
-
         buf = ctypes.create_unicode_buffer(32768)
         res = ctypes.windll.shell32.SHGetFolderPathW(
             None, CSIDL_COMMON_APPDATA, None, 0, buf
         )
         if res == 0 and buf.value:
-            return buf.value
+            app_drive = os.path.splitdrive(buf.value)[0]
+            if app_drive.lower() == sys_drive.lower():
+                return buf.value
+            raise BoardError(
+                4,
+                "supervisor_authority_untrusted: CommonAppData drive disagrees with Windows system drive",
+            )
+    except BoardError:
+        raise
     except Exception:
         pass
-    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-    drive = os.path.splitdrive(sys_root)[0] or "C:"
-    return os.path.join(drive + os.sep, "ProgramData")
+    return os.path.join(sys_drive + os.sep, "ProgramData")
+
+
+def _validate_windows_authority_store(path: str, common_app: str) -> None:
+    import ctypes.wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+    parent_dir = os.path.dirname(path)
+    for target in (common_app, parent_dir, path):
+        attrs = kernel32.GetFileAttributesW(target)
+        if attrs == INVALID_FILE_ATTRIBUTES:
+            raise BoardError(4, f"supervisor_authority_untrusted: cannot stat {target}")
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise BoardError(
+                4,
+                "supervisor_authority_untrusted: host authority path contains a reparse point/symlink",
+            )
+
+    expected_path = os.path.normcase(
+        os.path.abspath(os.path.join(common_app, "DSH", "supervisor_authority.json"))
+    )
+    resolved_path = os.path.normcase(os.path.realpath(path))
+    if resolved_path != expected_path:
+        raise BoardError(
+            4,
+            "supervisor_authority_untrusted: resolved host authority path does not match trust anchor",
+        )
+
+    class ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("AceCount", ctypes.wintypes.DWORD),
+            ("AclBytesInUse", ctypes.wintypes.DWORD),
+            ("AclBytesFree", ctypes.wintypes.DWORD),
+        ]
+
+    class ACE_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("AceType", ctypes.wintypes.BYTE),
+            ("AceFlags", ctypes.wintypes.BYTE),
+            ("AceSize", ctypes.wintypes.WORD),
+        ]
+
+    class ACCESS_ALLOWED_ACE(ctypes.Structure):
+        _fields_ = [
+            ("Header", ACE_HEADER),
+            ("Mask", ctypes.wintypes.DWORD),
+            ("SidStart", ctypes.wintypes.DWORD),
+        ]
+
+    SE_FILE_OBJECT = 1
+    OWNER_SECURITY_INFORMATION = 0x00000001
+    DACL_SECURITY_INFORMATION = 0x00000004
+    AclSizeInformation = 2
+    ACCESS_ALLOWED_ACE_TYPE = 0
+    WinWorldSid = 1
+    WinAnonymousSid = 13
+    WinAuthenticatedUserSid = 17
+    WinLocalSystemSid = 22
+    WinBuiltinAdministratorsSid = 26
+    WinBuiltinUsersSid = 27
+    UNSAFE_WRITE_MASK = (
+        0x0002  # FILE_WRITE_DATA
+        | 0x0004  # FILE_APPEND_DATA
+        | 0x0010  # FILE_WRITE_EA
+        | 0x0100  # FILE_WRITE_ATTRIBUTES
+        | 0x00010000  # DELETE
+        | 0x00040000  # WRITE_DAC
+        | 0x00080000  # WRITE_OWNER
+        | 0x40000000  # GENERIC_WRITE
+        | 0x10000000  # GENERIC_ALL
+    )
+
+    owner_sid = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        resolved_path,
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ctypes.byref(owner_sid),
+        None,
+        ctypes.byref(dacl),
+        None,
+        ctypes.byref(sd),
+    )
+    if rc != 0 or not sd.value:
+        raise BoardError(
+            4,
+            f"supervisor_authority_untrusted: cannot query Windows ACL (err={rc})",
+        )
+    try:
+        if not owner_sid.value or not (
+            advapi32.IsWellKnownSid(owner_sid, WinLocalSystemSid)
+            or advapi32.IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid)
+        ):
+            raise BoardError(
+                4,
+                "supervisor_authority_untrusted: host authority store owner must be SYSTEM or Administrators",
+            )
+        if not dacl.value:
+            raise BoardError(
+                4,
+                "supervisor_authority_untrusted: host authority store has null DACL",
+            )
+        acl_info = ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), AclSizeInformation
+        ):
+            raise BoardError(
+                4,
+                "supervisor_authority_untrusted: cannot inspect host authority DACL",
+            )
+        for idx in range(acl_info.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not advapi32.GetAce(dacl, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+                raise BoardError(
+                    4,
+                    "supervisor_authority_untrusted: failed to read host authority ACE",
+                )
+            hdr = ACE_HEADER.from_address(ace_ptr.value)
+            if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE:
+                ace = ACCESS_ALLOWED_ACE.from_address(ace_ptr.value)
+                sid_ptr = ctypes.c_void_p(ace_ptr.value + ACCESS_ALLOWED_ACE.SidStart.offset)
+                if any(
+                    advapi32.IsWellKnownSid(sid_ptr, wk)
+                    for wk in (WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid, WinAnonymousSid)
+                ):
+                    if ace.Mask & UNSAFE_WRITE_MASK:
+                        raise BoardError(
+                            4,
+                            "supervisor_authority_untrusted: host authority store has unsafe Windows write ACL",
+                        )
+    finally:
+        kernel32.LocalFree(sd)
 
 
 def _host_authority_records() -> list[dict[str, Any]]:
     candidates: list[str] = []
+    common_app: str | None = None
     if os.name == "nt":
         common_app = _common_app_data_dir()
         if common_app:
@@ -480,6 +642,11 @@ def _host_authority_records() -> list[dict[str, Any]]:
             continue
         if os.name != "nt":
             try:
+                if os.path.islink(path):
+                    raise BoardError(
+                        4,
+                        "supervisor_authority_untrusted: host authority store cannot be a symlink",
+                    )
                 st = os.stat(path)
                 if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
                     raise BoardError(
@@ -488,6 +655,9 @@ def _host_authority_records() -> list[dict[str, Any]]:
                     )
             except OSError as exc:
                 raise BoardError(4, f"supervisor_authority_invalid: {exc}") from exc
+        else:
+            assert common_app is not None
+            _validate_windows_authority_store(path, common_app)
         data = _read_json(path, "host supervisor authority")
         if isinstance(data, dict):
             records.append(data)
@@ -738,6 +908,19 @@ def _inspect_parent_host_process(launch_meta: dict[str, Any]) -> tuple[int, str]
             except OSError:
                 exe_path = ""
 
+    has_pid = launch_meta.get("host_pid") is not None
+    has_exe = isinstance(launch_meta.get("host_executable"), str) and bool(
+        launch_meta["host_executable"].strip()
+    )
+    has_tok = isinstance(launch_meta.get("host_launch_token_sha256"), str) and bool(
+        HEX64_RE.fullmatch(launch_meta["host_launch_token_sha256"])
+    )
+    if not ((has_pid and has_exe) or has_tok):
+        raise BoardError(
+            4,
+            "supervisor_proof_unauthenticated: authority lacks pinned host launch identity",
+        )
+
     pinned_pid = launch_meta.get("host_pid")
     if pinned_pid is not None:
         try:
@@ -824,6 +1007,100 @@ def _authenticate_pipe_peer(handle: Any, launch_meta: dict[str, Any]) -> int:
     return int(server_pid.value)
 
 
+def _cancel_thread_io_nt(tid: int | None) -> None:
+    if os.name != "nt" or not tid:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        THREAD_TERMINATE = 0x0001
+        hthread = kernel32.OpenThread(THREAD_TERMINATE, False, tid)
+        if hthread:
+            try:
+                kernel32.CancelSynchronousIo(hthread)
+            finally:
+                kernel32.CloseHandle(hthread)
+    except Exception:
+        pass
+
+
+def _read_fd_with_deadline(
+    fd: int, max_bytes: int, timeout_s: float, close_cb: Callable[[], None]
+) -> bytes:
+    done = threading.Event()
+    result: dict[str, Any] = {"data": b"", "error": None, "tid": None}
+
+    def _worker() -> None:
+        if os.name == "nt":
+            try:
+                result["tid"] = ctypes.WinDLL("kernel32", use_last_error=False).GetCurrentThreadId()
+            except Exception:
+                result["tid"] = None
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while total <= max_bytes:
+                chunk = os.read(fd, min(4096, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            result["data"] = b"".join(chunks)
+        except OSError as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    if not done.wait(timeout_s):
+        _cancel_thread_io_nt(result.get("tid"))
+        try:
+            close_cb()
+        except Exception:
+            pass
+        worker.join(timeout=0.2)
+        raise BoardError(4, "supervisor_proof_timeout: proof channel read exceeded deadline")
+    if result["error"] is not None:
+        raise result["error"]
+    return bytes(result["data"])
+
+
+def _open_pipe_with_deadline(pipe_name: str, timeout_s: float) -> Any:
+    done = threading.Event()
+    result: dict[str, Any] = {"handle": None, "error": None, "tid": None, "timed_out": False}
+
+    def _worker() -> None:
+        if os.name == "nt":
+            try:
+                result["tid"] = ctypes.WinDLL("kernel32", use_last_error=False).GetCurrentThreadId()
+            except Exception:
+                result["tid"] = None
+        try:
+            handle = open(pipe_name, "rb", buffering=0)
+            if result["timed_out"]:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                return
+            result["handle"] = handle
+        except OSError as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    if not done.wait(timeout_s):
+        result["timed_out"] = True
+        _cancel_thread_io_nt(result.get("tid"))
+        worker.join(timeout=0.2)
+        raise BoardError(4, "supervisor_proof_timeout: named pipe open exceeded deadline")
+    if result["error"] is not None:
+        raise result["error"]
+    return result["handle"]
+
+
 def _read_proof_from_channel(
     use_stdin: bool, pipe_name: str | None, launch_meta: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -868,9 +1145,19 @@ def _read_proof_from_channel(
             channel_info["is_anonymous_stream"] = True
             channel_info["peer_pid"] = peer_pid
             channel_info["peer_authenticated"] = True
-            raw_bytes = sys.stdin.buffer.read(PROOF_MAX_BYTES + 1)
-            sys.stdin.close()
-            channel_info["closed"] = True
+            try:
+                raw_bytes = _read_fd_with_deadline(
+                    fd,
+                    PROOF_MAX_BYTES,
+                    PROOF_CHANNEL_TIMEOUT_SECONDS,
+                    sys.stdin.close,
+                )
+            finally:
+                try:
+                    sys.stdin.close()
+                except Exception:
+                    pass
+                channel_info["closed"] = True
         except BoardError:
             raise
         except (OSError, ValueError) as exc:
@@ -880,17 +1167,32 @@ def _read_proof_from_channel(
             raise BoardError(4, "supervisor_proof_pipe_unsupported: named pipe channel requires Windows")
         if not isinstance(pipe_name, str) or not PIPE_NAME_RE.fullmatch(pipe_name):
             raise BoardError(4, "supervisor_proof_pipe_invalid: invalid named pipe path")
+        handle = None
         try:
-            with open(pipe_name, "rb") as handle:
-                peer_pid = _authenticate_pipe_peer(handle, launch_meta)
-                channel_info["peer_authenticated"] = True
-                channel_info["peer_pid"] = peer_pid
-                raw_bytes = handle.read(PROOF_MAX_BYTES + 1)
-            channel_info["closed"] = True
+            started_mono = datetime.now().timestamp()
+            handle = _open_pipe_with_deadline(pipe_name, PROOF_CHANNEL_TIMEOUT_SECONDS)
+            peer_pid = _authenticate_pipe_peer(handle, launch_meta)
+            channel_info["peer_authenticated"] = True
+            channel_info["peer_pid"] = peer_pid
+            elapsed = max(0.0, datetime.now().timestamp() - started_mono)
+            remaining = max(0.5, PROOF_CHANNEL_TIMEOUT_SECONDS - elapsed)
+            raw_bytes = _read_fd_with_deadline(
+                handle.fileno(),
+                PROOF_MAX_BYTES,
+                remaining,
+                handle.close,
+            )
         except BoardError:
             raise
         except OSError as exc:
             raise BoardError(4, f"supervisor_proof_pipe_error: {exc}") from exc
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            channel_info["closed"] = True
     else:
         raise BoardError(2, "must specify --supervisor-proof-stdin or --supervisor-proof-pipe")
 
@@ -999,6 +1301,26 @@ def _rollback_nonce(nonce_path: str | None) -> None:
             pass
 
 
+def _gate_confirm_journal_path(root: str, task_id: str, node_id: str, attempt: int) -> str:
+    safe_node = re.sub(r"[^A-Za-z0-9._-]+", "_", node_id)
+    path = os.path.join(
+        root, DELIVERY_CONFIRM_DIR, f"{task_id}__{safe_node}__a{attempt}.journal.json"
+    )
+    if not _within(path, root):
+        raise BoardError(4, "gate confirm journal path escapes project")
+    return path
+
+
+def _sign_record(data: dict[str, Any], secret: str) -> dict[str, Any]:
+    body = {k: v for k, v in data.items() if k != "signature"}
+    sig = hmac.new(
+        secret.encode("utf-8"), _compact_canonical_bytes(body), hashlib.sha256
+    ).hexdigest()
+    out = dict(body)
+    out["signature"] = sig
+    return out
+
+
 def _gate_confirm_path(root: str, task_id: str, node_id: str, attempt: int) -> str:
     safe_node = re.sub(r"[^A-Za-z0-9._-]+", "_", node_id)
     path = os.path.join(root, DELIVERY_CONFIRM_DIR, f"{task_id}__{safe_node}__a{attempt}.json")
@@ -1084,6 +1406,27 @@ def _validate_evidence_applicability(
     if not isinstance(ev, dict):
         raise BoardError(4, "evidence_invalid: JSON evidence must be an object")
 
+    is_test_evidence = (
+        _within(ev_abs, os.path.join(root, "_work", "evidence"))
+        or ev.get("protocol_version") == 2
+        or ev.get("evidence_type") == "test"
+        or any(k in ev for k in ("tests_passed", "tests_failed", "command", "argv"))
+    )
+    is_call_evidence = _within(ev_abs, os.path.join(root, "_work", "calls")) or (
+        isinstance(ev.get("request_id"), str)
+        and isinstance(ev.get("role"), str)
+        and "status" in ev
+    )
+    is_validator_evidence = any(
+        isinstance(ev.get(k), str) and ev.get(k).strip()
+        for k in ("validator", "evidence_type", "check")
+    )
+    if not (is_test_evidence or is_call_evidence or is_validator_evidence):
+        raise BoardError(
+            4,
+            "evidence_unrecognized: evidence JSON is not a recognized test, call, or validator receipt",
+        )
+
     # Outcome must be successful.
     if ev.get("timed_out") is True:
         raise BoardError(4, "evidence_failed: evidence timed out")
@@ -1115,11 +1458,11 @@ def _validate_evidence_applicability(
             "evidence_unverified: JSON evidence lacks a successful validation outcome",
         )
 
-    # Verify log digest when log_path/log_sha256 or protocol_version==2 is present.
+    # Verify log digest for test evidence or whenever log_path/log_sha256/protocol_version==2 is present.
     log_text = ""
     log_path_val = ev.get("log_path")
     log_sha_val = ev.get("log_sha256")
-    if ev.get("protocol_version") == 2 or log_path_val is not None or log_sha_val is not None:
+    if is_test_evidence or ev.get("protocol_version") == 2 or log_path_val is not None or log_sha_val is not None:
         if not isinstance(log_path_val, str) or not log_path_val.strip():
             raise BoardError(4, "evidence_invalid: evidence missing log_path")
         if not isinstance(log_sha_val, str) or not HEX64_RE.fullmatch(log_sha_val):
@@ -1211,7 +1554,7 @@ def _verify_production_provenance(
     artifact_sha256: str,
     commit: str,
 ) -> dict[str, Any]:
-    """Verify node result is backed by an ok Gemini production call receipt for this artifact/commit/WP."""
+    """Verify node result is backed by an ok Gemini production call receipt for this node/attempt/artifact/commit/WP."""
 
     res = node.get("result")
     if not isinstance(res, dict):
@@ -1237,9 +1580,9 @@ def _verify_production_provenance(
     prod_call = _read_json(prod_call_path, "production call record")
     if not isinstance(prod_call, dict) or prod_call.get("status") != "ok":
         raise BoardError(4, "delivery_check_produce_call_invalid: production call is not ok")
-    if prod_call.get("request_id") and prod_call.get("request_id") != prod_req:
+    if prod_call.get("request_id") != prod_req:
         raise BoardError(4, "delivery_check_produce_call_invalid: production call request_id mismatch")
-    if prod_call.get("role") not in {None, "produce"}:
+    if prod_call.get("role") != "produce":
         raise BoardError(4, "delivery_check_produce_call_invalid: production call role must be produce")
     owner = prod_call.get("task_owner")
     if owner is not None and owner != "gemini":
@@ -1248,30 +1591,61 @@ def _verify_production_provenance(
         {"lane": str(prod_call.get("lane") or ""), "model": str(prod_call.get("model") or "")}
     ) != "gemini":
         raise BoardError(4, "delivery_check_produce_call_unauthorized: production call not owned by gemini")
-    if prod_call.get("work_package") and str(prod_call["work_package"]).strip() != str(node.get("id") or ""):
+
+    node_id = str(node.get("id") or "")
+    call_wp = prod_call.get("work_package") or prod_call.get("board_node")
+    if not isinstance(call_wp, str) or call_wp.strip() != node_id:
         raise BoardError(4, "delivery_check_produce_call_mismatch: production call work_package mismatch")
 
-    has_receipt_binding = False
-    call_art = prod_call.get("produce_artifact") or prod_call.get("artifact")
-    if isinstance(call_art, str) and call_art.strip():
-        if _input_path(root, call_art) != artifact_abs:
-            raise BoardError(4, "delivery_check artifact does not match production call")
-        has_receipt_binding = True
-    call_hash = prod_call.get("produce_artifact_hash") or prod_call.get("artifact_sha256")
-    if isinstance(call_hash, str) and call_hash.strip():
-        if call_hash.lower() != artifact_sha256.lower():
-            raise BoardError(4, "delivery_check artifact_sha256 != production call hash")
-        has_receipt_binding = True
-    call_commit = prod_call.get("commit")
-    if isinstance(call_commit, str) and call_commit.strip():
-        if call_commit.strip() != commit:
-            raise BoardError(4, "delivery_check commit != production call commit")
-        has_receipt_binding = True
-    if not has_receipt_binding:
+    call_attempt = prod_call.get("attempt") if prod_call.get("attempt") is not None else prod_call.get("board_attempt")
+    if call_attempt != node.get("attempt"):
         raise BoardError(
             4,
-            "delivery_check_produce_call_unverified: production call receipt lacks artifact or commit binding",
+            "delivery_check_produce_call_mismatch: production call attempt does not match node attempt",
         )
+
+    call_art = prod_call.get("produce_artifact") or prod_call.get("artifact")
+    if not isinstance(call_art, str) or not call_art.strip():
+        raise BoardError(4, "delivery_check_produce_call_unverified: production call lacks artifact")
+    if _input_path(root, call_art) != artifact_abs:
+        raise BoardError(4, "delivery_check artifact does not match production call")
+
+    call_hash = prod_call.get("produce_artifact_hash") or prod_call.get("artifact_sha256")
+    if not isinstance(call_hash, str) or not HEX64_RE.fullmatch(call_hash.strip()):
+        raise BoardError(4, "delivery_check_produce_call_unverified: production call lacks artifact_sha256")
+    if call_hash.strip().lower() != artifact_sha256.lower():
+        raise BoardError(4, "delivery_check artifact_sha256 != production call hash")
+
+    auth_block = prod_call.get("authority") if isinstance(prod_call.get("authority"), dict) else {}
+    call_commit = prod_call.get("commit") or auth_block.get("head_after")
+    if not isinstance(call_commit, str) or not call_commit.strip():
+        raise BoardError(4, "delivery_check_produce_call_unverified: production call lacks commit")
+    if call_commit.strip() != commit:
+        raise BoardError(4, "delivery_check commit != production call commit")
+
+    binding_ref = prod_call.get("runner_binding_path")
+    binding_sha = prod_call.get("runner_binding_sha256")
+    if binding_ref is not None or binding_sha is not None:
+        if not isinstance(binding_ref, str) or not binding_ref.strip():
+            raise BoardError(4, "delivery_check_produce_call_invalid: missing runner_binding_path")
+        if not isinstance(binding_sha, str) or not HEX64_RE.fullmatch(binding_sha):
+            raise BoardError(4, "delivery_check_produce_call_invalid: invalid runner_binding_sha256")
+        binding_abs = _input_path(root, binding_ref)
+        calls_dir_norm = _norm(os.path.join(root, "_work", "calls"))
+        if not _within(binding_abs, calls_dir_norm) or not os.path.isfile(binding_abs):
+            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding file missing")
+        binding = _read_json(binding_abs, "production runner binding")
+        if not isinstance(binding, dict):
+            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding must be object")
+        binding_body = {k: v for k, v in binding.items() if k != "binding_sha256"}
+        computed_sha = hashlib.sha256(_compact_canonical_bytes(binding_body)).hexdigest().lower()
+        if str(binding.get("binding_sha256") or "").lower() != computed_sha or binding_sha.lower() != computed_sha:
+            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding digest mismatch")
+        if binding.get("request_id") != prod_req or binding.get("work_package") != node_id:
+            raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding node/request mismatch")
+        if str(binding.get("artifact_sha256") or "").lower() != artifact_sha256.lower():
+            raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding artifact_sha256 mismatch")
+
     return prod_call
 
 
@@ -1521,14 +1895,23 @@ def _legacy_exempt_valid(
         call_node = call.get("board_node")
         call_attempt = call.get("attempt")
         env_ref = call.get("envelope_path") or call.get("envelope") or call.get("envelope_file")
-        env_dict: dict[str, Any] = {}
-        if isinstance(env_ref, str) and env_ref.strip():
-            try:
-                env_abs = _input_path(root, env_ref)
-                if os.path.isfile(env_abs):
-                    env_dict = _load_envelope_dict(env_abs)
-            except (BoardError, OSError, ValueError, json.JSONDecodeError):
+        call_env_sha = call.get("envelope_sha256")
+        if (
+            not isinstance(env_ref, str)
+            or not env_ref.strip()
+            or not isinstance(call_env_sha, str)
+            or not HEX64_RE.fullmatch(call_env_sha.strip())
+        ):
+            continue
+        try:
+            env_abs = _input_path(root, env_ref)
+            if not os.path.isfile(env_abs):
                 continue
+            if _sha256_file(env_abs).lower() != call_env_sha.strip().lower():
+                continue
+            env_dict = _load_envelope_dict(env_abs)
+        except (BoardError, OSError, ValueError, json.JSONDecodeError):
+            continue
         bound_task = env_dict.get("board_task") or call_task
         bound_node = env_dict.get("board_node") or call_node
         bound_attempt = env_dict.get("attempt") if env_dict.get("attempt") is not None else call_attempt
@@ -1592,7 +1975,11 @@ def _legacy_exempt_valid(
                     and ev.get("request_id") == matched_call_id
                 ):
                     ev_sha = ev.get("artifact_sha256")
-                    if isinstance(ev_sha, str) and ev_sha.strip() and ev_sha.strip().lower() != live_art_sha:
+                    if (
+                        not isinstance(ev_sha, str)
+                        or not HEX64_RE.fullmatch(ev_sha.strip())
+                        or ev_sha.strip().lower() != live_art_sha
+                    ):
                         continue
                     return True
     except OSError:
@@ -1956,13 +2343,16 @@ def _validate_invariants(board: dict[str, Any], project: str | None = None) -> N
                         4,
                         f"review node {reviewer['id']} cannot be {reviewer['status']} while producer delivery_check is {dc.get('verdict')}",
                     )
-                if project is not None:
-                    dc_ok, blocked_reason = _delivery_check_status(project, board, producer)
-                    if not dc_ok:
-                        raise BoardError(
-                            4,
-                            f"{blocked_reason}: review node {reviewer['id']} requires valid delivery_check pass",
-                        )
+                if (
+                    dc.get("task_id") != board.get("task_id")
+                    or dc.get("node_id") != producer.get("id")
+                    or dc.get("attempt") != producer.get("attempt")
+                    or not all((dc.get("checks") or {}).get(k) is True for k in DELIVERY_CHECK_KEYS)
+                ):
+                    raise BoardError(
+                        4,
+                        f"delivery_check_invalid: review node {reviewer['id']} requires valid delivery_check pass",
+                    )
             elif project is not None:
                 if not _legacy_exempt_valid(project, board, producer, reviewer):
                     raise BoardError(
@@ -1986,7 +2376,20 @@ def _validate_invariants(board: dict[str, Any], project: str | None = None) -> N
                 break
         if not passed:
             raise BoardError(4, f"producer {node['id']} is done without a passing review")
-        if project is not None:
+        dc = node.get("delivery_check")
+        if isinstance(dc, dict):
+            if (
+                dc.get("verdict") != "pass"
+                or dc.get("task_id") != board.get("task_id")
+                or dc.get("node_id") != node.get("id")
+                or dc.get("attempt") != node.get("attempt")
+                or not all((dc.get("checks") or {}).get(k) is True for k in DELIVERY_CHECK_KEYS)
+            ):
+                raise BoardError(
+                    4,
+                    f"delivery_check_invalid: producer {node['id']} is done with invalid delivery_check",
+                )
+        elif project is not None:
             dc_ok, blocked_reason = _delivery_check_status(project, board, node)
             if not dc_ok:
                 raise BoardError(
@@ -2360,7 +2763,7 @@ def _validate_review_call_and_derive(
     is_gpt = task_owner == "gpt" or role_policy.is_gpt_assignee(
         {"lane": str(call.get("lane") or ""), "model": str(call.get("model") or "")}
     )
-    if (task_owner is not None and task_owner != "gpt") or not is_gpt:
+    if task_owner != "gpt" or not is_gpt:
         raise BoardError(4, "review_call_unauthorized: call record is not owned by GPT")
     if call.get("role") != "review":
         raise BoardError(4, "review_call_invalid: call role must be 'review'")
@@ -2368,8 +2771,8 @@ def _validate_review_call_and_derive(
         raise BoardError(4, f"review_call_not_ok: call status is {call.get('status')}")
     if call.get("schema_valid") is not True:
         raise BoardError(4, "review_call_schema_invalid: canonical call record must have schema_valid=true")
-    if call.get("model_verified") is False:
-        raise BoardError(4, "review_call_unverified: call record model_verified is false")
+    if call.get("model_verified") is not True:
+        raise BoardError(4, "review_call_unverified: call record model_verified must be true")
 
     result_ref = call.get("result_path") or call.get("result_file") or call.get("output_file")
     envelope_ref = call.get("envelope_path") or call.get("envelope") or call.get("envelope_file")
@@ -2446,7 +2849,7 @@ def _validate_review_call_and_derive(
     if not isinstance(binding, dict):
         raise BoardError(4, "review_binding_invalid: runner binding must be a JSON object")
     binding_body = {k: v for k, v in binding.items() if k != "binding_sha256"}
-    computed_binding_sha = hashlib.sha256(_canonical_bytes(binding_body)).hexdigest().lower()
+    computed_binding_sha = hashlib.sha256(_compact_canonical_bytes(binding_body)).hexdigest().lower()
     if str(binding.get("binding_sha256") or "").lower() != computed_binding_sha:
         raise BoardError(4, "review_binding_sha256_mismatch: runner binding internal digest mismatch")
     if binding_sha.lower() != computed_binding_sha:
@@ -2456,8 +2859,18 @@ def _validate_review_call_and_derive(
         raise BoardError(4, "review_binding_mismatch: binding review_request_id mismatch")
     if binding.get("produce_request_id") != produce_req_id:
         raise BoardError(4, "review_binding_mismatch: binding produce_request_id mismatch")
-    if binding.get("work_package") and str(binding["work_package"]).strip() != str(producer.get("id") or ""):
+    if call.get("produce_request_id") != produce_req_id:
+        raise BoardError(4, "review_call_mismatch: call produce_request_id does not match envelope")
+    if str(binding.get("work_package") or "").strip() != str(producer.get("id") or ""):
         raise BoardError(4, "review_binding_mismatch: binding work_package mismatch")
+    if call.get("work_package") is not None and str(call["work_package"]).strip() != str(producer.get("id") or ""):
+        raise BoardError(4, "review_call_mismatch: call work_package mismatch")
+    if binding.get("attempt") is not None and binding.get("attempt") != producer.get("attempt"):
+        raise BoardError(4, "review_binding_mismatch: binding attempt mismatch")
+    if call.get("attempt") is not None and call.get("attempt") != producer.get("attempt"):
+        raise BoardError(4, "review_call_mismatch: call attempt mismatch")
+    if binding.get("schema_valid") is not None and binding.get("schema_valid") is not True:
+        raise BoardError(4, "review_binding_mismatch: binding schema_valid must be true")
     if str(binding.get("envelope_sha256") or "").lower() != actual_env_sha.lower():
         raise BoardError(4, "review_binding_mismatch: binding envelope_sha256 mismatch")
     if str(binding.get("result_sha256") or "").lower() != actual_result_sha.lower():
@@ -2465,10 +2878,21 @@ def _validate_review_call_and_derive(
     res_art_hash = str(result_data.get("artifact_hash") or "").lower()
     if not res_art_hash or str(binding.get("artifact_sha256") or "").lower() != res_art_hash:
         raise BoardError(4, "review_binding_mismatch: binding artifact_sha256 mismatch")
+    if call.get("artifact_sha256") is not None and str(call.get("artifact_sha256") or "").lower() != res_art_hash:
+        raise BoardError(4, "review_call_mismatch: call artifact_sha256 mismatch")
     if call.get("binding_nonce") and binding.get("nonce") != call.get("binding_nonce"):
         raise BoardError(4, "review_binding_mismatch: binding nonce mismatch")
-    if call.get("model") and binding.get("model") != call.get("model"):
+    call_model = call.get("model")
+    if not isinstance(call_model, str) or not call_model.strip() or binding.get("model") != call_model:
         raise BoardError(4, "review_binding_mismatch: binding model mismatch")
+    if call.get("thread_id") is not None and binding.get("thread_id") != call.get("thread_id"):
+        raise BoardError(4, "review_binding_mismatch: binding thread_id mismatch")
+    if call.get("rollout_path") is not None and binding.get("rollout_path") != call.get("rollout_path"):
+        raise BoardError(4, "review_binding_mismatch: binding rollout_path mismatch")
+    if binding.get("events_sha256") and call.get("events_path"):
+        ev_abs = _input_path(root, str(call["events_path"]))
+        if not os.path.isfile(ev_abs) or _sha256_file(ev_abs).lower() != str(binding["events_sha256"]).lower():
+            raise BoardError(4, "review_binding_mismatch: binding events_sha256 mismatch")
 
     # Verify produce_request_id against producer result and canonical production call record.
     prod_res = producer.get("result") if isinstance(producer.get("result"), dict) else {}
@@ -2513,6 +2937,11 @@ def _validate_review_call_and_derive(
     if isinstance(prod_call_hash, str) and prod_call_hash.strip():
         if prod_call_hash.strip().lower() != res_art_hash:
             raise BoardError(4, "review_produce_call_mismatch: production call artifact hash mismatch")
+    prod_call_attempt = (
+        prod_call.get("attempt") if prod_call.get("attempt") is not None else prod_call.get("board_attempt")
+    )
+    if prod_call_attempt is not None and prod_call_attempt != producer.get("attempt"):
+        raise BoardError(4, "review_produce_call_mismatch: production call attempt mismatch")
 
     # Require either a live passing delivery_check or a verified legacy exemption.
     dc_ok, blocked_reason = _delivery_check_status(root, board, producer)
@@ -2528,6 +2957,13 @@ def _validate_review_call_and_derive(
         env_ev_sha = str(env.get("evidence_sha256") or "").lower()
         if not env_ev_sha or env_ev_sha != str(dc["evidence_sha256"]).lower():
             raise BoardError(4, "review_evidence_hash_mismatch: envelope evidence_sha256 != delivery_check")
+        if env.get("evidence_id") and str(env["evidence_id"]).strip() != str(dc["evidence_id"]).strip():
+            raise BoardError(4, "review_evidence_id_mismatch: envelope evidence_id != delivery_check")
+        if binding.get("evidence_sha256") and str(binding["evidence_sha256"]).lower() != str(dc["evidence_sha256"]).lower():
+            raise BoardError(4, "review_binding_mismatch: binding evidence_sha256 != delivery_check")
+        if binding.get("artifact") and prod_res.get("artifact"):
+            if _input_path(root, str(binding["artifact"])) != _input_path(root, str(prod_res["artifact"])):
+                raise BoardError(4, "review_binding_mismatch: binding artifact != producer result artifact")
 
     closed_ids = _load_authorized_closed_ids(
         root,
@@ -2628,20 +3064,59 @@ def _is_recoverable_confirm_stale_chain(
     ):
         return False
     gate_path = _gate_confirm_path(root, task_id, node["id"], int(node["attempt"]))
-    if not os.path.isfile(gate_path):
+    journal_path = _gate_confirm_journal_path(root, task_id, node["id"], int(node["attempt"]))
+    if not os.path.isfile(gate_path) or not os.path.isfile(journal_path):
         return False
     try:
         gate = _read_json(gate_path, "delivery confirm gate")
+        journal = _read_json(journal_path, "delivery confirm journal")
+        bound_session, secret, _launch = _resolve_supervisor_authority(root, board, _now())
+        if not isinstance(gate, dict) or not isinstance(journal, dict):
+            return False
+        _verify_proof_signature(journal, secret)
     except BoardError:
         return False
-    if not isinstance(gate, dict):
-        return False
-    return (
-        gate.get("task_id") == task_id
+
+    current_digest = hashlib.sha256(_board_bytes(root, board)).hexdigest()
+    prior_digest = prior_tip.get("board_digest")
+    if not (
+        journal.get("op") == "delivery-check-confirm"
+        and journal.get("state") == "in_progress"
+        and journal.get("task_id") == task_id
+        and journal.get("node_id") == node["id"]
+        and journal.get("attempt") == node["attempt"]
+        and journal.get("request_id") == dc.get("request_id")
+        and journal.get("supervisor_session") == bound_session
+        and journal.get("pending_revision") == board["revision"] - 1
+        and journal.get("target_revision") == board["revision"]
+        and journal.get("prior_receipt_tip") == prior_digest
+        and journal.get("prior_board_digest") == prior_digest
+        and journal.get("intended_board_digest") == current_digest
+        and journal.get("confirm_token_sha256") == gate.get("confirm_token_sha256")
+        and gate.get("task_id") == task_id
         and gate.get("node_id") == node["id"]
         and gate.get("attempt") == node["attempt"]
         and gate.get("request_id") == dc.get("request_id")
         and gate.get("pending_revision") == board["revision"] - 1
+    ):
+        return False
+
+    try:
+        nonce_path = _nonce_file_path(root, journal.get("cleanup_nonce"))
+        if not os.path.isfile(nonce_path):
+            return False
+        nonce_rec = _read_json(nonce_path, "nonce record")
+    except BoardError:
+        return False
+    return (
+        isinstance(nonce_rec, dict)
+        and nonce_rec.get("state") == "in_progress"
+        and nonce_rec.get("op") == "delivery-check-confirm"
+        and nonce_rec.get("task_id") == task_id
+        and nonce_rec.get("node_id") == node["id"]
+        and nonce_rec.get("attempt") == node["attempt"]
+        and nonce_rec.get("request_id") == dc.get("request_id")
+        and nonce_rec.get("pending_revision") == board["revision"] - 1
     )
 
 
@@ -2942,11 +3417,26 @@ def _apply_op(
                     4, "delivery-check requires work/integrate node in status 'review' with result"
                 )
             existing_dc = node.get("delivery_check")
+            stale_invalidation_reason: str | None = None
             if existing_dc is not None:
-                if not isinstance(existing_dc, dict) or existing_dc.get("verdict") != "aborted":
+                if not isinstance(existing_dc, dict):
+                    raise BoardError(4, "delivery_check_conflict: existing delivery_check is invalid")
+                existing_verdict = existing_dc.get("verdict")
+                if existing_verdict == "aborted":
+                    pass
+                elif existing_verdict == "pass":
+                    dc_ok, stale_reason = _delivery_check_status(root, board, node)
+                    if not dc_ok:
+                        stale_invalidation_reason = stale_reason or "delivery_check_stale"
+                    else:
+                        raise BoardError(
+                            4,
+                            "delivery_check_conflict: existing delivery_check has verdict pass",
+                        )
+                else:
                     raise BoardError(
                         4,
-                        f"delivery_check_conflict: existing delivery_check has verdict {existing_dc.get('verdict') if isinstance(existing_dc, dict) else 'invalid'}",
+                        f"delivery_check_conflict: existing delivery_check has verdict {existing_verdict}",
                     )
 
             supervisor_session = options.get("supervisor_session")
@@ -3136,6 +3626,27 @@ def _apply_op(
             if existing_dc is not None:
                 node.setdefault("delivery_check_history", []).append(copy.deepcopy(existing_dc))
                 dc_record["supersedes_request_id"] = existing_dc["request_id"]
+                if stale_invalidation_reason:
+                    _append_gate_event(
+                        root,
+                        "delivery_check_invalidated",
+                        task_id=task,
+                        node_id=node["id"],
+                        attempt=node["attempt"],
+                        request_id=existing_dc["request_id"],
+                        superseded_by=request_id,
+                        reason=stale_invalidation_reason,
+                    )
+                    for rev_node in board.get("nodes", []):
+                        if (
+                            rev_node.get("kind") == "review"
+                            and rev_node.get("reviews") == node["id"]
+                            and rev_node.get("status") == "running"
+                        ):
+                            rev_node["status"] = "pending"
+                            if isinstance(rev_node.get("review"), dict):
+                                rev_node["review"]["attempt"] = None
+                            rev_node["updated_at"] = at
                 _append_gate_event(
                     root,
                     "delivery_check_recheck",
@@ -3257,20 +3768,83 @@ def _apply_op(
                 node=node,
             )
 
-            _assert_proof_not_expired(proof)
-            cleanup_nonce = proof.get("cleanup_nonce") if proof.get("cleanup_nonce") is not None else proof.get("nonce")
-            if not is_crash_recovery:
-                dc["verdict"] = "pass"
-                dc["confirmed_at"] = at
-                node["updated_at"] = at
-                _finish_mutation(
-                    board,
-                    op,
-                    f"node={node['id']} request_id={request_id} verdict=pass",
-                    at,
-                    project=root,
+            cleanup_nonce = (
+                proof.get("cleanup_nonce") if proof.get("cleanup_nonce") is not None else proof.get("nonce")
+            )
+            journal_path = _gate_confirm_journal_path(root, task, node["id"], node["attempt"])
+            if is_crash_recovery:
+                if not os.path.isfile(journal_path):
+                    raise BoardError(4, "delivery_confirm_journal_missing: confirmation journal not found")
+                journal = _read_json(journal_path, "delivery confirm journal")
+                if not isinstance(journal, dict):
+                    raise BoardError(4, "delivery_confirm_journal_invalid: journal must be an object")
+                _verify_proof_signature(journal, secret)
+                if (
+                    journal.get("op") != "delivery-check-confirm"
+                    or journal.get("state") != "in_progress"
+                    or journal.get("task_id") != task
+                    or journal.get("node_id") != node["id"]
+                    or journal.get("attempt") != node["attempt"]
+                    or journal.get("request_id") != request_id
+                    or journal.get("pending_revision") != pending_rev
+                    or journal.get("target_revision") != board["revision"]
+                    or journal.get("cleanup_nonce") != cleanup_nonce
+                ):
+                    raise BoardError(4, "delivery_confirm_journal_mismatch: journal binding mismatch")
+                data = _board_bytes(root, board)
+                if hashlib.sha256(data).hexdigest() != journal.get("intended_board_digest"):
+                    raise BoardError(
+                        4,
+                        "delivery_confirm_journal_mismatch: current board bytes do not match intended digest",
+                    )
+                if receipt_path is not None:
+                    prior_receipts = _read_receipts(receipt_path)
+                    if not prior_receipts or prior_receipts[-1].get("board_digest") != journal.get("prior_receipt_tip"):
+                        raise BoardError(
+                            4,
+                            "delivery_confirm_journal_mismatch: receipt tip does not match journal prior_receipt_tip",
+                        )
+                _assert_proof_not_expired(proof)
+                confirm_nonce_path, _recovered = _consume_nonce(
+                    root,
+                    cleanup_nonce,
+                    op="delivery-check-confirm",
+                    task_id=task,
+                    node_id=node["id"],
+                    request_id=request_id,
+                    at=at,
+                    attempt=node["attempt"],
+                    pending_revision=pending_rev,
+                    state="in_progress",
+                    allow_in_progress_recovery=True,
                 )
+                if receipt_path is not None and _chain_status(receipt_path, data) != "ok":
+                    _append_receipt(receipt_path, at, op, board["revision"], data)
+                _finalize_nonce(confirm_nonce_path)
+                _remove_gate_confirm(journal_path)
+                _remove_gate_confirm(gate_path)
+                return board
 
+            prev_board_bytes = _board_bytes(root, board)
+            prior_board_digest = hashlib.sha256(prev_board_bytes).hexdigest()
+            prior_receipts = _read_receipts(receipt_path) if receipt_path is not None else None
+            prior_receipt_tip = (
+                prior_receipts[-1].get("board_digest") if prior_receipts else None
+            )
+
+            dc["verdict"] = "pass"
+            dc["confirmed_at"] = at
+            node["updated_at"] = at
+            _finish_mutation(
+                board,
+                op,
+                f"node={node['id']} request_id={request_id} verdict=pass",
+                at,
+                project=root,
+            )
+            intended_board_digest = hashlib.sha256(_canonical_bytes(board)).hexdigest()
+
+            _assert_proof_not_expired(proof)
             confirm_nonce_path, _recovered = _consume_nonce(
                 root,
                 cleanup_nonce,
@@ -3284,16 +3858,29 @@ def _apply_op(
                 state="in_progress",
                 allow_in_progress_recovery=True,
             )
+            journal_record = _sign_record(
+                {
+                    "schema": 1,
+                    "op": "delivery-check-confirm",
+                    "state": "in_progress",
+                    "task_id": task,
+                    "node_id": node["id"],
+                    "attempt": node["attempt"],
+                    "request_id": request_id,
+                    "supervisor_session": bound_session,
+                    "pending_revision": pending_rev,
+                    "target_revision": board["revision"],
+                    "prior_board_digest": prior_board_digest,
+                    "intended_board_digest": intended_board_digest,
+                    "prior_receipt_tip": prior_receipt_tip,
+                    "cleanup_nonce": cleanup_nonce,
+                    "confirm_token_sha256": gate.get("confirm_token_sha256"),
+                    "authorized_at": at,
+                },
+                secret,
+            )
+            _write_gate_confirm(journal_path, journal_record)
 
-            if is_crash_recovery:
-                data = _board_bytes(root, board)
-                if receipt_path is not None and _chain_status(receipt_path, data) != "ok":
-                    _append_receipt(receipt_path, at, op, board["revision"], data)
-                _finalize_nonce(confirm_nonce_path)
-                _remove_gate_confirm(gate_path)
-                return board
-
-            prev_board_bytes = _board_bytes(root, load_board(root, task))
             wrote_board = False
             try:
                 data = write_board(root, board)
@@ -3311,9 +3898,14 @@ def _apply_op(
                         os.replace(tmp, board_path)
                     except OSError:
                         pass
+                try:
+                    _remove_gate_confirm(journal_path)
+                except BoardError:
+                    pass
                 _rollback_nonce(confirm_nonce_path)
                 raise
             _finalize_nonce(confirm_nonce_path)
+            _remove_gate_confirm(journal_path)
             _remove_gate_confirm(gate_path)
             return board
 
@@ -3322,9 +3914,25 @@ def _apply_op(
             if node.get("kind") not in {"work", "integrate"}:
                 raise BoardError(4, "delivery-check-abort requires a work/integrate node")
             dc = node.get("delivery_check")
-            if not isinstance(dc, dict) or dc.get("verdict") != "pending_confirm":
+            if not isinstance(dc, dict):
                 raise BoardError(
-                    4, "delivery_check_not_pending: only pending_confirm delivery_check can be aborted"
+                    4, "delivery_check_not_pending: node does not have a delivery_check record"
+                )
+            is_stale_recovery = False
+            stale_reason: str | None = None
+            if dc.get("verdict") == "pending_confirm":
+                pass
+            elif dc.get("verdict") == "pass":
+                dc_ok, stale_reason = _delivery_check_status(root, board, node)
+                if dc_ok:
+                    raise BoardError(
+                        4,
+                        "delivery_check_not_pending: only pending_confirm or stale delivery_check can be aborted",
+                    )
+                is_stale_recovery = True
+            else:
+                raise BoardError(
+                    4, "delivery_check_not_pending: only pending_confirm or stale delivery_check can be aborted"
                 )
             supervisor_session = options.get("supervisor_session")
             if not isinstance(supervisor_session, str) or not supervisor_session.strip():
@@ -3335,8 +3943,8 @@ def _apply_op(
                 raise BoardError(4, "supervisor_session_mismatch: session is not the bound supervisor")
             request_id_cli = options.get("request_id")
             if not isinstance(request_id_cli, str) or request_id_cli.strip() != dc.get("request_id"):
-                raise BoardError(4, "abort_request_id_mismatch: --request-id does not match pending_confirm")
-            reason = options.get("reason") or "aborted"
+                raise BoardError(4, "abort_request_id_mismatch: --request-id does not match delivery_check")
+            reason = options.get("reason") or stale_reason or "aborted"
             if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 120:
                 raise BoardError(4, "--reason must be a non-empty string <= 120 chars")
 
@@ -3371,11 +3979,45 @@ def _apply_op(
             )
 
             gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
-            _remove_gate_confirm(gate_path)
+            journal_path = _gate_confirm_journal_path(root, task, node["id"], node["attempt"])
+            if not is_stale_recovery:
+                _remove_gate_confirm(gate_path)
+            elif os.path.exists(gate_path):
+                _remove_gate_confirm(gate_path)
+            if os.path.exists(journal_path):
+                _remove_gate_confirm(journal_path)
+
+            dc.pop("confirmed_at", None)
             dc["verdict"] = "aborted"
             dc["aborted_at"] = at
             dc["abort_reason"] = reason.strip()
             node["updated_at"] = at
+
+            if is_stale_recovery:
+                for rev_node in board.get("nodes", []):
+                    if (
+                        rev_node.get("kind") == "review"
+                        and rev_node.get("reviews") == node["id"]
+                        and rev_node.get("status") == "running"
+                    ):
+                        rev_node["status"] = "pending"
+                        if isinstance(rev_node.get("review"), dict):
+                            rev_node["review"]["attempt"] = None
+                        rev_node["updated_at"] = at
+                if options.get("rework"):
+                    node["status"] = "rework"
+                    node["result"] = None
+                _append_gate_event(
+                    root,
+                    "delivery_check_invalidated",
+                    task_id=task,
+                    node_id=node["id"],
+                    attempt=node["attempt"],
+                    request_id=dc["request_id"],
+                    reason=dc["abort_reason"],
+                    rework=bool(options.get("rework")),
+                )
+
             _append_gate_event(
                 root,
                 "delivery_check_aborted",
@@ -3582,6 +4224,7 @@ def _parser() -> argparse.ArgumentParser:
     dca.add_argument("--supervisor-session", required=True)
     dca.add_argument("--request-id", required=True)
     dca.add_argument("--reason", default="aborted")
+    dca.add_argument("--rework", action="store_true")
     dca_proof = dca.add_mutually_exclusive_group(required=True)
     dca_proof.add_argument("--supervisor-proof-stdin", action="store_true")
     dca_proof.add_argument("--supervisor-proof-pipe", default=None)
