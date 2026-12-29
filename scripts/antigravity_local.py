@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 MODEL_IDS = (
@@ -55,6 +55,19 @@ _SW_HIDE = 0
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _TH32CS_SNAPPROCESS = 0x00000002
 _GW_OWNER = 4
+_LOG_SKEW_SEC = 5.0
+_LOG_DEFAULT_TTL_SEC = 300.0
+_ISO_LOG_TS_RE = re.compile(
+    r"^\s*\[?(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"[T ](?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|[+-]\d{2}:?\d{2})?\]?(?=\s|$|\]|\|)"
+)
+_GLOG_LOG_TS_RE = re.compile(
+    r"^\s*(?:ERROR:\s*logging before google\.Init:\s*)?"
+    r"[IWEF](?P<month>\d{2})(?P<day>\d{2})\s+"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\.(?P<frac>\d+))?(?=\s|$)"
+)
 
 
 class AntigravityError(RuntimeError):
@@ -810,10 +823,86 @@ def _clean_launch_env(base_env=None):
     return env
 
 
+def _parse_log_tz(tz_str):
+    if not tz_str:
+        return None
+    if tz_str == "Z":
+        return timezone.utc
+    sign = 1 if tz_str[0] == "+" else -1
+    digits = tz_str[1:].replace(":", "")
+    return timezone(timedelta(hours=sign * int(digits[:2]), minutes=sign * int(digits[2:4])))
+
+
+def _parse_log_line_timestamp(line, ref_dt):
+    """Parse Electron/ISO or glog line timestamp into a Unix epoch float, or None."""
+    m = _ISO_LOG_TS_RE.match(line)
+    if m:
+        frac = m.group("frac") or ""
+        microsecond = int((frac + "000000")[:6])
+        try:
+            dt = datetime(
+                int(m.group("year")),
+                int(m.group("month")),
+                int(m.group("day")),
+                int(m.group("hour")),
+                int(m.group("minute")),
+                int(m.group("second")),
+                microsecond,
+                tzinfo=_parse_log_tz(m.group("tz")),
+            )
+            return dt.timestamp()
+        except ValueError:
+            return None
+    m = _GLOG_LOG_TS_RE.match(line)
+    if m:
+        month = int(m.group("month"))
+        day = int(m.group("day"))
+        hour = int(m.group("hour"))
+        minute = int(m.group("minute"))
+        second = int(m.group("second"))
+        frac = m.group("frac") or ""
+        microsecond = int((frac + "000000")[:6])
+        ref_ts = ref_dt.timestamp()
+        for year in (ref_dt.year, ref_dt.year - 1):
+            try:
+                dt = datetime(year, month, day, hour, minute, second, microsecond)
+            except ValueError:
+                continue
+            ts = dt.timestamp()
+            if year == ref_dt.year and ts > ref_ts + 86400:
+                continue
+            return ts
+    return None
+
+
+def _extract_fresh_log_text(path, since=0.0, skew_sec=_LOG_SKEW_SEC, default_ttl_sec=_LOG_DEFAULT_TTL_SEC):
+    """Return only log lines at or after the boundary (with bounded skew/TTL)."""
+    try:
+        mtime = float(path.stat().st_mtime)
+        boundary = float(since or 0.0)
+        effective_boundary = boundary if boundary > 0 else max(0.0, time.time() - default_ttl_sec)
+        if mtime + skew_sec < effective_boundary:
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    ref_dt = datetime.fromtimestamp(max(mtime, time.time()))
+    current_ts = None
+    fresh_lines = []
+    for line in text.splitlines():
+        parsed_ts = _parse_log_line_timestamp(line, ref_dt)
+        if parsed_ts is not None:
+            current_ts = parsed_ts
+        record_ts = current_ts if current_ts is not None else mtime
+        if record_ts + skew_sec >= effective_boundary:
+            fresh_lines.append(line)
+    return "\n".join(fresh_lines)
+
+
 def _recent_auth_failure(runtime_or_root, since=0.0):
     """Detect fresh OAuth/authentication failure markers in Antigravity logs."""
     if isinstance(runtime_or_root, dict):
-        created = float(runtime_or_root.get("process_created") or since or 0.0)
+        created = max(float(runtime_or_root.get("process_created") or 0.0), float(since or 0.0))
         candidates = _antigravity_log_candidates(runtime_or_root)
     else:
         created = float(since or 0.0)
@@ -830,13 +919,8 @@ def _recent_auth_failure(runtime_or_root, since=0.0):
         "token expired",
     )
     for path in candidates:
-        try:
-            if created and path.stat().st_mtime + 5 < created:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace").lower()
-        except OSError:
-            continue
-        if any(marker in text for marker in auth_markers):
+        fresh_text = _extract_fresh_log_text(path, since=created).lower()
+        if fresh_text and any(marker in fresh_text for marker in auth_markers):
             return str(path)
     return None
 
@@ -1159,18 +1243,20 @@ def _antigravity_log_candidates(runtime):
     return unique
 
 
-def _recent_location_refusal(runtime):
-    created = float(runtime.get("process_created") or 0)
-    for path in _antigravity_log_candidates(runtime):
-        try:
-            if path.stat().st_mtime + 5 < created:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+def _recent_location_refusal(runtime, since=0.0):
+    if isinstance(runtime, dict):
+        created = max(float(runtime.get("process_created") or 0.0), float(since or 0.0))
+        candidates = _antigravity_log_candidates(runtime)
+    else:
+        created = float(since or 0.0)
+        candidates = _antigravity_log_candidates({"app_root": str(runtime)})
+    for path in candidates:
+        fresh_text = _extract_fresh_log_text(path, since=created)
+        if not fresh_text:
             continue
-        if ("Detected location: CN" in text
-                or "User location is not supported for the API use" in text
-                or "location is not eligible for this service" in text and "CN" in text):
+        if ("Detected location: CN" in fresh_text
+                or "User location is not supported for the API use" in fresh_text
+                or "location is not eligible for this service" in fresh_text and "CN" in fresh_text):
             return str(path)
     return None
 
