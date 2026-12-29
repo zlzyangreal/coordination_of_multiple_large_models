@@ -215,74 +215,113 @@ def _resolve_gemini_model(slug=None, effort=None):
     return model_id, model_effort, None
 
 
-def _gemini_quota_active(quota_entry, now):
-    """Return True if a state['quota']['gemini'] entry is active (not expired) and exhausted."""
+def _gemini_quota_active(quota_entry, now, latest_ok_ts=None):
+    """Return True if a state['quota']['gemini'] entry is verifiably fresh/unexpired and exhausted."""
     if not isinstance(quota_entry, dict):
         return False
     quota_data = quota_entry.get("data") if "data" in quota_entry else quota_entry
     if not isinstance(quota_data, dict):
         return False
-    for key in ("until", "reset_at", "resetAt", "expires_at", "expiresAt"):
-        ts = cfg_mod.parse_ts(quota_data.get(key) or quota_entry.get(key))
-        if ts is not None:
-            if ts <= now:
-                return False
-            break
-    else:
-        at_ts = cfg_mod.parse_ts(quota_entry.get("at") or quota_data.get("at"))
-        if at_ts is not None:
-            ttl = quota_entry.get("ttlSeconds") or quota_data.get("ttlSeconds") or _GEMINI_QUOTA_TTL_SECONDS
-            try:
-                ttl_s = float(ttl)
-            except (TypeError, ValueError):
-                ttl_s = _GEMINI_QUOTA_TTL_SECONDS
-            if (now - at_ts).total_seconds() >= max(0.0, ttl_s):
-                return False
     remaining = quota_data.get("remaining")
-    return bool(
+    is_exhausted = bool(
         quota_data.get("exhausted") is True
         or quota_data.get("tier") in ("exhausted", "blocked")
         or (isinstance(remaining, (int, float)) and remaining <= 0)
     )
+    if not is_exhausted:
+        return False
+
+    expiry_ts = None
+    for key in ("until", "reset_at", "resetAt", "expires_at", "expiresAt"):
+        ts = cfg_mod.parse_ts(quota_data.get(key) or quota_entry.get(key))
+        if ts is not None:
+            expiry_ts = ts
+            break
+
+    at_ts = None
+    for key in ("at", "ts", "timestamp", "collected_at", "updated_at"):
+        ts = cfg_mod.parse_ts(quota_entry.get(key) or quota_data.get(key))
+        if ts is not None:
+            at_ts = ts
+            break
+
+    # Reject legacy/incomplete records without an expiry or collection timestamp;
+    # they must never act as a permanent block.
+    if expiry_ts is None and at_ts is None:
+        return False
+    if expiry_ts is not None and expiry_ts <= now:
+        return False
+    if at_ts is not None:
+        ttl = (
+            quota_entry.get("ttlSeconds")
+            or quota_data.get("ttlSeconds")
+            or quota_entry.get("ttl_seconds")
+            or quota_data.get("ttl_seconds")
+            or _GEMINI_QUOTA_TTL_SECONDS
+        )
+        try:
+            ttl_s = float(ttl)
+        except (TypeError, ValueError):
+            ttl_s = _GEMINI_QUOTA_TTL_SECONDS
+        if ttl_s <= 0 or (now - at_ts).total_seconds() >= ttl_s:
+            return False
+        if latest_ok_ts is not None and latest_ok_ts > at_ts:
+            return False
+    return True
 
 
-def _classify_gemini_failure(status, error_text):
+def _classify_gemini_failure(status, error_text, kind=None, scope=None, has_call_record=True):
     """Classify a Gemini runner failure into (scope, kind, cooldown_seconds) or None if non-availability."""
     status_l = _text(status).lower()
     err_l = _text(error_text).lower()
+    kind_l = _text(kind).lower()
+    scope_l = _text(scope).lower()
     if status_l in ("schema-invalid", "model-mismatch", "incomplete"):
         return None
+    combined = f"{kind_l} {err_l}".strip()
     for marker in ("plan gate", "workspace is dirty", "authority", "policy_denied",
                    "--work-package", "--produce-artifact", "effort_model_mismatch"):
-        if marker in err_l:
+        if marker in combined:
             return None
     for marker in ("insufficient_quota", "quota_exhausted", "quota", "exhausted", "limit reached", "billing"):
-        if marker in err_l:
+        if marker in combined:
             return ("lane", "quota_exhausted", 900)
-    for marker, kind, secs in (
+    for marker, mapped_kind, secs in (
         ("location_cn", "location_cn", 300),
         ("egress_unverified", "egress_unverified", 300),
         ("not_running", "not_running", 300),
         ("instance_invalid", "instance_invalid", 300),
+        ("location_or_permission", "location_or_permission", 3600),
+        ("protocol_mismatch", "protocol_mismatch", 300),
+        ("transport", "transport", 300),
+        ("handshake", "handshake", 300),
+        ("discover_runtime", "not_running", 300),
+        ("startup_check", "startup_failed", 300),
         ("auth_required", "auth", 3600),
         ("unauthorized", "auth", 3600),
         ("permission", "permission", 3600),
+        ("forbidden", "permission", 3600),
     ):
-        if marker in err_l:
-            return ("lane", kind, secs)
+        if marker in combined:
+            return ("lane", mapped_kind, secs)
     for marker in ("429", "rate_limit", "rate limit", "too many requests", "resource_exhausted", "resource exhausted"):
-        if marker in err_l:
+        if marker in combined:
             return ("model", "rate_limit", 900)
-    if status_l == "timeout" or "timeout" in err_l or "timed out" in err_l:
+    if status_l == "timeout" or "timeout" in combined or "timed out" in combined:
         return ("model", "timeout", 60)
-    return ("model", "runner_failure", 120)
+    if scope_l in ("lane", "provider"):
+        return ("lane", kind_l or "runner_failure", 120)
+    if scope_l == "model":
+        return ("model", kind_l or "runner_failure", 120)
+    if not has_call_record and not combined:
+        return ("lane", "runner_preflight_failure", 120)
+    return ("model", kind_l or "runner_failure", 120)
 
 
-def _gemini_runner_block_reason(project, resolved_model, now=None):
-    """Inspect runner call records and model_calls.jsonl for active Gemini failures/cooldowns."""
+def _gemini_runner_events(project):
+    """Collect sorted Gemini runner events from _work/calls/*.json and model_calls.jsonl."""
     if not project:
-        return None
-    now = now or cfg_mod.now_utc()
+        return []
     events = []
     seen_requests = set()
 
@@ -322,9 +361,13 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
                 events.append((ts, 1, {
                     "status": rec.get("status"),
                     "model": rec_model,
-                    "error": rec.get("error") or "",
-                    "until": rec.get("until") or rec.get("reset_at") or rec.get("resetAt"),
+                    "error": rec.get("error") or rec.get("message") or "",
+                    "kind": rec.get("kind") or rec.get("error_code") or rec.get("errorCode") or rec.get("code"),
+                    "scope": rec.get("scope"),
+                    "until": (rec.get("until") or rec.get("reset_at") or rec.get("resetAt")
+                              or rec.get("expires_at") or rec.get("expiresAt")),
                     "cooldown": rec.get("cooldown_seconds") or rec.get("cooldownSeconds") or rec.get("retry_after"),
+                    "has_call_record": True,
                 }))
         except OSError:
             pass
@@ -350,7 +393,7 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
                 req_id = _text(row.get("requestId"))
                 if req_id and req_id in seen_requests:
                     continue
-                ts = cfg_mod.parse_ts(row.get("ts"))
+                ts = cfg_mod.parse_ts(row.get("ts") or row.get("finished_at") or row.get("started_at"))
                 if ts is None:
                     continue
                 rec_model = _text(row.get("resolvedModel"))
@@ -359,16 +402,27 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
                 events.append((ts, 0, {
                     "status": row.get("status"),
                     "model": rec_model,
-                    "error": row.get("message") or row.get("error") or "",
-                    "until": row.get("until") or row.get("reset_at"),
-                    "cooldown": row.get("cooldownSeconds") or row.get("cooldown_seconds"),
+                    "error": row.get("message") or row.get("error") or row.get("reason") or "",
+                    "kind": row.get("kind") or row.get("error_code") or row.get("errorCode") or row.get("code"),
+                    "scope": row.get("scope"),
+                    "until": (row.get("until") or row.get("reset_at") or row.get("resetAt")
+                              or row.get("expires_at") or row.get("expiresAt")),
+                    "cooldown": row.get("cooldownSeconds") or row.get("cooldown_seconds") or row.get("retry_after"),
+                    "has_call_record": False,
                 }))
         except OSError:
             pass
 
+    events.sort(key=lambda item: (item[0], item[1]))
+    return events
+
+
+def _gemini_runner_block_reason(project, resolved_model, now=None, state=None):
+    """Inspect runner call records and model_calls.jsonl for active Gemini failures/cooldowns."""
+    events = _gemini_runner_events(project)
     if not events:
         return None
-    events.sort(key=lambda item: (item[0], item[1]))
+    now = now or cfg_mod.now_utc()
 
     lane_block = None
     model_blocks = {}
@@ -382,7 +436,13 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
             continue
         if st not in ("failed", "timeout"):
             continue
-        classified = _classify_gemini_failure(st, info.get("error"))
+        classified = _classify_gemini_failure(
+            st,
+            info.get("error"),
+            kind=info.get("kind"),
+            scope=info.get("scope"),
+            has_call_record=bool(info.get("has_call_record")),
+        )
         if not classified:
             continue
         scope, kind, default_cd = classified
@@ -396,14 +456,21 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
             until_ts = ts + timedelta(seconds=cd_s)
         detail = _text(info.get("error"))
         if scope == "lane" or not mod:
-            lane_block = (until_ts, kind, detail)
+            lane_block = (ts, until_ts, kind, detail)
         else:
             model_blocks[mod] = (until_ts, kind, detail)
 
-    if lane_block and lane_block[0] > now:
-        left = max(1, int((lane_block[0] - now).total_seconds()))
-        suffix = f": {lane_block[2]}" if lane_block[2] else ""
-        return f"cooling down for {cfg_mod.seconds_to_text(left)} after {lane_block[1]}{suffix}"
+    if lane_block and lane_block[1] > now:
+        # A newer successful provider-level probe or provider mark_ok clears lane_block.
+        health = cfg_mod.provider_health(state, "gemini") if isinstance(state, dict) else {}
+        last_probe = health.get("lastProbe") if isinstance(health.get("lastProbe"), dict) else None
+        probe_ok_ts = cfg_mod.parse_ts(last_probe.get("at")) if (last_probe and last_probe.get("ok") is True) else None
+        provider_ok_ts = cfg_mod.parse_ts(health.get("lastOkAt")) if health.get("status") == "ok" else None
+        cleared_ts = max([t for t in (probe_ok_ts, provider_ok_ts) if t is not None], default=None)
+        if cleared_ts is None or cleared_ts <= lane_block[0]:
+            left = max(1, int((lane_block[1] - now).total_seconds()))
+            suffix = f": {lane_block[3]}" if lane_block[3] else ""
+            return f"cooling down for {cfg_mod.seconds_to_text(left)} after {lane_block[2]}{suffix}"
     if resolved_model and resolved_model in model_blocks:
         until_ts, kind, detail = model_blocks[resolved_model]
         if until_ts > now:
@@ -411,6 +478,25 @@ def _gemini_runner_block_reason(project, resolved_model, now=None):
             suffix = f": {detail}" if detail else ""
             return f"model cooling down for {cfg_mod.seconds_to_text(left)} after {kind}{suffix}"
     return None
+
+
+def _gemini_latest_ok_ts(state, project):
+    """Return the newest timestamp of a successful Gemini call/probe, if any."""
+    candidates = []
+    health = cfg_mod.provider_health(state, "gemini") if isinstance(state, dict) else {}
+    if health.get("status") == "ok":
+        ts = cfg_mod.parse_ts(health.get("lastOkAt"))
+        if ts is not None:
+            candidates.append(ts)
+    last_probe = health.get("lastProbe")
+    if isinstance(last_probe, dict) and last_probe.get("ok") is True:
+        ts = cfg_mod.parse_ts(last_probe.get("at"))
+        if ts is not None:
+            candidates.append(ts)
+    for ts, _prio, info in _gemini_runner_events(project):
+        if _text(info.get("status")).lower() == "ok":
+            candidates.append(ts)
+    return max(candidates) if candidates else None
 
 
 def _gemini_block_reason(lane_cfg, state, slug=None, effort=None, project="."):
@@ -431,11 +517,40 @@ def _gemini_block_reason(lane_cfg, state, slug=None, effort=None, project="."):
         )
     health = cfg_mod.provider_health(state, "gemini")
     if health.get("status") == "error":
-        kind = health.get("kind") or "error"
-        reason = health.get("reason") or "gemini lane is in error state"
-        return f"{kind}: {reason}"
+        err_until = cfg_mod.parse_ts(health.get("until"))
+        if err_until is None or err_until > now:
+            kind = health.get("kind") or "error"
+            reason = health.get("reason") or "gemini lane is in error state"
+            return f"{kind}: {reason}"
+    last_probe = health.get("lastProbe")
+    if isinstance(last_probe, dict) and last_probe.get("ok") is False:
+        probe_at = cfg_mod.parse_ts(last_probe.get("at"))
+        last_ok = cfg_mod.parse_ts(health.get("lastOkAt"))
+        if probe_at is not None and (last_ok is None or probe_at > last_ok):
+            probe_msg = _text(last_probe.get("message"))
+            classified = _classify_gemini_failure(
+                "failed",
+                probe_msg,
+                kind=last_probe.get("kind") or last_probe.get("code"),
+                scope=last_probe.get("scope"),
+                has_call_record=False,
+            )
+            if classified:
+                scope, kind, default_cd = classified
+                until_ts = cfg_mod.parse_ts(last_probe.get("until"))
+                if until_ts is None:
+                    cd_raw = last_probe.get("cooldownSeconds") or last_probe.get("cooldown_seconds")
+                    try:
+                        cd_s = max(0, int(cd_raw)) if cd_raw is not None else default_cd
+                    except (TypeError, ValueError):
+                        cd_s = default_cd
+                    until_ts = probe_at + timedelta(seconds=cd_s)
+                if (scope == "lane" or not resolved_model) and until_ts > now:
+                    left = max(1, int((until_ts - now).total_seconds()))
+                    suffix = f": {probe_msg}" if probe_msg else ""
+                    return f"cooling down for {cfg_mod.seconds_to_text(left)} after {kind}{suffix}"
     quota_entry = (state.get("quota") or {}).get("gemini")
-    if _gemini_quota_active(quota_entry, now):
+    if _gemini_quota_active(quota_entry, now, latest_ok_ts=_gemini_latest_ok_ts(state, project)):
         return "gemini quota exhausted"
     if resolved_model:
         model_cooling = cfg_mod.cooling(state, "gemini", resolved_model, now=now)
@@ -445,7 +560,7 @@ def _gemini_block_reason(lane_cfg, state, slug=None, effort=None, project="."):
                 f"model cooling down for {cfg_mod.seconds_to_text(model_cooling)} "
                 f"after {model_health.get('kind') or 'a failure'}"
             )
-    runner_block = _gemini_runner_block_reason(project, resolved_model, now=now)
+    runner_block = _gemini_runner_block_reason(project, resolved_model, now=now, state=state)
     if runner_block:
         return runner_block
     return None
