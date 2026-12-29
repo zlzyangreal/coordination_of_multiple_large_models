@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -21,9 +22,9 @@ if _SCRIPTS_DIR not in sys.path:
 
 import agent_sessions  # noqa: E402
 import antigravity_local as ag  # noqa: E402
+import authority  # noqa: E402
 import gate_common  # noqa: E402
 import orchestration  # noqa: E402
-import review_budget  # noqa: E402
 import run_gemini  # noqa: E402
 import run_gpt  # noqa: E402
 
@@ -36,6 +37,11 @@ VALID_TERMINATION_PROOFS = frozenset(
 TERMINAL_RECOVER_STATUSES = frozenset({"completed", "blocked"})
 DEFAULT_ROLLOUT_SEARCH_TIMEOUT = 2.0
 DEFAULT_LOCK_TIMEOUT = 5.0
+STALE_EMPTY_LOCK_GRACE_SECONDS = 1.0
+_GPT_SUCCESS_TERMINAL_KINDS = frozenset({"turn.completed", "turn_completed", "task_complete"})
+_GPT_FAILURE_TERMINAL_KINDS = frozenset(
+    {"turn.failed", "turn.aborted", "turn_failed", "turn_aborted", "error"}
+)
 
 
 class RecoveryError(Exception):
@@ -98,20 +104,74 @@ def recover_state_path(project: str | os.PathLike[str], task_id: str) -> Path:
     return dispatch_root(project) / str(task_id) / "recover_state.json"
 
 
+def _try_reclaim_stale_lock(
+    lpath: Path,
+    is_pid_alive_fn: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Reclaim recover.lock if its owning PID is dead or the lock is stale/corrupt."""
+    try:
+        raw = lpath.read_text(encoding="utf-8")
+        stat = lpath.stat()
+    except OSError:
+        return False
+
+    reclaimable = False
+    if not raw.strip():
+        if (time.time() - stat.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS:
+            reclaimable = True
+    else:
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            if (time.time() - stat.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS:
+                reclaimable = True
+        else:
+            if isinstance(info, dict):
+                pid = info.get("pid")
+                alive_fn = is_pid_alive_fn or run_gpt.is_pid_alive
+                if isinstance(pid, int) and pid > 0 and not alive_fn(pid):
+                    reclaimable = True
+            elif (time.time() - stat.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS:
+                reclaimable = True
+
+    if not reclaimable:
+        return False
+
+    # Only unlink if content did not change under us.
+    try:
+        if lpath.read_text(encoding="utf-8") != raw:
+            return False
+        lpath.unlink()
+        return True
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
-def acquire_recover_lock(project: str | os.PathLike[str], timeout: float = DEFAULT_LOCK_TIMEOUT):
-    """Acquire cross-process workflow recovery lock; fail-closed if already held."""
+def acquire_recover_lock(
+    project: str | os.PathLike[str],
+    timeout: float = DEFAULT_LOCK_TIMEOUT,
+    *,
+    is_pid_alive_fn: Callable[[Any], bool] | None = None,
+):
+    """Acquire crash-safe, reclaimable workflow recovery lock; fail-closed if held by live process."""
     lpath = recover_lock_path(project)
     lpath.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, float(timeout))
+    token = uuid.uuid4().hex
+    payload = json.dumps({"pid": os.getpid(), "at": _now_iso(), "token": token}, ensure_ascii=False)
     fd: int | None = None
     while True:
         try:
             fd = os.open(str(lpath), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            payload = json.dumps({"pid": os.getpid(), "at": _now_iso()}, ensure_ascii=False)
             os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
             break
         except FileExistsError:
+            if _try_reclaim_stale_lock(lpath, is_pid_alive_fn=is_pid_alive_fn):
+                continue
             if time.monotonic() >= deadline:
                 raise RecoveryLockError(
                     "already_in_progress",
@@ -128,9 +188,82 @@ def acquire_recover_lock(project: str | os.PathLike[str], timeout: float = DEFAU
             except OSError:
                 pass
         try:
-            lpath.unlink()
+            if lpath.is_file():
+                current = lpath.read_text(encoding="utf-8")
+                if token in current:
+                    lpath.unlink()
         except OSError:
             pass
+
+
+def _scan_gemini_transcripts_by_nonce(
+    runtime: dict[str, Any] | None,
+    nonce: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Scan local Gemini transcripts to detect ambiguity and verify nonce/request binding."""
+    if not isinstance(runtime, dict) or not runtime.get("transcript_root"):
+        return {"checked": False}
+    troot = Path(runtime["transcript_root"])
+    if not troot.is_dir():
+        return {"checked": True, "matches": []}
+
+    matches: list[dict[str, Any]] = []
+    for path in sorted(troot.glob("*/.system_generated/logs/transcript_full.jsonl")):
+        cid = path.parent.parent.parent.name
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if nonce.encode("utf-8") not in raw:
+            continue
+        nonce_in_input = False
+        req_matched = not bool(request_id)
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if obj.get("type") == "USER_INPUT":
+                content = str(obj.get("content") or "")
+                if nonce in content:
+                    nonce_in_input = True
+                    if request_id and request_id in content:
+                        req_matched = True
+        if nonce_in_input:
+            matches.append({
+                "conversation_id": cid,
+                "transcript_path": str(path),
+                "request_matched": req_matched,
+            })
+    return {"checked": True, "matches": matches}
+
+
+def _verify_gemini_transcript_binding(
+    info: dict[str, Any],
+    nonce: str | None,
+    request_id: str | None,
+) -> tuple[bool, str | None]:
+    """Verify that inspected Gemini conversation matches expected nonce/request_id when available."""
+    if info.get("ok") is False or info.get("error"):
+        return False, str(info.get("error") or "inspect_conversation_failed")
+    if info.get("nonce_matched") is False:
+        return False, "gemini_nonce_mismatch"
+    if request_id and info.get("request_id") and str(info.get("request_id")) != str(request_id):
+        return False, "gemini_request_id_mismatch"
+    tpath = info.get("transcript_path")
+    if tpath and os.path.isfile(str(tpath)) and (nonce or request_id):
+        try:
+            raw = Path(str(tpath)).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True, None
+        if nonce and nonce not in raw:
+            return False, "gemini_transcript_nonce_missing"
+        if request_id and request_id not in raw:
+            return False, "gemini_transcript_request_missing"
+    return True, None
 
 
 def _reconcile_gemini_intent(
@@ -145,6 +278,7 @@ def _reconcile_gemini_intent(
     phase = existing.get("phase")
     cid = existing.get("remote_session_id")
     nonce = existing.get("binding_nonce")
+    req_id = existing.get("request_id")
     submitted = bool(existing.get("submitted_attempt"))
 
     if phase == "recorded":
@@ -158,7 +292,8 @@ def _reconcile_gemini_intent(
             "intent_updated": False,
         }
 
-    if phase in ("claimed", "failed", "interrupted") and not cid and not submitted:
+    # Positively established pre-submit state ONLY: phase == "claimed" with no remote handle and not submitted.
+    if phase == "claimed" and not cid and not submitted:
         return {
             "classification": "never_sent",
             "termination_proof": "never_sent",
@@ -170,15 +305,16 @@ def _reconcile_gemini_intent(
         }
 
     intent_updated = False
-    if (phase == "submitting" or submitted) and not cid:
-        if not nonce:
+    discovered_from_lookup = False
+    if not cid and (phase in ("submitting", "failed", "interrupted", "dispatched") or submitted):
+        if not nonce or not req_id:
             return {
                 "classification": "blocked",
                 "termination_proof": None,
                 "recovered_session_id": None,
                 "recovered_rollout_path": None,
                 "code": "ambiguous_submission",
-                "reason": "submitting intent lacks remote_session_id and binding_nonce",
+                "reason": "intent lacks remote_session_id and binding_nonce/request_id for reconciliation",
                 "intent_updated": False,
             }
         lookup = find_by_nonce_fn or ag.find_conversation_by_nonce
@@ -192,6 +328,29 @@ def _reconcile_gemini_intent(
                 "reason": "gemini runtime unavailable for bounded nonce reconciliation",
                 "intent_updated": False,
             }
+        if find_by_nonce_fn is None:
+            scan = _scan_gemini_transcripts_by_nonce(runtime, str(nonce), request_id=str(req_id))
+            matches = scan.get("matches") or []
+            if len(matches) > 1:
+                return {
+                    "classification": "blocked",
+                    "termination_proof": None,
+                    "recovered_session_id": None,
+                    "recovered_rollout_path": None,
+                    "code": "unknown",
+                    "reason": "multiple gemini conversations matched binding_nonce",
+                    "intent_updated": False,
+                }
+            if len(matches) == 1 and not matches[0].get("request_matched"):
+                return {
+                    "classification": "blocked",
+                    "termination_proof": None,
+                    "recovered_session_id": None,
+                    "recovered_rollout_path": None,
+                    "code": "ambiguous_submission",
+                    "reason": f"gemini transcript matched nonce but not request_id {req_id}",
+                    "intent_updated": False,
+                }
         try:
             found = lookup(runtime, nonce, client=gemini_client)
         except Exception as exc:  # noqa: BLE001
@@ -221,13 +380,21 @@ def _reconcile_gemini_intent(
                 "recovered_session_id": None,
                 "recovered_rollout_path": None,
                 "code": "ambiguous_submission",
-                "reason": "submitting intent has no handle and no matching conversation was found",
+                "reason": "intent has no handle and no unique matching conversation was found",
+                "intent_updated": False,
+            }
+        if found.get("request_id") and str(found["request_id"]) != str(req_id):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": None,
+                "recovered_rollout_path": None,
+                "code": "ambiguous_submission",
+                "reason": f"matched conversation request_id {found['request_id']!r} != {req_id!r}",
                 "intent_updated": False,
             }
         cid = found["conversation_id"]
-        existing["remote_session_id"] = cid
-        existing["phase"] = "dispatched"
-        intent_updated = True
+        discovered_from_lookup = True
 
     if cid:
         inspector = inspect_fn or ag.inspect_conversation
@@ -235,11 +402,11 @@ def _reconcile_gemini_intent(
             return {
                 "classification": "blocked",
                 "termination_proof": None,
-                "recovered_session_id": cid,
+                "recovered_session_id": cid if not discovered_from_lookup else None,
                 "recovered_rollout_path": None,
                 "code": "reconcile_error",
                 "reason": "gemini runtime unavailable for GetConversation inspection",
-                "intent_updated": intent_updated,
+                "intent_updated": False,
             }
         try:
             info = inspector(runtime, gemini_client, cid, nonce=nonce)
@@ -247,12 +414,32 @@ def _reconcile_gemini_intent(
             return {
                 "classification": "blocked",
                 "termination_proof": None,
-                "recovered_session_id": cid,
+                "recovered_session_id": cid if not discovered_from_lookup else None,
                 "recovered_rollout_path": None,
                 "code": "reconcile_error",
                 "reason": f"GetConversation failed for {cid}: {exc}",
-                "intent_updated": intent_updated,
+                "intent_updated": False,
             }
+
+        bind_ok, bind_err = _verify_gemini_transcript_binding(info, nonce, req_id)
+        if not bind_ok:
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": cid if not discovered_from_lookup else None,
+                "recovered_rollout_path": None,
+                "code": "reconcile_error",
+                "reason": f"gemini binding verification failed for {cid}: {bind_err}",
+                "intent_updated": False,
+            }
+
+        # Persist recovered handle only after GetConversation & binding succeeded.
+        if discovered_from_lookup:
+            existing["remote_session_id"] = cid
+            if existing.get("phase") == "submitting":
+                existing["phase"] = "dispatched"
+            intent_updated = True
+
         run_state = info.get("run_state") or ""
         if run_state == "RUN_STATE_CANCELLED":
             return {
@@ -374,7 +561,8 @@ def _reconcile_gpt_intent(
             "intent_updated": False,
         }
 
-    if phase in ("claimed", "failed", "interrupted") and not tid and not submitted:
+    # Positively established pre-submit state ONLY: phase == "claimed" with no handle and not submitted.
+    if phase == "claimed" and not tid and not submitted:
         return {
             "classification": "never_sent",
             "termination_proof": "never_sent",
@@ -386,7 +574,17 @@ def _reconcile_gpt_intent(
         }
 
     intent_updated = False
-    if (phase == "submitting" or submitted) and not tid:
+    if not tid and (phase in ("submitting", "failed", "interrupted", "dispatched") or submitted):
+        if not nonce or not req_id:
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": None,
+                "recovered_rollout_path": None,
+                "code": "ambiguous_submission",
+                "reason": "gpt intent lacks remote_session_id and binding_nonce/request_id",
+                "intent_updated": False,
+            }
         search = find_rollout_by_nonce_fn or run_gpt.find_rollout_by_nonce
         found = search(nonce, request_id=req_id, timeout=rollout_search_timeout)
         if found.get("ambiguous"):
@@ -400,7 +598,6 @@ def _reconcile_gpt_intent(
                 "intent_updated": False,
             }
         if not found.get("found") or not found.get("thread_id"):
-            # Codex has no authoritative negative-submission endpoint; timeout => blocked.
             return {
                 "classification": "blocked",
                 "termination_proof": None,
@@ -410,39 +607,121 @@ def _reconcile_gpt_intent(
                 "reason": f"codex rollout lookup timed out with no matching record for {req_id}",
                 "intent_updated": False,
             }
+        prior_rpath = existing.get("rollout_path")
+        found_rpath = found.get("rollout_path")
+        if prior_rpath and found_rpath and os.path.abspath(str(prior_rpath)) != os.path.abspath(str(found_rpath)):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": None,
+                "recovered_rollout_path": None,
+                "code": "reconcile_error",
+                "reason": f"found rollout_path {found_rpath!r} != recorded {prior_rpath!r}",
+                "intent_updated": False,
+            }
         tid = found["thread_id"]
         existing["remote_session_id"] = tid
-        existing["rollout_path"] = found.get("rollout_path")
-        existing["phase"] = "dispatched"
+        if found_rpath:
+            existing["rollout_path"] = found_rpath
+        if existing.get("rollout_offset") is None:
+            existing["rollout_offset"] = 0
+        if existing.get("phase") == "submitting":
+            existing["phase"] = "dispatched"
         intent_updated = True
 
     if tid:
         rpath = existing.get("rollout_path") or run_gpt.find_rollout(tid)
-        roffset = int(existing.get("rollout_offset") or 0)
-        if rpath and os.path.isfile(rpath):
-            inspector = inspect_rollout_fn or run_gpt.inspect_rollout_turn_events
-            ev = inspector(rpath, roffset, expected_nonce=nonce, expected_thread_id=tid)
-            if ev.get("error"):
+        raw_offset = existing.get("rollout_offset")
+        if raw_offset is None:
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"GPT turn {req_id} (thread={tid}) lacks rollout_offset boundary",
+                "intent_updated": intent_updated,
+            }
+        try:
+            roffset = int(raw_offset)
+        except (TypeError, ValueError):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"invalid rollout_offset {raw_offset!r} for {req_id}",
+                "intent_updated": intent_updated,
+            }
+        if roffset < 0 or not rpath or not os.path.isfile(str(rpath)):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"verified rollout_path/offset missing for {req_id} (thread={tid})",
+                "intent_updated": intent_updated,
+            }
+
+        inspector = inspect_rollout_fn or run_gpt.inspect_rollout_turn_events
+        ev = inspector(rpath, roffset, expected_nonce=nonce, expected_thread_id=tid)
+        if ev.get("error"):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"rollout inspection failed for {req_id}: {ev['error']}",
+                "intent_updated": intent_updated,
+            }
+        if ev.get("thread_id") and str(ev["thread_id"]) != str(tid):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"rollout thread_id {ev['thread_id']!r} != {tid!r}",
+                "intent_updated": intent_updated,
+            }
+        if ev.get("request_id") and req_id and str(ev["request_id"]) != str(req_id):
+            return {
+                "classification": "blocked",
+                "termination_proof": None,
+                "recovered_session_id": tid,
+                "recovered_rollout_path": rpath,
+                "code": "reconcile_error",
+                "reason": f"rollout request_id {ev['request_id']!r} != {req_id!r}",
+                "intent_updated": intent_updated,
+            }
+        if ev.get("terminal"):
+            if not nonce or ev.get("nonce_matched") is not True:
                 return {
                     "classification": "blocked",
                     "termination_proof": None,
                     "recovered_session_id": tid,
                     "recovered_rollout_path": rpath,
                     "code": "reconcile_error",
-                    "reason": f"rollout inspection failed for {req_id}: {ev['error']}",
+                    "reason": f"terminal rollout event for {req_id} is not bound to binding_nonce",
                     "intent_updated": intent_updated,
                 }
-            if ev.get("terminal"):
-                tkind = str(ev.get("terminal_kind") or "")
-                is_failure = tkind in {
-                    "turn.failed",
-                    "turn.aborted",
-                    "turn_failed",
-                    "turn_aborted",
-                    "error",
-                }
+            tkind = str(ev.get("terminal_kind") or "")
+            if tkind == "error" and not ev.get("saw_turn_context"):
                 return {
-                    "classification": "interrupted" if is_failure else "completed",
+                    "classification": "blocked",
+                    "termination_proof": None,
+                    "recovered_session_id": tid,
+                    "recovered_rollout_path": rpath,
+                    "code": "reconcile_error",
+                    "reason": f"generic error event without turn context is not terminal proof for {req_id}",
+                    "intent_updated": intent_updated,
+                }
+            if tkind in _GPT_SUCCESS_TERMINAL_KINDS:
+                return {
+                    "classification": "completed",
                     "termination_proof": "remote_terminated",
                     "recovered_session_id": tid,
                     "recovered_rollout_path": rpath,
@@ -450,23 +729,34 @@ def _reconcile_gpt_intent(
                     "reason": None,
                     "intent_updated": intent_updated,
                 }
-        if existing.get("turn_reaped") is True and not pid_alive:
+            if tkind in _GPT_FAILURE_TERMINAL_KINDS:
+                return {
+                    "classification": "interrupted",
+                    "termination_proof": "remote_terminated",
+                    "recovered_session_id": tid,
+                    "recovered_rollout_path": rpath,
+                    "code": None,
+                    "reason": None,
+                    "intent_updated": intent_updated,
+                }
             return {
-                "classification": "interrupted",
-                "termination_proof": "remote_cancelled_confirmed",
+                "classification": "blocked",
+                "termination_proof": None,
                 "recovered_session_id": tid,
                 "recovered_rollout_path": rpath,
-                "code": None,
-                "reason": None,
+                "code": "reconcile_error",
+                "reason": f"unrecognized terminal_kind {tkind!r} for {req_id}",
                 "intent_updated": intent_updated,
             }
+
+        # Never accept local turn_reaped alone as terminal proof without rollout terminal event.
         return {
             "classification": "blocked",
             "termination_proof": None,
             "recovered_session_id": tid,
             "recovered_rollout_path": rpath,
             "code": "remote_still_active",
-            "reason": f"GPT turn {req_id} (thread={tid}) lacks terminal event at >= {roffset}",
+            "reason": f"GPT turn {req_id} (thread={tid}) lacks bound terminal event at >= {roffset}",
             "intent_updated": intent_updated,
         }
 
@@ -646,42 +936,150 @@ def archive_and_supersede_intent(
         return new_intent
 
 
+def _node_allowed_paths(
+    project: str,
+    node: dict[str, Any],
+    intent: dict[str, Any] | None = None,
+) -> list[str]:
+    """Resolve declared allowed_paths for a board node from board/WP/intent."""
+    paths: list[str] = []
+    res = node.get("result") if isinstance(node.get("result"), dict) else {}
+    if res.get("artifact"):
+        paths.append(str(res["artifact"]))
+    if node.get("output"):
+        paths.append(str(node["output"]))
+    wp = authority.work_package(project, str(node.get("id") or ""))
+    if wp and wp.get("output"):
+        for item in str(wp["output"]).split(","):
+            cleaned = item.strip().strip("`")
+            if cleaned:
+                paths.append(cleaned)
+    if not paths and intent and isinstance(intent.get("allowed_paths"), list):
+        paths.extend(str(p) for p in intent["allowed_paths"] if p)
+    deduped: list[str] = []
+    for p in paths:
+        abs_p = p if os.path.isabs(p) else os.path.abspath(os.path.join(project, p))
+        if abs_p not in deduped:
+            deduped.append(abs_p)
+    return deduped
+
+
+def _bind_intent_to_board(
+    project: str,
+    task_id: str,
+    node: dict[str, Any],
+    intent: dict[str, Any],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    check_head: bool = True,
+) -> list[str]:
+    """Verify intent matches current board task, node, attempt, owner, base HEAD, and allowed paths."""
+    problems: list[str] = []
+    nid = str(node.get("id") or "")
+    kind = node.get("kind")
+    expected_owner = REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER
+    assignee = (node.get("assignee") or {}).get("agent")
+    if assignee and assignee != expected_owner:
+        problems.append(f"assignee_mismatch:{assignee}!={expected_owner}")
+    if intent.get("owner") != expected_owner:
+        problems.append(f"owner_mismatch:{intent.get('owner')}!={expected_owner}")
+    if str(intent.get("task_id") or "") != str(task_id):
+        problems.append(f"task_mismatch:{intent.get('task_id')}!={task_id}")
+    if str(intent.get("node_id") or "") != nid:
+        problems.append(f"node_mismatch:{intent.get('node_id')}!={nid}")
+    try:
+        if int(intent.get("attempt")) != int(node.get("attempt")):
+            problems.append(f"attempt_mismatch:{intent.get('attempt')}!={node.get('attempt')}")
+    except (TypeError, ValueError):
+        problems.append(f"attempt_invalid:{intent.get('attempt')!r}")
+
+    if expected_owner == PRODUCTION_OWNER:
+        work_dir = os.path.abspath(cwd or project)
+        base_head = intent.get("base_head")
+        if check_head:
+            if not isinstance(base_head, str) or not base_head.strip():
+                problems.append("missing_base_head")
+            else:
+                try:
+                    head = run_gemini._git_rev_parse_head(work_dir)
+                except run_gemini.DispatchClaimError as exc:
+                    problems.append(f"{exc.code}:{exc.message}")
+                else:
+                    if head != base_head.strip():
+                        problems.append(f"head_mismatch:{head}!={base_head}")
+
+        intent_allowed = intent.get("allowed_paths")
+        if not isinstance(intent_allowed, list) or not intent_allowed:
+            problems.append("missing_intent_allowed_paths")
+        else:
+            norm_intent_allowed = [
+                p if os.path.isabs(str(p)) else os.path.join(work_dir, str(p))
+                for p in intent_allowed
+            ]
+            board_allowed = _node_allowed_paths(os.path.abspath(project), node, intent)
+            for p in board_allowed:
+                if not run_gemini.path_in_allowed(work_dir, p, norm_intent_allowed):
+                    problems.append(f"allowed_path_mismatch:{p}")
+    return problems
+
+
 def verify_gemini_checkpoint_and_workspace(
     project: str | os.PathLike[str],
     intent: dict[str, Any],
     *,
     cwd: str | os.PathLike[str] | None = None,
+    node: dict[str, Any] | None = None,
+    task_id: str | None = None,
 ) -> tuple[bool, list[str], dict[str, str]]:
-    """Verify trusted checkpoint ownership and dirty workspace attribution for Gemini."""
+    """Verify trusted checkpoint ownership and dirty workspace attribution using strict Git APIs."""
     if intent.get("owner") != PRODUCTION_OWNER:
         return False, [f"owner_mismatch:{intent.get('owner')}"], {}
     work_dir = os.path.abspath(cwd or project)
+    proj = os.path.abspath(project)
+
+    if node is not None:
+        bind_probs = _bind_intent_to_board(
+            proj,
+            str(task_id or node.get("task_id") or intent.get("task_id") or ""),
+            node,
+            intent,
+            cwd=work_dir,
+            check_head=True,
+        )
+        if bind_probs:
+            return False, bind_probs, {}
+
     allowed = intent.get("allowed_paths") or []
+    if not isinstance(allowed, list) or not allowed:
+        return False, ["scope_violation:missing_intent_allowed_paths"], {}
+
     try:
-        dirty_paths = run_gemini.git_dirty_paths(work_dir)
+        dirty_lines = run_gemini._git_lines_strict(
+            work_dir, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"
+        )
     except run_gemini.DispatchClaimError as exc:
         return False, [f"{exc.code}:{exc.message}"], {}
 
-    if not dirty_paths:
-        # Clean workspace: verify HEAD matches base_head if set.
+    if not dirty_lines:
         base_head = intent.get("base_head")
         if base_head:
             try:
-                head = run_gemini.git_head(work_dir)
+                head = run_gemini._git_rev_parse_head(work_dir)
             except run_gemini.DispatchClaimError as exc:
                 return False, [f"{exc.code}:{exc.message}"], {}
-            if head != base_head:
+            if head != str(base_head).strip():
                 return False, [f"head_mismatch:{head}!={base_head}"], {}
         checkpoint = intent.get("checkpoint_files") or intent.get("known_partial_files") or {}
         return True, [], dict(checkpoint)
 
+    # Dirty workspace: invoke strict reconcile_dirty_workspace (requires interrupted/failed/blocked phase).
     problems = run_gemini.reconcile_dirty_workspace(
         work_dir,
         intent,
-        expected_task_id=intent.get("task_id"),
-        expected_node_id=intent.get("node_id"),
-        expected_attempt=intent.get("attempt"),
-        allowed_paths=allowed,
+        allowed,
+        expected_task_id=task_id or intent.get("task_id"),
+        expected_node_id=(node.get("id") if node else None) or intent.get("node_id"),
+        expected_attempt=(node.get("attempt") if node else None) or intent.get("attempt"),
     )
     if problems:
         return False, problems, {}
@@ -697,26 +1095,54 @@ def migrate_gemini_context(
     completed_steps: list[str] | None = None,
     review_notes: list[str] | None = None,
     partial_files: dict[str, str] | None = None,
+    node: dict[str, Any] | None = None,
     reason: str = "interrupted",
 ) -> dict[str, Any]:
-    """Write a bounded recovery context capsule for Gemini (never transfers ownership)."""
+    """Write a bounded recovery context capsule for Gemini with verified progress & objectives."""
     if intent.get("owner") != PRODUCTION_OWNER:
         raise RecoveryError(
             "owner_mismatch",
             f"context migration forbidden for owner={intent.get('owner')!r}",
         )
-    files = partial_files if partial_files is not None else (
-        intent.get("known_partial_files") or intent.get("checkpoint_files") or {}
+    files = (
+        partial_files
+        if partial_files is not None
+        else (intent.get("known_partial_files") or intent.get("checkpoint_files") or {})
     )
+    steps = list(completed_steps or [])
+    if not steps:
+        if intent.get("intent_id"):
+            steps.append(
+                f"Prior intent {intent['intent_id']} (request={intent.get('request_id')}, "
+                f"phase={intent.get('phase')})"
+            )
+        if files:
+            steps.append(
+                "Verified partial artifacts on disk: " + ", ".join(sorted(files.keys()))
+            )
+
+    notes = list(review_notes or [])
+    if node is not None:
+        title = node.get("title") or node.get("goal") or node.get("dod")
+        if title:
+            notes.append(f"Remaining objective for {node.get('id')}: {title}")
+        rev = node.get("review")
+        if isinstance(rev, dict) and rev.get("findings"):
+            for f in rev["findings"][:5]:
+                if isinstance(f, dict):
+                    notes.append(f"Finding [{f.get('id', '?')}]: {f.get('summary') or f.get('message') or f}")
+                else:
+                    notes.append(f"Finding: {f}")
+
     return agent_sessions.write_recovery_capsule(
         project,
         PRODUCTION_OWNER,
         prior_conversation_id=intent.get("remote_session_id"),
         work_package=work_package or intent.get("node_id"),
         target_artifact=intent.get("allowed_paths") or [],
-        completed_steps=completed_steps or [],
+        completed_steps=steps,
         partial_files=files,
-        review_notes=review_notes or [],
+        review_notes=notes,
         request_id=intent.get("request_id"),
         reason=reason,
         workspace=os.path.abspath(project),
@@ -742,6 +1168,45 @@ def _latest_adopt_event(events: list[dict[str, Any]], request_id: str) -> dict[s
     return matched[-1] if matched else None
 
 
+def _verify_adopt_event(
+    events: list[dict[str, Any]],
+    request_id: str,
+    call_record: dict[str, Any],
+    label: str,
+) -> tuple[bool, str | None, str | None]:
+    adopt_ev = _latest_adopt_event(events, request_id)
+    if adopt_ev is None:
+        return False, "evidence_not_adopted", f"missing adopt event for {label} {request_id}"
+    decision = adopt_ev.get("after")
+    if decision == "pending":
+        return False, "evidence_pending", f"{label} {request_id} adoption is pending"
+    if decision == "rejected":
+        return False, "evidence_rejected", f"{label} {request_id} adoption was rejected"
+    if decision != "adopted":
+        return False, "evidence_not_adopted", f"{label} {request_id} adoption is {decision!r}"
+
+    started_at = str(call_record.get("started_at") or "")
+    adopted_at = str(adopt_ev.get("at") or "")
+    if started_at and adopted_at and adopted_at < started_at:
+        return False, "evidence_stale", f"adopt event for {label} {request_id} predates call start"
+    return True, None, None
+
+
+def _call_owner(call_record: dict[str, Any]) -> str | None:
+    raw = call_record.get("raw") if isinstance(call_record.get("raw"), dict) else call_record
+    return (
+        call_record.get("task_owner")
+        or raw.get("task_owner")
+        or call_record.get("owner")
+        or raw.get("owner")
+    )
+
+
+def _call_role(call_record: dict[str, Any]) -> str | None:
+    raw = call_record.get("raw") if isinstance(call_record.get("raw"), dict) else call_record
+    return call_record.get("role") or raw.get("role")
+
+
 def _verify_review_unit_adopted(
     project: str,
     rev_node: dict[str, Any],
@@ -749,7 +1214,7 @@ def _verify_review_unit_adopted(
     attempts_by_req: dict[str, dict[str, Any]],
     events: list[dict[str, Any]],
 ) -> tuple[bool, str | None, str | None]:
-    """Verify board review done + independent GPT review call + after=adopted event."""
+    """Verify board review done + canonical GPT review call + after=adopted event."""
     if rev_node.get("status") != "done":
         return False, "review_not_done", f"review node {rev_node.get('id')} status is {rev_node.get('status')!r}"
 
@@ -766,6 +1231,13 @@ def _verify_review_unit_adopted(
         return False, "evidence_missing", f"review call record missing for {rev_req}"
     if rev_attempt.get("status") != "ok" or not rev_attempt.get("schema_valid"):
         return False, "evidence_invalid", f"review call {rev_req} is not ok/schema_valid"
+
+    rev_owner = _call_owner(rev_attempt)
+    if rev_owner != REVIEW_OWNER:
+        return False, "owner_mismatch", f"review call {rev_req} owner is {rev_owner!r} != {REVIEW_OWNER!r}"
+    rev_role = _call_role(rev_attempt)
+    if rev_role is not None and rev_role not in ("review", "plan-review"):
+        return False, "evidence_invalid", f"review call {rev_req} role is {rev_role!r}"
 
     if prod_node is not None:
         if rev_info.get("attempt") != prod_node.get("attempt"):
@@ -784,21 +1256,74 @@ def _verify_review_unit_adopted(
                 f"review {rev_req} bound to {rev_prod_req!r} != {prod_req!r}",
             )
 
-    adopt_ev = _latest_adopt_event(events, rev_req)
-    if adopt_ev is None:
-        return False, "evidence_not_adopted", f"missing adopt event for review {rev_req}"
-    decision = adopt_ev.get("after")
-    if decision == "pending":
-        return False, "evidence_pending", f"review {rev_req} adoption is pending"
-    if decision == "rejected":
-        return False, "evidence_rejected", f"review {rev_req} adoption was rejected"
-    if decision != "adopted":
-        return False, "evidence_not_adopted", f"review {rev_req} adoption is {decision!r}"
+    return _verify_adopt_event(events, rev_req, rev_attempt, "review")
 
-    started_at = str(rev_attempt.get("started_at") or "")
-    adopted_at = str(adopt_ev.get("at") or "")
-    if started_at and adopted_at and adopted_at < started_at:
-        return False, "evidence_stale", f"adopt event for {rev_req} predates review start"
+
+def _verify_producer_evidence(
+    proj: str,
+    board: dict[str, Any],
+    dep: dict[str, Any],
+    attempts_by_req: dict[str, dict[str, Any]],
+    events: list[dict[str, Any]],
+    *,
+    require_done_and_adopted: bool = True,
+) -> tuple[bool, str | None, str | None]:
+    """Verify canonical Gemini production evidence, artifact hash, delivery check, and adoption."""
+    dep_id = dep.get("id")
+    if require_done_and_adopted and dep.get("status") != "done":
+        return False, "dependency_not_done", f"dependency {dep_id} status is {dep.get('status')!r}"
+
+    res = dep.get("result") or {}
+    prod_req = res.get("produce_request_id")
+    if not prod_req:
+        return False, "evidence_missing", f"predecessor {dep_id} lacks produce_request_id"
+    prod_call = attempts_by_req.get(prod_req)
+    if not prod_call:
+        return False, "evidence_missing", f"production call record missing for {prod_req}"
+    if prod_call.get("status") != "ok":
+        return False, "evidence_invalid", f"production call {prod_req} status is {prod_call.get('status')!r}"
+
+    prod_owner = _call_owner(prod_call)
+    if prod_owner != PRODUCTION_OWNER:
+        return False, "owner_mismatch", f"production call {prod_req} owner is {prod_owner!r} != {PRODUCTION_OWNER!r}"
+    prod_role = _call_role(prod_call)
+    if prod_role is not None and prod_role != "produce":
+        return False, "evidence_invalid", f"production call {prod_req} role is {prod_role!r}"
+
+    prod_raw = prod_call.get("raw") if isinstance(prod_call.get("raw"), dict) else prod_call
+    prod_attempt_num = prod_call.get("attempt") if prod_call.get("attempt") is not None else prod_raw.get("attempt")
+    if prod_attempt_num is not None and int(prod_attempt_num) != int(dep.get("attempt") or 0):
+        return False, "evidence_old_attempt", f"production call {prod_req} attempt mismatch"
+
+    artifact = res.get("artifact") or prod_call.get("produce_artifact")
+    expected_hash = prod_call.get("produce_artifact_hash")
+    if artifact and expected_hash:
+        art_path = artifact if os.path.isabs(artifact) else os.path.join(proj, artifact)
+        if not os.path.isfile(art_path):
+            return False, "evidence_missing", f"predecessor artifact missing: {artifact}"
+        if _sha256_file(art_path) != expected_hash:
+            return False, "evidence_stale", f"predecessor artifact hash mismatch for {artifact}"
+
+    dc_ok, dc_reason = orchestration._delivery_check_status(proj, board, dep)
+    if not dc_ok:
+        return False, dc_reason or "delivery_check_required", f"predecessor {dep_id} delivery_check failed: {dc_reason}"
+
+    if require_done_and_adopted:
+        ok_adopt, adopt_code, adopt_reason = _verify_adopt_event(events, prod_req, prod_call, "production")
+        if not ok_adopt:
+            return False, adopt_code, adopt_reason
+
+        review_nodes = [
+            n for n in board.get("nodes", [])
+            if n.get("kind") == "review" and n.get("reviews") == dep_id
+        ]
+        if not review_nodes:
+            return False, "evidence_missing", f"no review node found for predecessor {dep_id}"
+        ok, code, reason = _verify_review_unit_adopted(
+            proj, review_nodes[0], dep, attempts_by_req, events
+        )
+        if not ok:
+            return False, code, reason
 
     return True, None, None
 
@@ -808,7 +1333,7 @@ def verify_predecessor_evidence(
     board: dict[str, Any],
     node: dict[str, Any],
 ) -> tuple[bool, str | None, str | None]:
-    """Gate successor WP unlocking on predecessor production AND adopted GPT review."""
+    """Unified predecessor eligibility check before every dispatch or restart."""
     proj = os.path.abspath(project)
     nodes_by_id = {n["id"]: n for n in board.get("nodes", []) if isinstance(n, dict) and n.get("id")}
     attempts = gate_common.all_attempts(proj)
@@ -817,60 +1342,40 @@ def verify_predecessor_evidence(
     }
     events = gate_common.read_events(proj)
 
+    node_kind = node.get("kind")
+    reviewed_prod_id = node.get("reviews") if node_kind == "review" else None
+
     for dep_id in node.get("depends_on") or []:
         dep = nodes_by_id.get(dep_id)
         if not dep:
             return False, "missing_dependency", f"dependency {dep_id} not found on board"
+
+        if node_kind == "review" and dep_id == reviewed_prod_id:
+            if dep.get("status") != "review":
+                return False, "dependency_not_ready", f"reviewed producer {dep_id} status is {dep.get('status')!r}"
+            ok, code, reason = _verify_producer_evidence(
+                proj, board, dep, attempts_by_req, events, require_done_and_adopted=False
+            )
+            if not ok:
+                return False, code, reason
+            continue
+
         if dep.get("status") != "done":
             return False, "dependency_not_done", f"dependency {dep_id} status is {dep.get('status')!r}"
 
         if dep.get("kind") in ("work", "integrate"):
-            res = dep.get("result") or {}
-            prod_req = res.get("produce_request_id")
-            if not prod_req:
-                return False, "evidence_missing", f"predecessor {dep_id} lacks produce_request_id"
-            prod_call = attempts_by_req.get(prod_req)
-            if not prod_call:
-                return False, "evidence_missing", f"production call record missing for {prod_req}"
-            if prod_call.get("status") != "ok":
-                return False, "evidence_invalid", f"production call {prod_req} status is {prod_call.get('status')!r}"
-            prod_raw = prod_call.get("raw") if isinstance(prod_call.get("raw"), dict) else prod_call
-            prod_owner = prod_call.get("task_owner") or prod_raw.get("task_owner") or prod_call.get("owner") or prod_raw.get("owner")
-            if prod_owner not in (None, PRODUCTION_OWNER):
-                return False, "owner_mismatch", f"production call {prod_req} not owned by gemini"
-            prod_attempt_num = prod_call.get("attempt") if prod_call.get("attempt") is not None else prod_raw.get("attempt")
-            if prod_attempt_num is not None and int(prod_attempt_num) != int(dep.get("attempt") or 0):
-                return False, "evidence_old_attempt", f"production call {prod_req} attempt mismatch"
-
-            artifact = res.get("artifact") or prod_call.get("produce_artifact")
-            expected_hash = prod_call.get("produce_artifact_hash")
-            if artifact and expected_hash:
-                art_path = artifact if os.path.isabs(artifact) else os.path.join(proj, artifact)
-                if not os.path.isfile(art_path):
-                    return False, "evidence_missing", f"predecessor artifact missing: {artifact}"
-                if _sha256_file(art_path) != expected_hash:
-                    return False, "evidence_stale", f"predecessor artifact hash mismatch for {artifact}"
-
-            dc = dep.get("delivery_check")
-            if isinstance(dc, dict) and dc.get("verdict") in ("pending_confirm", "aborted", "fail"):
-                return False, f"evidence_{dc['verdict']}", f"predecessor {dep_id} delivery_check is {dc['verdict']}"
-
-            review_nodes = [
-                n for n in board.get("nodes", [])
-                if n.get("kind") == "review" and n.get("reviews") == dep_id
-            ]
-            if not review_nodes:
-                return False, "evidence_missing", f"no review node found for predecessor {dep_id}"
-            ok, code, reason = _verify_review_unit_adopted(
-                proj, review_nodes[0], dep, attempts_by_req, events
+            ok, code, reason = _verify_producer_evidence(
+                proj, board, dep, attempts_by_req, events, require_done_and_adopted=True
             )
             if not ok:
                 return False, code, reason
-
         elif dep.get("kind") == "review":
-            prod_node = nodes_by_id.get(dep.get("reviews") or "")
-            ok, code, reason = _verify_review_unit_adopted(
-                proj, dep, prod_node, attempts_by_req, events
+            prod_id = dep.get("reviews") or ""
+            prod_node = nodes_by_id.get(prod_id)
+            if not prod_node:
+                return False, "missing_dependency", f"reviewed producer {prod_id} for {dep_id} not found on board"
+            ok, code, reason = _verify_producer_evidence(
+                proj, board, prod_node, attempts_by_req, events, require_done_and_adopted=True
             )
             if not ok:
                 return False, code, reason
@@ -907,6 +1412,344 @@ def _default_receipts_path(project: str, task_id: str) -> str:
     return os.path.join("_work", "orchestration", f"{task_id}.receipts.jsonl")
 
 
+def _default_authority_check(project: str, board: dict[str, Any], node: dict[str, Any]) -> tuple[bool, str | None, str | None]:
+    kind = node.get("kind")
+    op = "review" if kind == "review" else "produce"
+    if op == "produce":
+        allowed = _node_allowed_paths(project, node)
+        model = f"gemini:{(node.get('assignee') or {}).get('model') or ''}" if (node.get("assignee") or {}).get("model") else None
+        code, info = authority.guard(
+            project,
+            "produce",
+            path=allowed[0] if allowed else None,
+            model=model,
+            work_package=node.get("id"),
+        )
+    else:
+        code, info = authority.guard(project, "review")
+    if code == 0:
+        return True, None, None
+    return False, f"authority_l{code}_required" if code in (1, 2) else "authority_blocked", str(
+        info.get("reason") or info.get("message") or f"authority guard denied ({code})"
+    )
+
+
+def _reconcile_recorded_against_board(
+    node: dict[str, Any],
+    intent: dict[str, Any],
+) -> str:
+    """Reconcile a 'recorded' intent against current board node state.
+
+    Returns:
+      - 'skip': board already reflects this recorded request/attempt or is done.
+      - 'writeback': remote/call is done for this attempt, but board still needs write-back.
+      - 're_dispatch': board has moved to rework/failed or a newer attempt.
+    """
+    status = node.get("status")
+    kind = node.get("kind")
+    intent_req = intent.get("request_id")
+    intent_attempt = intent.get("attempt")
+    node_attempt = node.get("attempt")
+
+    if status == "done":
+        return "skip"
+    if status in ("rework", "failed") or (
+        intent_attempt is not None and node_attempt is not None and int(node_attempt) > int(intent_attempt)
+    ):
+        return "re_dispatch"
+    if kind in ("work", "integrate") and status == "review":
+        prod_req = (node.get("result") or {}).get("produce_request_id")
+        if not prod_req or prod_req == intent_req:
+            return "skip"
+    if status == "running":
+        return "writeback"
+    return "skip"
+
+
+def _collect_and_writeback(
+    proj: str,
+    task_id: str,
+    board: dict[str, Any],
+    node: dict[str, Any],
+    intent: dict[str, Any],
+    receipts_rel: str,
+    *,
+    collect_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect/validate completed call and write back idempotently to board by (request_id, attempt)."""
+    nid = str(node["id"])
+    kind = node.get("kind")
+    owner = intent.get("owner")
+    req_id = intent.get("request_id")
+    attempt_num = intent.get("attempt")
+
+    if collect_fn is not None:
+        cres = collect_fn(board, node, intent)
+        if cres.get("recorded"):
+            lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+            ipath = run_gemini.intent_file_path(proj, task_id, nid)
+            with run_gemini.node_claim_lock(lpath):
+                if os.path.isfile(ipath):
+                    cur = _read_json(ipath)
+                    if cur.get("request_id") == req_id:
+                        cur["phase"] = "recorded"
+                        cur["updated_at"] = _now_iso()
+                        _atomic_write_json(ipath, cur)
+        return cres
+
+    call = gate_common.find_attempt(proj, str(req_id)) if req_id else None
+    if call is None and owner == PRODUCTION_OWNER and intent.get("remote_session_id"):
+        # Attempt bounded poll/collect only when required produce/review args exist.
+        cmd = [
+            sys.executable,
+            os.path.join(_SCRIPTS_DIR, "run_gemini.py"),
+            "--poll-conversation",
+            str(intent["remote_session_id"]),
+            "--request-id",
+            str(req_id),
+            "--task-id",
+            str(task_id),
+            "--node-id",
+            nid,
+            "--attempt",
+            str(attempt_num or 1),
+        ]
+        if intent.get("binding_nonce"):
+            cmd.extend(["--binding-nonce", str(intent["binding_nonce"])])
+        if kind in ("work", "integrate"):
+            allowed = _node_allowed_paths(proj, node, intent)
+            if not allowed:
+                return {"status": "outstanding", "reason": "missing produce_artifact for collection"}
+            cmd.extend(["--role", "produce", "--sandbox", "workspace-write", "--work-package", nid, "--produce-artifact", allowed[0]])
+        else:
+            return {"status": "outstanding", "reason": "missing review call record and envelope for collection"}
+        proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return {"status": "outstanding", "reason": f"run_gemini poll exited {proc.returncode}"}
+        call = gate_common.find_attempt(proj, str(req_id))
+
+    if not call:
+        return {"status": "outstanding", "reason": f"call record missing for {req_id}"}
+    if call.get("status") != "ok":
+        return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} status is {call.get('status')!r}"}
+    if (call.get("authority") or {}).get("scope_violation"):
+        return {"status": "blocked", "code": "scope_violation", "reason": f"call {req_id} had scope_violation"}
+
+    fresh_board = orchestration.load_board(proj, task_id)
+    fresh_node = next((n for n in fresh_board.get("nodes", []) if n.get("id") == nid), node)
+    rev = int(fresh_board.get("revision") or 0)
+
+    if kind in ("work", "integrate"):
+        if fresh_node.get("status") in ("review", "done"):
+            prod_req = (fresh_node.get("result") or {}).get("produce_request_id")
+            if prod_req == req_id or fresh_node.get("status") == "done":
+                return {"status": "collected", "recorded": True}
+        if fresh_node.get("status") == "running" and fresh_node.get("attempt") == attempt_num:
+            artifact = call.get("produce_artifact") or (
+                (_node_allowed_paths(proj, fresh_node, intent) or [None])[0]
+            )
+            commit = call.get("head_after") or intent.get("base_head")
+            if not artifact or not commit:
+                return {"status": "outstanding", "reason": f"missing artifact/commit for board result writeback ({req_id})"}
+            child_model = (fresh_node.get("assignee") or {}).get("model") or call.get("model")
+            orchestration.apply_op(
+                "result",
+                proj,
+                task_id,
+                expected_revision=rev,
+                receipts=receipts_rel,
+                node=nid,
+                summary=f"Recovered {req_id}",
+                artifact=artifact,
+                commit=commit,
+                child_session=req_id,
+                child_model=child_model,
+            )
+    elif kind == "review":
+        if not call.get("schema_valid"):
+            return {"status": "blocked", "code": "evidence_invalid", "reason": f"review call {req_id} is not schema_valid"}
+        if fresh_node.get("status") == "done" and (fresh_node.get("review") or {}).get("request_id") == req_id:
+            return {"status": "collected", "recorded": True}
+        if fresh_node.get("status") == "running":
+            env_path = call.get("envelope")
+            res_path = call.get("result_path") or call.get("output")
+            if not env_path or not res_path:
+                return {"status": "outstanding", "reason": f"missing envelope/result_path for board review writeback ({req_id})"}
+            orchestration.apply_op(
+                "review",
+                proj,
+                task_id,
+                expected_revision=rev,
+                receipts=receipts_rel,
+                node=nid,
+                envelope=env_path,
+                result=res_path,
+            )
+
+    lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+    ipath = run_gemini.intent_file_path(proj, task_id, nid)
+    with run_gemini.node_claim_lock(lpath):
+        if os.path.isfile(ipath):
+            cur = _read_json(ipath)
+            if cur.get("request_id") == req_id:
+                cur["phase"] = "recorded"
+                cur["updated_at"] = _now_iso()
+                _atomic_write_json(ipath, cur)
+    return {"status": "collected", "recorded": True}
+
+
+def _default_dispatch_runner(
+    proj: str,
+    task_id: str,
+    board: dict[str, Any],
+    node: dict[str, Any],
+    intent: dict[str, Any] | None,
+    receipts_rel: str,
+    *,
+    is_restart: bool = False,
+) -> dict[str, Any]:
+    """Invoke supported runner/board operations when dispatch_fn is not injected, or block cleanly."""
+    nid = str(node["id"])
+    kind = node.get("kind")
+    owner = REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER
+
+    # Ensure board node is running if currently ready/pending/rework/failed.
+    if node.get("status") in ("pending", "ready", "rework", "failed"):
+        try:
+            fresh_board = orchestration.load_board(proj, task_id)
+            orchestration.apply_op(
+                "start",
+                proj,
+                task_id,
+                expected_revision=int(fresh_board.get("revision") or 0),
+                receipts=receipts_rel,
+                node=nid,
+            )
+            board = orchestration.load_board(proj, task_id)
+            node = next((n for n in board.get("nodes", []) if n.get("id") == nid), node)
+        except orchestration.BoardError as exc:
+            return {"blocked": True, "code": f"board_start_{exc.code}", "reason": str(exc)}
+
+    prompt_file = (
+        node.get("prompt_file")
+        or (intent or {}).get("prompt_file")
+        or os.path.join(proj, "_work", "prompts", task_id, f"{nid}.md")
+    )
+    if not os.path.isfile(str(prompt_file)):
+        return {
+            "blocked": True,
+            "code": "missing_dispatch_inputs",
+            "reason": f"prompt_file not found for {owner} dispatch of {nid}: {prompt_file}",
+        }
+
+    if owner == PRODUCTION_OWNER:
+        allowed = _node_allowed_paths(proj, node, intent)
+        if not allowed:
+            return {
+                "blocked": True,
+                "code": "missing_dispatch_inputs",
+                "reason": f"produce_artifact/allowed_paths missing for {nid}",
+            }
+        cmd = [
+            sys.executable,
+            os.path.join(_SCRIPTS_DIR, "run_gemini.py"),
+            "--prompt-file",
+            str(prompt_file),
+            "--cd",
+            proj,
+            "--role",
+            "produce",
+            "--sandbox",
+            "workspace-write",
+            "--work-package",
+            nid,
+            "--produce-artifact",
+            allowed[0],
+            "--task-id",
+            str(task_id),
+            "--node-id",
+            nid,
+            "--attempt",
+            str(node.get("attempt") or 1),
+        ]
+        if is_restart and intent and intent.get("intent_id"):
+            cmd.extend(["--resume-intent", str(intent["intent_id"])])
+        proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return {
+                "blocked": True,
+                "code": "runner_failed",
+                "reason": f"run_gemini.py exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
+            }
+        return {"in_flight": False}
+
+    # REVIEW_OWNER (GPT)
+    env_path = node.get("envelope") or (intent or {}).get("envelope")
+    schema_path = node.get("schema") or (intent or {}).get("schema")
+    res_path = node.get("result_path") or (intent or {}).get("result_path")
+    milestone = node.get("milestone") or (intent or {}).get("milestone")
+    if not all([env_path, schema_path, res_path, milestone]):
+        return {
+            "blocked": True,
+            "code": "missing_dispatch_inputs",
+            "reason": f"GPT review dispatch for {nid} requires envelope, schema, result_path, and milestone",
+        }
+    cmd = [
+        sys.executable,
+        os.path.join(_SCRIPTS_DIR, "run_gpt.py"),
+        "--prompt-file",
+        str(prompt_file),
+        "--cd",
+        proj,
+        "--role",
+        "review",
+        "--sandbox",
+        "read-only",
+        "--envelope",
+        str(env_path),
+        "--schema",
+        str(schema_path),
+        "--result-path",
+        str(res_path),
+        "--milestone",
+        str(milestone),
+        "--task-id",
+        str(task_id),
+        "--node-id",
+        nid,
+        "--attempt",
+        str(node.get("attempt") or 1),
+    ]
+    if is_restart and intent and intent.get("intent_id"):
+        cmd.extend(["--resume-intent", str(intent["intent_id"])])
+    proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return {
+            "blocked": True,
+            "code": "runner_failed",
+            "reason": f"run_gpt.py exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
+        }
+    return {"in_flight": False, "thread_id": (intent or {}).get("remote_session_id")}
+
+
+def _verify_durable_claim(
+    proj: str,
+    task_id: str,
+    nid: str,
+    prior_request_id: str | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify after runner invocation (outside lock) that a durable intent claim exists."""
+    ipath = run_gemini.intent_file_path(proj, task_id, nid)
+    lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+    with run_gemini.node_claim_lock(lpath):
+        if not os.path.isfile(ipath):
+            return False, None
+        cur = _read_json(ipath)
+    if prior_request_id and cur.get("request_id") == prior_request_id and cur.get("phase") == "claimed":
+        return True, cur
+    return bool(cur.get("intent_id") and cur.get("request_id")), cur
+
+
 def recover_task(
     project: str,
     task_id: str,
@@ -917,6 +1760,7 @@ def recover_task(
     receipts: str | None = None,
     reconcile_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     dispatch_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any] | None], dict[str, Any]] | None = None,
+    collect_fn: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     authority_fn: Callable[[dict[str, Any]], tuple[bool, str | None, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Reconcile one active board task non-blockingly and compute next recovery state."""
@@ -940,7 +1784,11 @@ def recover_task(
     def _unlocks_for(nid: str) -> list[str]:
         return [n["id"] for n in nodes if nid in (n.get("depends_on") or [])]
 
-    # Phase A: Per-node reconciliation under node-level locks (never hold global lock while polling)
+    def _check_authority(node_obj: dict[str, Any]) -> tuple[bool, str | None, str | None]:
+        if authority_fn is not None:
+            return authority_fn(node_obj)
+        return _default_authority_check(proj, board, node_obj)
+
     for node in nodes:
         nid = node["id"]
         kind = node.get("kind")
@@ -971,7 +1819,12 @@ def recover_task(
                 })
             continue
 
+        # Phase A: Inspect & classify under node_claim_lock, then release lock BEFORE runner calls.
         lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+        intent: dict[str, Any] | None = None
+        rec: dict[str, Any] | None = None
+        prep_block: tuple[str, str] | None = None
+
         with run_gemini.node_claim_lock(lpath):
             intent = _load_node_intent(proj, task_id, nid)
             if intent is not None:
@@ -991,106 +1844,184 @@ def recover_task(
 
                 cls = rec.get("classification")
                 if cls == "done":
-                    actions["skipped"].append({"task_id": task_id, "node_id": nid, "reason": "already_recorded"})
-                    continue
-                if cls == "running":
+                    rec_action = _reconcile_recorded_against_board(node, intent)
+                    if rec_action == "writeback":
+                        cls = "completed"
+                        rec = {**rec, "classification": "completed"}
+                    elif rec_action == "re_dispatch":
+                        cls = "re_dispatch"
+                        rec = {**rec, "classification": "re_dispatch"}
+
+                if cls in ("interrupted", "never_sent"):
+                    bind_probs = _bind_intent_to_board(
+                        proj,
+                        task_id,
+                        node,
+                        intent,
+                        check_head=(intent.get("owner") == PRODUCTION_OWNER),
+                    )
+                    if bind_probs:
+                        prep_block = ("intent_board_mismatch", "; ".join(bind_probs))
+                    elif intent.get("owner") == PRODUCTION_OWNER:
+                        ok_ws, ws_probs, partial = verify_gemini_checkpoint_and_workspace(
+                            proj, intent, node=node, task_id=task_id
+                        )
+                        if not ok_ws:
+                            prep_block = ("unknown_dirty_workspace", "; ".join(ws_probs))
+                        elif cls == "interrupted":
+                            migrate_gemini_context(
+                                proj,
+                                intent,
+                                partial_files=partial,
+                                node=node,
+                                reason="interrupted",
+                            )
+        # node_claim_lock is now RELEASED before any runner/collector/board mutation!
+
+        if prep_block is not None:
+            actions["blocked"].append({
+                "task_id": task_id,
+                "node_id": nid,
+                "code": prep_block[0],
+                "reason": prep_block[1],
+            })
+            continue
+
+        if intent is not None and rec is not None:
+            cls = rec.get("classification")
+            if cls == "done":
+                actions["skipped"].append({"task_id": task_id, "node_id": nid, "reason": "already_recorded"})
+                continue
+            if cls == "running":
+                in_flight_nodes.append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "owner": intent.get("owner"),
+                    "unlocks": _unlocks_for(nid),
+                })
+                continue
+            if cls == "completed":
+                cres = _collect_and_writeback(
+                    proj, task_id, board, node, intent, receipts_rel, collect_fn=collect_fn
+                )
+                cstatus = cres.get("status")
+                if cstatus == "blocked":
+                    actions["blocked"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "code": cres.get("code") or "collect_blocked",
+                        "reason": cres.get("reason") or "call collection/writeback blocked",
+                    })
+                elif cstatus == "outstanding":
+                    actions["waited"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "owner": intent.get("owner"),
+                        "result": "outstanding",
+                        "reason": cres.get("reason"),
+                    })
                     in_flight_nodes.append({
                         "task_id": task_id,
                         "node_id": nid,
                         "owner": intent.get("owner"),
                         "unlocks": _unlocks_for(nid),
                     })
-                    continue
-                if cls == "completed":
-                    # Window 4: remote finished; backfill/collect if board still running.
+                else:
                     actions["waited"].append({
                         "task_id": task_id,
                         "node_id": nid,
                         "owner": intent.get("owner"),
                         "result": "collected",
                     })
-                    continue
-                if cls == "blocked":
+                continue
+            if cls == "blocked":
+                actions["blocked"].append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "code": rec.get("code") or "unknown",
+                    "reason": rec.get("reason") or "intent reconciliation blocked",
+                })
+                continue
+            if cls in ("interrupted", "never_sent"):
+                # Unified predecessor eligibility & authority check before EVERY restart!
+                ev_ok, ev_code, ev_reason = verify_predecessor_evidence(proj, board, node)
+                if not ev_ok:
                     actions["blocked"].append({
                         "task_id": task_id,
                         "node_id": nid,
-                        "code": rec.get("code") or "unknown",
-                        "reason": rec.get("reason") or "intent reconciliation blocked",
+                        "code": ev_code or "evidence_blocked",
+                        "reason": ev_reason or "predecessor evidence gate failed",
                     })
                     continue
-                if cls in ("interrupted", "never_sent"):
-                    owner = intent.get("owner")
-                    if owner == PRODUCTION_OWNER:
-                        ok_ws, ws_probs, partial = verify_gemini_checkpoint_and_workspace(proj, intent)
-                        if not ok_ws:
-                            actions["blocked"].append({
-                                "task_id": task_id,
-                                "node_id": nid,
-                                "code": "unknown_dirty_workspace",
-                                "reason": "; ".join(ws_probs),
-                            })
-                            continue
-                        if cls == "interrupted":
-                            migrate_gemini_context(proj, intent, partial_files=partial, reason="interrupted")
-                        if dispatch_fn is not None:
-                            dres = dispatch_fn(board, node, intent)
-                            actions["restarted_with_migration"].append({
-                                "task_id": task_id,
-                                "node_id": nid,
-                                "owner": PRODUCTION_OWNER,
-                                "new_conversation_id": dres.get("conversation_id"),
-                            })
-                            if dres.get("in_flight"):
-                                in_flight_nodes.append({
-                                    "task_id": task_id,
-                                    "node_id": nid,
-                                    "owner": PRODUCTION_OWNER,
-                                    "unlocks": _unlocks_for(nid),
-                                })
-                        else:
-                            actions["restarted_with_migration"].append({
-                                "task_id": task_id,
-                                "node_id": nid,
-                                "owner": PRODUCTION_OWNER,
-                                "new_conversation_id": None,
-                            })
-                        continue
-                    if owner == REVIEW_OWNER:
-                        if dispatch_fn is not None:
-                            dres = dispatch_fn(board, node, intent)
-                            actions["resumed"].append({
-                                "task_id": task_id,
-                                "node_id": nid,
-                                "owner": REVIEW_OWNER,
-                                "thread_id": dres.get("thread_id") or intent.get("remote_session_id"),
-                            })
-                            if dres.get("in_flight"):
-                                in_flight_nodes.append({
-                                    "task_id": task_id,
-                                    "node_id": nid,
-                                    "owner": REVIEW_OWNER,
-                                    "unlocks": _unlocks_for(nid),
-                                })
-                        else:
-                            actions["resumed"].append({
-                                "task_id": task_id,
-                                "node_id": nid,
-                                "owner": REVIEW_OWNER,
-                                "thread_id": intent.get("remote_session_id"),
-                            })
-                        continue
+                auth_ok, auth_code, auth_reason = _check_authority(node)
+                if not auth_ok:
+                    actions["blocked"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "code": auth_code or "authority_l1_required",
+                        "reason": auth_reason or "authority guard denied restart",
+                    })
+                    continue
 
-            # No intent file yet: check if node is currently running on board
-            if status == "running":
-                in_flight_nodes.append({
-                    "task_id": task_id,
-                    "node_id": nid,
-                    "owner": assignee or (REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER),
-                    "unlocks": _unlocks_for(nid),
-                })
+                owner = intent.get("owner")
+                prior_req = intent.get("request_id")
+                dres = (
+                    dispatch_fn(board, node, intent)
+                    if dispatch_fn is not None
+                    else _default_dispatch_runner(
+                        proj, task_id, board, node, intent, receipts_rel, is_restart=True
+                    )
+                )
+                if dres.get("blocked"):
+                    actions["blocked"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "code": dres.get("code") or "dispatch_blocked",
+                        "reason": dres.get("reason") or "restart dispatch blocked",
+                    })
+                    continue
+                _verify_durable_claim(proj, task_id, nid, prior_req)
+                if owner == PRODUCTION_OWNER:
+                    actions["restarted_with_migration"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "owner": PRODUCTION_OWNER,
+                        "new_conversation_id": dres.get("conversation_id"),
+                    })
+                    if dres.get("in_flight"):
+                        in_flight_nodes.append({
+                            "task_id": task_id,
+                            "node_id": nid,
+                            "owner": PRODUCTION_OWNER,
+                            "unlocks": _unlocks_for(nid),
+                        })
+                elif owner == REVIEW_OWNER:
+                    actions["resumed"].append({
+                        "task_id": task_id,
+                        "node_id": nid,
+                        "owner": REVIEW_OWNER,
+                        "thread_id": dres.get("thread_id") or intent.get("remote_session_id"),
+                    })
+                    if dres.get("in_flight"):
+                        in_flight_nodes.append({
+                            "task_id": task_id,
+                            "node_id": nid,
+                            "owner": REVIEW_OWNER,
+                            "unlocks": _unlocks_for(nid),
+                        })
                 continue
 
-        # Phase B: Check ready / pending nodes for successor unlocking
+        # No active intent (or recorded intent superseded by rework/failed):
+        if intent is None and status == "running":
+            in_flight_nodes.append({
+                "task_id": task_id,
+                "node_id": nid,
+                "owner": assignee or (REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER),
+                "unlocks": _unlocks_for(nid),
+            })
+            continue
+
+        # Phase B: Check ready / pending / rework / failed nodes for successor unlocking
         if status in ("pending", "ready", "rework", "failed"):
             if kind == "review":
                 producer = nodes_by_id.get(node.get("reviews") or "")
@@ -1106,51 +2037,68 @@ def recover_task(
                             })
                         continue
             deps_done = all(
-                (nodes_by_id.get(d) or {}).get("status") == "done"
+                (
+                    (nodes_by_id.get(d) or {}).get("status") == "review"
+                    if (kind == "review" and d == node.get("reviews"))
+                    else (nodes_by_id.get(d) or {}).get("status") == "done"
+                )
                 for d in (node.get("depends_on") or [])
             )
             if not deps_done and status == "pending":
                 continue
 
-            if kind in ("work", "integrate"):
-                ev_ok, ev_code, ev_reason = verify_predecessor_evidence(proj, board, node)
-                if not ev_ok:
-                    actions["blocked"].append({
-                        "task_id": task_id,
-                        "node_id": nid,
-                        "code": ev_code or "evidence_blocked",
-                        "reason": ev_reason or "predecessor evidence gate failed",
-                    })
-                    continue
-
-            if authority_fn is not None:
-                auth_ok, auth_code, auth_reason = authority_fn(node)
-                if not auth_ok:
-                    actions["blocked"].append({
-                        "task_id": task_id,
-                        "node_id": nid,
-                        "code": auth_code or "authority_l1_required",
-                        "reason": auth_reason or "authority guard denied dispatch",
-                    })
-                    continue
-
-            if dispatch_fn is not None:
-                dres = dispatch_fn(board, node, None)
-                owner = REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER
-                actions["newly_dispatched"].append({
+            # Unified predecessor eligibility check for ALL node kinds!
+            ev_ok, ev_code, ev_reason = verify_predecessor_evidence(proj, board, node)
+            if not ev_ok:
+                actions["blocked"].append({
                     "task_id": task_id,
                     "node_id": nid,
-                    "kind": kind,
-                    "owner": owner,
+                    "code": ev_code or "evidence_blocked",
+                    "reason": ev_reason or "predecessor evidence gate failed",
                 })
-                if dres.get("in_flight"):
-                    in_flight_nodes.append({
-                        "task_id": task_id,
-                        "node_id": nid,
-                        "owner": owner,
-                        "unlocks": _unlocks_for(nid),
-                    })
+                continue
 
+            auth_ok, auth_code, auth_reason = _check_authority(node)
+            if not auth_ok:
+                actions["blocked"].append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "code": auth_code or "authority_l1_required",
+                    "reason": auth_reason or "authority guard denied dispatch",
+                })
+                continue
+
+            dres = (
+                dispatch_fn(board, node, None)
+                if dispatch_fn is not None
+                else _default_dispatch_runner(
+                    proj, task_id, board, node, None, receipts_rel, is_restart=False
+                )
+            )
+            if dres.get("blocked"):
+                actions["blocked"].append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "code": dres.get("code") or "dispatch_blocked",
+                    "reason": dres.get("reason") or "dispatch blocked",
+                })
+                continue
+            owner = REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER
+            actions["newly_dispatched"].append({
+                "task_id": task_id,
+                "node_id": nid,
+                "kind": kind,
+                "owner": owner,
+            })
+            if dres.get("in_flight"):
+                in_flight_nodes.append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "owner": owner,
+                    "unlocks": _unlocks_for(nid),
+                })
+
+    # Re-load board if mutations may have happened, or evaluate current state.
     all_done = all(n.get("status") == "done" for n in nodes) and not in_flight_nodes and not pending_checks
     if pending_checks:
         rec_status = "needs_delivery_check"
@@ -1160,6 +2108,8 @@ def recover_task(
         rec_status = "progressed"
     elif all_done and not actions["blocked"]:
         rec_status = "completed"
+    elif any(w.get("result") == "collected" for w in actions["waited"]) and not actions["blocked"]:
+        rec_status = "progressed"
     else:
         rec_status = "blocked"
 
