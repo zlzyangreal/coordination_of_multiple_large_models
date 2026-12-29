@@ -283,15 +283,26 @@ def waive(project, tier, approved_by, approval_ref, reason):
 def _adoption(project, request_id):
     events = [event for event in _events(project, "adopt")
               if event.get("request_id") == request_id]
-    return events[-1].get("after") if events else None
+    if not events:
+        return None
+    latest = events[-1]
+    return latest.get("decision") or latest.get("after")
 
 
-def _plan_work_packages(project):
-    """Map work-package id -> declared output path from the reviewed plan table."""
+def _plan_rows(project):
+    """Return parsed rows from the reviewed plan table, or None."""
     path = os.path.join(project, common.PLAN_DIR, "plan.md")
     if not os.path.isfile(path):
         return None
     rows = common.parse_table(path)
+    return rows or None
+
+
+def _plan_work_packages(project):
+    """Map work-package id -> declared output path from the reviewed plan table."""
+    rows = _plan_rows(project)
+    if not rows:
+        return None
     packages = {}
     for row in rows:
         package_id = (row.get("id") or "").strip()
@@ -332,8 +343,236 @@ def _output_matches(artifact, output, project):
     return False
 
 
-def _tier(project, explicit=None):
-    observed = [item.get("routing_tier") for item in common.all_attempts(project)
+def _path_in_root(path, root):
+    if not path or not root:
+        return False
+    norm_p = common.norm_path(path)
+    norm_r = common.norm_path(root)
+    return norm_p == norm_r or norm_p.startswith(norm_r + os.sep)
+
+
+def _current_iteration_context(project):
+    """Return (iteration_id, target_root, started_at, stable_root) when active."""
+    summary = common.iteration_summary(project)
+    if not summary:
+        return None, None, None, None
+    manifest = common.iteration_manifest(project)
+    if not manifest:
+        record = common.candidate_record(project)
+        if isinstance(record, dict) and record.get("stable_root"):
+            manifest = common.iteration_manifest(record["stable_root"])
+    started_at = None
+    if isinstance(manifest, dict):
+        started_at = manifest.get("started_at") or manifest.get("created_at")
+    target_root = (summary.get("target") or {}).get("root")
+    stable_root = (summary.get("orchestrator") or {}).get("root")
+    return summary.get("id"), target_root, started_at, stable_root
+
+
+def _is_current_iteration_attempt(attempt, project, iter_ctx):
+    """Return (in_scope, reason) for whether an attempt belongs to the current iteration."""
+    iteration_id, target_root, iter_started_at, stable_root = iter_ctx
+    if not iteration_id and not target_root:
+        return True, None
+    raw = attempt.get("raw") or {}
+    iter_obj = raw.get("iteration") if isinstance(raw.get("iteration"), dict) else {}
+    attempt_iter_id = (attempt.get("iteration_id") or raw.get("iteration_id")
+                       or iter_obj.get("id"))
+    if iteration_id and attempt_iter_id and str(attempt_iter_id) != str(iteration_id):
+        return False, f"iteration_id {attempt_iter_id!r} != {iteration_id!r}"
+    if target_root:
+        if attempt.get("role") == "produce":
+            art = attempt.get("produce_artifact") or attempt.get("artifact")
+            if art and os.path.isabs(str(art)) and not _path_in_root(art, target_root):
+                return False, f"produce_artifact outside target root {target_root}"
+        for key_val in (attempt.get("workspace"), raw.get("cwd"), raw.get("project")):
+            if isinstance(key_val, str) and os.path.isabs(key_val):
+                if (not _path_in_root(key_val, target_root)
+                        and not _path_in_root(key_val, project)
+                        and not (stable_root and _path_in_root(key_val, stable_root))):
+                    return False, f"workspace outside current iteration roots ({key_val})"
+    if iter_started_at and not attempt_iter_id:
+        ts = attempt.get("started_at") or attempt.get("finished_at")
+        if ts and str(ts) < str(iter_started_at):
+            return False, f"timestamp {ts} predates iteration {iter_started_at}"
+    return True, None
+
+
+def _latest_adoption_event(events, request_id):
+    if not request_id:
+        return None
+    rows = [event for event in events if event.get("kind") == "adopt"
+            and event.get("request_id") == request_id]
+    return rows[-1] if rows else None
+
+
+def _adoption_decision(event):
+    if not event:
+        return None
+    return event.get("decision") or event.get("after")
+
+
+def _wp0_handoff_spec(project, events, packages, plan_rows, current_attempts, iter_ctx):
+    """Detect stage switch past WP0 and return frozen WP0 spec dict, or None."""
+    iteration_id, target_root, _iter_started_at, stable_root = iter_ctx
+    handoff_data = None
+    for root in (project, target_root, stable_root):
+        if not root:
+            continue
+        candidate = os.path.join(root, common.PLAN_DIR, "wp0_handoff.json")
+        if os.path.isfile(candidate):
+            loaded = common.read_json(candidate)
+            handoff_data = loaded if isinstance(loaded, dict) else {"_invalid": True}
+            break
+
+    freeze_kinds = {"wp0-freeze", "wp0_freeze", "wp0-handoff", "wp0_handoff",
+                    "stage-switch", "stage_switch"}
+    freeze_events = []
+    for event in events:
+        if event.get("kind") in freeze_kinds or event.get("frozen_wp0_request_id"):
+            ev_iter = event.get("iteration_id")
+            if iteration_id and ev_iter and str(ev_iter) != str(iteration_id):
+                continue
+            freeze_events.append(event)
+    latest_freeze = freeze_events[-1] if freeze_events else None
+
+    has_wp0_in_plan = bool(packages and "WP0" in packages)
+    plan_deps_wp0 = any(
+        "WP0" in re.split(r"[\s,;]+", str(row.get("deps") or "").strip())
+        for row in (plan_rows or [])
+    )
+    has_wp0_produce = any(
+        item.get("role") == "produce" and item.get("status") == "ok"
+        and (item.get("work_package") or "").strip() == "WP0"
+        for item in current_attempts
+    )
+    stage_switched = bool(
+        handoff_data is not None
+        or latest_freeze is not None
+        or (not has_wp0_in_plan and (plan_deps_wp0 or has_wp0_produce))
+    )
+    if not stage_switched:
+        return None
+
+    spec = {"problems": []}
+    if isinstance(handoff_data, dict) and handoff_data.get("_invalid"):
+        spec["problems"].append("wp0_handoff.json is invalid JSON")
+        handoff_data = {}
+    hd = handoff_data or {}
+    fe = latest_freeze or {}
+
+    hd_req = (hd.get("frozen_wp0_request_id") or hd.get("request_id")
+              or hd.get("produce_request_id") or "").strip()
+    fe_req = (fe.get("frozen_wp0_request_id") or fe.get("request_id")
+              or fe.get("produce_request_id") or "").strip()
+    if hd_req and fe_req and hd_req != fe_req:
+        spec["problems"].append(
+            f"wp0_handoff.json ({hd_req}) disagrees with freeze event ({fe_req})"
+        )
+    frozen_id = hd_req or fe_req
+
+    hd_hash = (hd.get("produce_artifact_hash") or hd.get("artifact_sha256") or "").strip()
+    fe_hash = (fe.get("produce_artifact_hash") or fe.get("artifact_sha256") or "").strip()
+    if hd_hash and fe_hash and hd_hash != fe_hash:
+        spec["problems"].append("wp0_handoff.json and freeze event disagree on artifact hash")
+
+    spec_iter = hd.get("iteration_id") or fe.get("iteration_id")
+    if iteration_id and spec_iter and str(spec_iter) != str(iteration_id):
+        spec["problems"].append(
+            f"frozen WP0 iteration_id {spec_iter!r} != current {iteration_id!r}"
+        )
+
+    if not frozen_id:
+        spec["problems"].append("stage switched past WP0 without frozen_wp0_request_id")
+
+    spec.update({
+        "frozen_wp0_request_id": frozen_id,
+        "produce_artifact": hd.get("produce_artifact") or hd.get("artifact")
+        or fe.get("produce_artifact") or fe.get("artifact"),
+        "produce_artifact_hash": hd_hash or fe_hash or None,
+        "review_request_id": (hd.get("review_request_id") or fe.get("review_request_id") or "").strip() or None,
+        "design_path": hd.get("design_path") or fe.get("design_path"),
+        "design_sha256": hd.get("design_sha256") or fe.get("design_sha256"),
+        "plan_path": hd.get("plan_path") or fe.get("plan_path"),
+        "plan_sha256": hd.get("plan_sha256") or fe.get("plan_sha256"),
+    })
+    return spec
+
+
+def _select_current_produce(produce_items, events, frozen_wp0_id=None):
+    """Select unique current produce attempt per WP; preserve superseded items for audit."""
+    explicitly_superseded = {}
+    for event in events:
+        if event.get("kind") in ("supersede", "superseded", "intent_superseded"):
+            old_id = event.get("request_id") or event.get("supersedes_request_id")
+            new_id = event.get("superseded_by") or event.get("current_request_id")
+            if old_id and new_id and old_id != new_id:
+                explicitly_superseded[old_id] = new_id
+    for item in produce_items:
+        raw = item.get("raw") or {}
+        req_id = item.get("request_id")
+        sup_by = item.get("superseded_by") or raw.get("superseded_by")
+        if req_id and sup_by and sup_by != req_id:
+            explicitly_superseded[req_id] = sup_by
+        supersedes = item.get("supersedes_request_id") or raw.get("supersedes_request_id") or raw.get("supersedes")
+        if req_id and supersedes:
+            old_ids = supersedes if isinstance(supersedes, list) else [supersedes]
+            for old_id in old_ids:
+                if old_id and old_id != req_id:
+                    explicitly_superseded[old_id] = req_id
+
+    adopt_index = {}
+    for idx, event in enumerate(events):
+        if event.get("kind") == "adopt" and event.get("request_id"):
+            adopt_index[event["request_id"]] = (idx, _adoption_decision(event))
+
+    by_wp = {}
+    no_wp = []
+    for item in produce_items:
+        wp = (item.get("work_package") or "").strip()
+        if not wp:
+            no_wp.append(item)
+        else:
+            by_wp.setdefault(wp, []).append(item)
+
+    selected = list(no_wp)
+    superseded_audit = []
+    for wp, items in by_wp.items():
+        if wp == "WP0" and frozen_wp0_id is not None:
+            for item in items:
+                if item.get("request_id") != frozen_wp0_id:
+                    superseded_audit.append({
+                        "request_id": item.get("request_id"),
+                        "work_package": wp,
+                        "superseded_by": frozen_wp0_id,
+                    })
+            continue
+        if len(items) == 1:
+            selected.append(items[0])
+            continue
+        candidates = [it for it in items if it.get("request_id") not in explicitly_superseded]
+        if not candidates:
+            candidates = [items[-1]]
+        adopted = [it for it in candidates
+                   if adopt_index.get(it.get("request_id"), (-1, None))[1] == "adopted"]
+        if adopted:
+            winner = max(adopted, key=lambda it: adopt_index.get(it.get("request_id"), (-1, None))[0])
+        else:
+            winner = candidates[-1]
+        selected.append(winner)
+        for item in items:
+            if item.get("request_id") != winner.get("request_id"):
+                superseded_audit.append({
+                    "request_id": item.get("request_id"),
+                    "work_package": wp,
+                    "superseded_by": winner.get("request_id"),
+                })
+    return selected, superseded_audit
+
+
+def _tier(project, explicit=None, attempts=None):
+    source = attempts if attempts is not None else common.all_attempts(project)
+    observed = [item.get("routing_tier") for item in source
                 if item.get("routing_tier") in TIER_ORDER]
     highest = max(observed, key=lambda tier: TIER_ORDER[tier]) if observed else None
     if explicit:
@@ -350,54 +589,48 @@ def _tier(project, explicit=None):
 
 
 def deliver(project, tier=None):
-    resolved, error = _tier(project, tier)
+    all_attempts = common.all_attempts(project)
+    iter_ctx = _current_iteration_context(project)
+    current_attempts = []
+    excluded_old_iteration = []
+    for item in all_attempts:
+        in_scope, reason = _is_current_iteration_attempt(item, project, iter_ctx)
+        if in_scope:
+            current_attempts.append(item)
+        else:
+            excluded_old_iteration.append({"request_id": item.get("request_id"), "reason": reason})
+
+    resolved, error = _tier(project, tier, attempts=current_attempts)
     if error:
         return 5, {"message": error}
-    attempts = common.all_attempts(project)
     events = common.read_events(project)
     problems = []
     notes = []
 
-    produce = [item for item in attempts if item.get("role") == "produce"
-               and item.get("status") == "ok"]
-    valid = []
-    for item in produce:
-        request_id = item["request_id"]
-        wp = (item.get("work_package") or "").strip()
-        artifact = item.get("produce_artifact")
-        if not wp:
-            problems.append(f"{request_id}: produce call has no work package")
-            continue
-        if not artifact or not os.path.isfile(artifact):
-            problems.append(f"{request_id}: produced artifact is missing ({artifact})")
-            continue
-        if not item.get("produce_artifact_hash"):
-            problems.append(f"{request_id}: produce call has no artifact hash")
-            continue
-        if item["produce_artifact_hash"] != common.sha256_file(artifact):
-            problems.append(f"{request_id}: artifact hash no longer matches")
-            continue
-        decision = _adoption(project, request_id)
-        if decision not in ("adopted", "rejected"):
-            problems.append(f"{request_id}: adoption is {decision or 'pending'}")
-            continue
-        valid.append(item)
+    if excluded_old_iteration:
+        notes.append(f"excluded {len(excluded_old_iteration)} old-iteration call record(s) "
+                     f"from current delivery evidence (audit preserved)")
 
     def _adoption_event(request_id):
-        rows = [event for event in events if event.get("kind") == "adopt"
-                and event.get("request_id") == request_id
-                and event.get("decision") == "adopted"]
-        return rows[-1] if rows else None
+        latest = _latest_adoption_event(events, request_id)
+        return latest if _adoption_decision(latest) == "adopted" else None
 
-    def _review_ok(item):
+    def _review_ok(item, required_review_id=None):
         """S/A independent-supervisor chain bound to this exact produce unit."""
-        review_id = item.get("produce_request_id") or ""
         pid = item.get("request_id")
+        if not pid:
+            return None
         related = []
-        for attempt in attempts:
+        for attempt in current_attempts:
+            raw = attempt.get("raw") or {}
             if attempt.get("role") != "review" or attempt.get("status") != "ok":
                 continue
-            if attempt.get("produce_request_id") != pid:
+            if required_review_id and attempt.get("request_id") != required_review_id:
+                continue
+            if not attempt.get("request_id"):
+                continue
+            prod_req = attempt.get("produce_request_id") or raw.get("produce_request_id")
+            if prod_req != pid:
                 continue
             if (attempt.get("work_package") or None) != (item.get("work_package") or None):
                 continue
@@ -408,13 +641,13 @@ def deliver(project, tier=None):
                 continue
             if os.path.normcase(os.path.realpath(art)) != os.path.normcase(os.path.realpath(item["produce_artifact"])):
                 continue
-            if attempt.get("artifact_sha256") != item.get("produce_artifact_hash"):
+            if not attempt.get("artifact_sha256") or attempt.get("artifact_sha256") != item.get("produce_artifact_hash"):
                 continue
             if attempt.get("envelope_sha256") and not os.path.isfile(str(attempt.get("envelope_path") or "")):
                 continue
             if attempt.get("lane") not in (None, "", "codex"):
                 continue
-            if not attempt.get("codex"):
+            if not (attempt.get("codex") if "codex" in attempt else raw.get("codex")):
                 continue
             if common.family_of(attempt.get("model"), project).get("family") != "openai":
                 continue
@@ -430,8 +663,8 @@ def deliver(project, tier=None):
                     continue
             except Exception:  # noqa: BLE001
                 continue
-            binding_path = attempt.get("runner_binding_path")
-            recorded = attempt.get("runner_binding_sha256")
+            binding_path = attempt.get("runner_binding_path") or raw.get("runner_binding_path")
+            recorded = attempt.get("runner_binding_sha256") or raw.get("runner_binding_sha256")
             if binding_path and os.path.isfile(binding_path) and recorded:
                 try:
                     payload = json.load(open(binding_path, encoding="utf-8"))
@@ -447,13 +680,101 @@ def deliver(project, tier=None):
             related.append(attempt)
         return related[0] if related else None
 
+    plan_rows = _plan_rows(project)
+    packages = _plan_work_packages(project)
+    wp0_spec = _wp0_handoff_spec(project, events, packages, plan_rows, current_attempts, iter_ctx)
+    frozen_wp0_id = None
+    frozen_wp0_ok = False
+    if wp0_spec is not None:
+        frozen_wp0_id = wp0_spec.get("frozen_wp0_request_id") or ""
+        problems.extend(wp0_spec.get("problems") or [])
+        if wp0_spec.get("design_sha256"):
+            design_path = wp0_spec.get("design_path") or os.path.join(project, "docs", "hotpatch-v342-design.md")
+            if not os.path.isfile(design_path) or common.sha256_file(design_path) != wp0_spec["design_sha256"]:
+                problems.append("frozen WP0 design_sha256 does not match design document on disk")
+        if wp0_spec.get("plan_sha256"):
+            plan_path = wp0_spec.get("plan_path") or os.path.join(project, common.PLAN_DIR, "plan.md")
+            if not os.path.isfile(plan_path) or common.sha256_file(plan_path) != wp0_spec["plan_sha256"]:
+                problems.append("frozen WP0 plan_sha256 does not match plan.md on disk")
+        if frozen_wp0_id:
+            wp0_item = next(
+                (it for it in current_attempts
+                 if it.get("request_id") == frozen_wp0_id
+                 and it.get("role") == "produce"
+                 and it.get("status") == "ok"),
+                None,
+            )
+            if not wp0_item:
+                problems.append(f"frozen WP0 request {frozen_wp0_id} missing or not ok in current iteration")
+            elif (wp0_item.get("work_package") or "").strip() != "WP0":
+                problems.append(f"frozen WP0 request {frozen_wp0_id} has wrong work_package {wp0_item.get('work_package')!r}")
+            else:
+                art = wp0_item.get("produce_artifact")
+                if not art or not os.path.isfile(art):
+                    problems.append(f"{frozen_wp0_id}: frozen WP0 artifact is missing ({art})")
+                elif wp0_spec.get("produce_artifact") and (
+                    os.path.normcase(os.path.realpath(art))
+                    != os.path.normcase(os.path.realpath(wp0_spec["produce_artifact"]))
+                ):
+                    problems.append(f"{frozen_wp0_id}: frozen WP0 artifact path mismatch")
+                elif not wp0_item.get("produce_artifact_hash"):
+                    problems.append(f"{frozen_wp0_id}: frozen WP0 call has no artifact hash")
+                elif wp0_item["produce_artifact_hash"] != common.sha256_file(art):
+                    problems.append(f"{frozen_wp0_id}: frozen WP0 artifact hash no longer matches disk")
+                elif wp0_spec.get("produce_artifact_hash") and wp0_item["produce_artifact_hash"] != wp0_spec["produce_artifact_hash"]:
+                    problems.append(f"{frozen_wp0_id}: frozen WP0 artifact hash differs from handoff record")
+                else:
+                    wp0_decision = _adoption_decision(_latest_adoption_event(events, frozen_wp0_id))
+                    if wp0_decision != "adopted":
+                        problems.append(f"{frozen_wp0_id}: frozen WP0 adoption is {wp0_decision or 'pending'}")
+                    elif (resolved in ("S", "A") or wp0_spec.get("review_request_id")) and not _review_ok(
+                        wp0_item, required_review_id=wp0_spec.get("review_request_id")
+                    ):
+                        problems.append(f"{frozen_wp0_id}: no matching independent GPT review adopted for frozen WP0")
+                    else:
+                        frozen_wp0_ok = True
+                        notes.append(f"verified frozen WP0 request {frozen_wp0_id}")
+
+    all_produce = [item for item in current_attempts if item.get("role") == "produce"
+                   and item.get("status") == "ok"]
+    produce, superseded_audit = _select_current_produce(all_produce, events, frozen_wp0_id=frozen_wp0_id)
+    if superseded_audit:
+        notes.append(f"excluded {len(superseded_audit)} superseded same-iteration produce call(s) "
+                     f"(audit preserved)")
+
+    valid = []
+    for item in produce:
+        request_id = item.get("request_id")
+        if not request_id:
+            problems.append("produce call has no request_id")
+            continue
+        wp = (item.get("work_package") or "").strip()
+        artifact = item.get("produce_artifact")
+        if not wp:
+            problems.append(f"{request_id}: produce call has no work package")
+            continue
+        if not artifact or not os.path.isfile(artifact):
+            problems.append(f"{request_id}: produced artifact is missing ({artifact})")
+            continue
+        if not item.get("produce_artifact_hash"):
+            problems.append(f"{request_id}: produce call has no artifact hash")
+            continue
+        if item["produce_artifact_hash"] != common.sha256_file(artifact):
+            problems.append(f"{request_id}: artifact hash no longer matches")
+            continue
+        decision = _adoption_decision(_latest_adoption_event(events, request_id))
+        if decision != "adopted":
+            problems.append(f"{request_id}: adoption is {decision or 'pending'}")
+            continue
+        valid.append(item)
+
     if resolved in ("S", "A"):
         for item in valid:
             if not _review_ok(item):
                 problems.append(f"{item['request_id']}: no matching independent GPT review "
                                 f"adopted for this produced unit")
 
-    if resolved in ("S", "A") and not valid:
+    if resolved in ("S", "A") and not valid and not frozen_wp0_ok:
         deviation = [event for event in events if event.get("kind") == "deviation"
                      and event.get("after") in ("S", "A")
                      and event.get("approval_ref")
@@ -469,7 +790,6 @@ def deliver(project, tier=None):
                             f"`review_budget.py waive`)")
 
     if valid:
-        packages = _plan_work_packages(project)
         for item in valid:
             wp = item["work_package"]
             if not packages:
@@ -485,7 +805,7 @@ def deliver(project, tier=None):
                                 f"({packages[wp]})")
 
     by_milestone = {}
-    for item in attempts:
+    for item in current_attempts:
         if item.get("role") in REVIEW and item.get("milestone"):
             by_milestone.setdefault(item["milestone"], []).append(item)
     for milestone, items in by_milestone.items():
@@ -511,10 +831,14 @@ def deliver(project, tier=None):
 
     summary = {
         "tier": resolved,
-        "attempts": len(attempts),
-        "review_calls": sum(1 for item in attempts if item.get("role") in REVIEW),
+        "attempts": len(all_attempts),
+        "current_attempts": len(current_attempts),
+        "review_calls": sum(1 for item in current_attempts if item.get("role") in REVIEW),
         "produce_calls": len(produce),
-        "valid_produce_units": len(valid),
+        "valid_produce_units": len(valid) + (1 if frozen_wp0_ok else 0),
+        "excluded_old_iteration_calls": excluded_old_iteration,
+        "superseded_produce_calls": superseded_audit,
+        "frozen_wp0_request_id": frozen_wp0_id,
         "notes": notes,
         "problems": problems,
     }
