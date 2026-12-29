@@ -24,21 +24,24 @@ Production calls were being copied from the environment probe, which used
 ## The runner
 
 ```bash
-python scripts/run_gpt.py --prompt-file prompt.txt --cd _work --role produce \
-    --work-package WP2 --produce-artifact _work/out/api.py --request-id R20261028-01 \
-    --sandbox workspace-write --output _work/payload.md --timeout 1200
+python scripts/run_gpt.py --prompt-file _work/review/plan_brief.md --cd _work \
+    --request-id R20261229-01 --role plan-review --milestone M1 --sandbox read-only \
+    --schema assets/result.schema.json --envelope _work/review/plan_env.yaml \
+    --output _work/review/plan_payload.json --result-path _work/review/plan_result.json \
+    --timeout 1200
 ```
 
 | Rule | Detail |
 |---|---|
-| Semantic role | `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce`. v3.4.0 policy denies GPT `plan` and `produce`: DeepSeek is the execution supervisor/planner, and production belongs to Gemini or the DSH lead |
-| Plan gate | GPT is the strategic advisor that independently reviews DeepSeek's plan; `plan` is refused before launch in v3.4.0 |
-| Review gate | `review`/`plan-review` require `--schema`, `--envelope`, `--result-path` and `--milestone`; a third round needs `--why-unclosed` |
+| Semantic role | `review`, `plan-review` or `probe`; omitted = `review` if `--schema` else `produce`. **v3.4.2 policy** denies GPT `plan` and `produce` (and remediation): **DeepSeek** is the **pure execution supervisor** (never produces), **Gemini** is the **sole producer**, and **GPT** is the **independent supervisor & strategic advisor** |
+| Plan gate | GPT independently reviews DeepSeek's plan via `plan-review` (`plan-review` excludes the planner family); `plan` is refused before launch (`policy_denied`) |
+| Review & delivery-check gate | `review`/`plan-review` require `--schema`, `--envelope`, `--result-path` and `--milestone`; a third round needs `--why-unclosed`. Board-governed `review` also enforces a confirmed DeepSeek lightweight 4-check `delivery_check` pass (`verdict: "pass"`) and matching `board_task`, `board_node`, `attempt`, `produce_request_id`, and live `artifact`/`version_hash` |
+| Write boundary | `review` and `plan-review` run `--sandbox read-only`; GPT writes **no** workspace or result files (`--output` and `--result-path` are captured and validated by the runner) |
 | Persistent by default | no `--ephemeral`; `--probe`/`--role probe` is the only ephemeral path, text-only, never adoptable |
 | Runtime path | newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`; a `bin/<hash>/` literal is a defect |
 | Explicit model + effort | `-m <model>` and `-c model_reasoning_effort=<effort>` always passed, defaulting to `~/.codex/config.toml` |
-| Review calls carry a schema | `--schema assets/result.schema.json`; free-text production calls must **not** pass one |
-| Strict derivation | the runner converts the contract to codex strict mode (`additionalProperties: false`, all-required); `--schema-raw` bypasses it |
+| Review calls carry a schema | `--schema assets/result.schema.json`; free-text calls must **not** pass one |
+| Strict derivation | `schema_for_codex.py` converts the contract to codex strict mode (`additionalProperties: false`, all-required, omitting runner-only `_final_message`/`_runner_meta`); `--schema-raw` bypasses it |
 | Result capture | `--output` (payload) then `--result-path`; the runner copies and validates, the reviewer writes nothing |
 | Facts freshness | the runner rehashes the facts pack named by the envelope immediately before launch |
 | Identity | a pin naming another root/disk refuses the call; re-pin first |
@@ -142,13 +145,18 @@ with open(path, "w", encoding="utf-8-sig", newline="\r\n") as fh:
     fh.write(script)
 ```
 
-> **v3.4.1 identity:** DeepSeek is execution supervisor plus specialist development/integration engineer; Gemini is primary production engineer plus technical research/solution design engineer (and remediates its own work); GPT is independent supervisor plus strategic advisor and does not plan, produce or remediate by default; the human retains major decisions and final approval. `review` and `plan-review` are fixed to the GPT codex lane; `plan-review` excludes the planner family. Protected families openai/deepseek/google have no HTTP second path (the legacy `allowProtectedFamily` flag unlocks nothing).
+> **v3.4.2 role & pure-supervisor boundary:**
+> - **DeepSeek (`V4.1 Flash` / `Thinking`)** is the **pure execution supervisor**: owns demand breakdown, WP scheduling/planning, board maintenance, task dispatch/handoff, lightweight 4-check `delivery-check` (`task_completed`, `artifacts_complete`, `basic_requirements_covered`, `verification_evidence_submitted`), progress tracking, blocker reporting, and delivery summary. DeepSeek **never** produces requirements analysis, designs, code, tests, docs, or integration, and **never** takes over production when Gemini is unavailable (`deepseek_production_forbidden`).
+> - **Gemini (`4 Hydrogen`, Medium; `4 Carbon`, High for complex tasks)** is the **sole producer** (`primary_production_engineer + technical_research_and_design_engineer`) and remediates its own designs, docs, and code directly after GPT review; DeepSeek only relays findings and tracks remediation, and does not perform a second deep review after GPT passes.
+> - **GPT (`6.2 Sol`, complex tasks `6.3 Astra`)** is the **independent supervisor & strategic advisor**: owns independent `plan-review` and `review` only (`review`/`plan-review` are fixed to the GPT `codex:` lane; `plan-review` excludes the planner family). GPT **never** plans, produces, or remediates—even under `fallback_reason` (`unavailable` / `quota_exhausted` / `repeated_failure`, which is audit/error classification only). The human retains major decisions and final approval.
+> - **Write & network boundaries:** GPT reviews run `--sandbox read-only` and write no workspace or result files (`run_gpt.py` writes `--output` and `--result-path`). Protected families `openai`/`deepseek`/`google` have no HTTP second path (`allowProtectedFamily` unlocks nothing).
 >
-> **v3.4.1 persistent GPT sessions:** `_work/agents/gpt/` keeps an independent context capsule and
+> **v3.4.2 persistent GPT sessions:** `_work/agents/gpt/` keeps an independent context capsule and
 > thread binding per workspace and exact model. Calls use `codex -a never exec ...` and, when valid,
 > `resume <thread_id>`; new threads are limited to `--new-session-reason`
 > `initial|model_switch|context_full|session_error|task_isolation`, while probes stay ephemeral and
 > never touch persistent state. `-a never` only removes repeated prompts inside the sandbox;
-> reviews stay `--sandbox read-only` and GPT `produce`/`plan` remain policy-denied.
+> reviews stay `--sandbox read-only`, GPT `produce`/`plan` remain policy-denied, and board-governed
+> reviews enforce confirmed `delivery_check` + claim/envelope binding (`_work/agents/gpt/locks/`).
 > After launch the actual model is verified only from this call's newly appended rollout
 > `turn_context.model`; missing, ambiguous, conflicting or mismatched records fail closed.
