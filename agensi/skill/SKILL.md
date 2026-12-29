@@ -2,7 +2,7 @@
 name: Multi-Model Coordination
 description: Run one deliverable across two or more models without losing control - let the execution supervisor own the plan and dispatch, hand work over with an envelope, require an independent reviewer from a different model family, gate on evidence instead of opinion, and keep a decision trail. Covers routing, parallel producers, independent review, plan gates, review budgets, failure handling, and safe version iteration.
 summary: Decide who produces, who reviews, and when a review actually counts - for GPT, Claude, Gemini, DeepSeek, Qwen, Kimi and local models.
-version: 3.4.1
+version: 3.4.2
 tags:
   - agents-orchestration
   - llm-ops
@@ -53,7 +53,7 @@ pre-flight check below.
 | Role | Owns | Must not |
 |---|---|---|
 | **Human owner** | Goals, constraints, major decisions and final approval | Let a model substitute for final approval |
-| **Execution supervisor (lead)** | The deliverable, executable plan, task decomposition, dispatch, integration, final message to the human | Sign off a plan or unit it produced itself |
+| **Execution supervisor (lead)** | Deliverable governance, executable plan, task decomposition, dispatch, lightweight delivery-check, tracking, final message to the human | Produce artifacts or take over producer work; sign off a plan or unit it produced itself |
 | **Producer** | One work package, one artifact path | Review or approve its own artifact |
 | **Reviewer / strategic advisor** | An independent verdict on a specific, hashed version of a plan or artifact; risks and alternatives | Write files; review without an envelope; produce by default |
 | **Dispatcher** | Routing, retries, budgets, stop lines | Quietly widen scope or budget |
@@ -234,12 +234,12 @@ your agent can follow it with its own model and subagent tools, with no install.
 
 ## 中文速览
 
-多模型协作的可移植协议层：一个 lead 负责交付；技术方案由执行主管制定并由独立战略顾问审查；评审必须来自不同模型家族；
+多模型协作的可移植协议层：一个纯执行主管 lead 负责治理、调度计划、看板与轻量交付检查（`delivery-check`），不生产、不集成、不接管产物；唯一生产者负责技术方案、代码、测试、文档、发布集成与自身整改；独立战略顾问（不同模型家族）负责方案与产物评审；
 没有信封不评审；没有 schema 结果不采纳；评审只读、不写文件；版本用 hash + mtime 锁定；
 有测试证据才交付；评审轮次、格式轮次、重试次数都有硬上限；失败即停，绝不降级继续。
 完整工具链（DSH 插件，MIT）见仓库。
 
 
-## v3.4.0 role positioning
+## v3.4.2 role positioning
 
-DeepSeek is execution supervisor plus specialist development/integration engineer (V4.1 Flash / Thinking); Gemini is primary production engineer plus technical research/solution design engineer, and remediates its own designs/documents/code, through the local Antigravity app (`gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon); GPT is independent supervisor/strategic advisor (`gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) and does not plan, produce or remediate by default; the human project owner retains major decisions and final approval. `plan-review` must exclude the actual planner family.
+DeepSeek (`dsh:*`, V4.1 Flash / Thinking) is **pure execution supervisor** (`production_share: 0.0`): it owns requirements governance, scheduling/development plan and WP table, task decomposition/dispatch, board maintenance, lightweight `delivery-check` (format, path, hash, test-evidence presence before GPT review), progress tracking, and final delivery summary, and **never** produces requirements analysis, design, code, tests, docs, or release/integration, nor silently falls back or takes over Gemini's work when Gemini is unavailable. Gemini (`gemini:*`, local Antigravity app, `gemini:auto`, Gemini 4 Hydrogen Low/Medium → Gemini 4 Carbon) is **sole production engineer and technical research/solution design engineer** (`production_share: 1.0`), owning technical research, solution design, implementation, tests, release/integration, and producer-owned remediation of its own designs/documents/code. GPT (`codex:*`, `gpt-6.2-sol` Low/Medium → `gpt-6.3-astra`) is **independent supervisor and strategic advisor** (`plan-review`, `review`, strategic risk advice) and does not plan, produce, or remediate by default; `plan-review` must exclude the actual planner family. The human project owner retains L1/L2 major decisions, approvals, and final acceptance.
