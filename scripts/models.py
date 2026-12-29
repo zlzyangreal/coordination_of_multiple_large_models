@@ -1266,6 +1266,33 @@ def cmd_use(args):
     return 0
 
 
+def _legacy_deepseek_produce_value(project):
+    """Return the effective raw ``roles.produce`` value if it targets ``dsh`` before normalization."""
+    raw_produce = None
+    has_raw = False
+    for path in (cfg_mod.user_paths()["config"], cfg_mod.paths(project)["config"]):
+        data = _read_raw(path)
+        roles = data.get("roles")
+        if isinstance(roles, dict) and "produce" in roles:
+            val = roles["produce"]
+            if has_raw and isinstance(raw_produce, dict) and isinstance(val, dict):
+                raw_produce = cfg_mod._merge(raw_produce, val)
+            else:
+                raw_produce = val
+            has_raw = True
+    if not has_raw:
+        return None
+    if isinstance(raw_produce, str):
+        candidate = raw_produce.strip()
+    elif isinstance(raw_produce, dict):
+        candidate = str(raw_produce.get("model") or "").strip()
+    else:
+        return None
+    if candidate == "dsh" or candidate.startswith("dsh:"):
+        return candidate
+    return None
+
+
 def cmd_route(args):
     cfg, _ = load(args)
     project = project_of(args)
@@ -1276,6 +1303,13 @@ def cmd_route(args):
         if producer is None:
             return fail(f"--producer {args.producer!r} is not in the catalog", 2)
         exclude.add(producer["family"])
+    if args.role == "produce" and not args.pin:
+        legacy_produce = _legacy_deepseek_produce_value(project)
+        if legacy_produce:
+            allowed = model_route.cfg_mod.ROLE_LANES.get("produce") or ()
+            return fail(
+                f"policy_denied: role 'produce' is restricted to lane(s) "
+                f"{', '.join(allowed)}; configured {legacy_produce!r} is not allowed", 2)
     try:
         needs = _needs_from_args(args)
         plan = model_route.route(cfg, state, args.role, needs=needs,
@@ -1283,7 +1317,8 @@ def cmd_route(args):
                                  project=project, read_quota=not args.no_quota,
                                  allow_unknown_family=args.allow_unknown_family)
     except model_route.RouteError as exc:
-        return fail(str(exc), 3)
+        code = 2 if (args.role == "produce" and "policy_denied" in str(exc)) else 3
+        return fail(str(exc), code)
     if _json(args):
         emit(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
@@ -2055,7 +2090,10 @@ def cmd_call(args):
     if not args.role and (args.schema or args.envelope or args.result_path):
         return fail("review flags require an explicit --role review|plan-review; an "
                     "omitted role is production and runs the plan gate", 2)
-    effective_role = args.role or "produce"
+    effective_role = (args.role or "produce").strip()
+    if effective_role not in model_route.ROLE_NAMES and effective_role != "probe":
+        return fail(f"policy_denied: unknown role {effective_role!r} "
+                    f"(known: {', '.join(model_route.ROLE_NAMES)}, probe)", 2)
 
     entries = model_route.catalog(cfg, state, project)
     if args.model and effective_role != "probe":
@@ -2072,6 +2110,7 @@ def cmd_call(args):
         try:
             if effective_role == "produce":
                 chain_model_ids, _, _ = model_route.chain_models(args.chain, cfg)
+                has_gemini_link = False
                 for mid in chain_model_ids:
                     chain_entry = model_route.find(entries, mid)
                     chain_lane = (chain_entry.get("lane") if chain_entry is not None
@@ -2082,16 +2121,43 @@ def cmd_call(args):
                             f"policy_denied: role {effective_role!r} is restricted to "
                             f"lane(s) {', '.join(allowed)}; chain {args.chain!r} "
                             f"routes production to {mid!r}", 2)
-            plan = model_route.plan_chain(args.chain, cfg, state, project,
-                                          read_quota=not args.no_quota)
+                    if chain_lane == "gemini":
+                        has_gemini_link = True
+                if not has_gemini_link:
+                    allowed = model_route.cfg_mod.ROLE_LANES.get(effective_role) or ()
+                    return fail(
+                        f"policy_denied: role {effective_role!r} is restricted to "
+                        f"lane(s) {', '.join(allowed)}; chain {args.chain!r} has no "
+                        f"Gemini link", 2)
+            plan = model_route.plan_chain(
+                args.chain, cfg, state, project,
+                read_quota=not args.no_quota,
+                role=(effective_role if effective_role != "probe" else None),
+            )
         except model_route.RouteError as exc:
             return fail(str(exc), 2 if "policy_denied" in str(exc) else 3)
         dropped = plan["dropped"]
         links = plan["links"]
         if not links:
             detail = "; ".join(f"{row['id']}: {row['reason']}" for row in dropped)
+            if effective_role == "produce":
+                return fail(
+                    f"gemini_unavailable: chain {args.chain!r} has no usable Gemini "
+                    f"link (owner remains 'gemini'; fallback to dsh is forbidden): "
+                    f"{detail}", 3)
+            if dropped and all(str(row.get("reason") or "").startswith("policy_denied:")
+                               for row in dropped):
+                return fail(f"policy_denied: chain {args.chain!r} has no allowed link "
+                            f"({detail})", 2)
             return fail(f"chain {args.chain!r} has no usable link ({detail})", 3)
     elif args.role and args.role != "probe":
+        if effective_role == "produce":
+            legacy_produce = _legacy_deepseek_produce_value(project)
+            if legacy_produce:
+                allowed = model_route.cfg_mod.ROLE_LANES.get("produce") or ()
+                return fail(
+                    f"policy_denied: role 'produce' is restricted to lane(s) "
+                    f"{', '.join(allowed)}; configured {legacy_produce!r} is not allowed", 2)
         try:
             exclude_families = list(_parse_csv(args.exclude_family))
             if getattr(args, "producer", None):
@@ -2112,10 +2178,15 @@ def cmd_call(args):
         if entry is None:
             return fail(f"{args.model!r} is not in the catalog; `models.py list`", 2)
         if not entry.get("usable"):
+            reason = str(entry.get("reason") or "")
+            if effective_role == "produce" and entry.get("lane") == "gemini":
+                return fail(
+                    f"gemini_unavailable: {args.model!r} is unusable "
+                    f"(owner remains 'gemini'; fallback to dsh is forbidden): {reason}",
+                    3)
             # A direct id is not a bypass: the same eligibility rules as routing.
             # A spent budget or a cooldown is "nothing usable" (3); a protected
             # row or a missing credential is a refusal (2).
-            reason = str(entry.get("reason") or "")
             code = 3 if ("limit reached" in reason or "cooling" in reason) else 2
             return fail(f"{args.model!r} is not usable: {reason}", code)
         links = [entry]
