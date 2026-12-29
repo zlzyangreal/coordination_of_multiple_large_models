@@ -29,8 +29,10 @@ independent supervisor and strategic advisor (plan/code review, never remediatio
 human project owner retains major decisions and final approval. GPT never plans or produces
 by default.
 """
+import json
 import os
 import sys
+from datetime import timedelta
 
 import model_config as cfg_mod
 import model_registry as registry
@@ -172,12 +174,255 @@ def _caps(record, model_id, setting):
     return caps
 
 
-def _gemini_block_reason(lane_cfg, state, slug=None):
+_GEMINI_EFFORT_TO_MODEL = {
+    "low": "gemini-4-hydrogen-low",
+    "medium": "gemini-4-hydrogen-medium",
+    "high": "gemini-4-carbon-high",
+}
+_GEMINI_MODEL_TO_EFFORT = {
+    "gemini-4-hydrogen-low": "low",
+    "gemini-4-hydrogen-medium": "medium",
+    "gemini-4-carbon-medium": "medium",
+    "gemini-4-carbon-high": "high",
+}
+_GEMINI_QUOTA_TTL_SECONDS = 900
+
+
+def _resolve_gemini_model(slug=None, effort=None):
+    """Resolve a Gemini catalog slug and effort to the concrete runner model ID."""
+    try:
+        import antigravity_local as ag  # noqa: PLC0415
+        resolved_model, resolved_effort, _source = ag.resolve_model(slug or "auto", effort)
+        return resolved_model, resolved_effort, None
+    except ImportError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        return None, _text(effort).lower() or None, str(exc)
+
+    raw_model = _text(slug) or "auto"
+    raw_effort = _text(effort).lower() or None
+    if raw_model in ("auto", "gemini:auto"):
+        resolved_effort = raw_effort or "medium"
+        if resolved_effort not in _GEMINI_EFFORT_TO_MODEL:
+            return None, resolved_effort, f"effort_model_mismatch: unsupported effort {effort!r} for gemini:auto"
+        return _GEMINI_EFFORT_TO_MODEL[resolved_effort], resolved_effort, None
+    model_id = raw_model.split(":", 1)[1] if raw_model.startswith("gemini:") else raw_model
+    if model_id not in _GEMINI_MODEL_TO_EFFORT:
+        return model_id, raw_effort, f"effort_model_mismatch: unknown Gemini model {raw_model!r}"
+    model_effort = _GEMINI_MODEL_TO_EFFORT[model_id]
+    if raw_effort and raw_effort != model_effort:
+        return model_id, model_effort, f"effort_model_mismatch: model {model_id} requires effort {model_effort}, got {raw_effort}"
+    return model_id, model_effort, None
+
+
+def _gemini_quota_active(quota_entry, now):
+    """Return True if a state['quota']['gemini'] entry is active (not expired) and exhausted."""
+    if not isinstance(quota_entry, dict):
+        return False
+    quota_data = quota_entry.get("data") if "data" in quota_entry else quota_entry
+    if not isinstance(quota_data, dict):
+        return False
+    for key in ("until", "reset_at", "resetAt", "expires_at", "expiresAt"):
+        ts = cfg_mod.parse_ts(quota_data.get(key) or quota_entry.get(key))
+        if ts is not None:
+            if ts <= now:
+                return False
+            break
+    else:
+        at_ts = cfg_mod.parse_ts(quota_entry.get("at") or quota_data.get("at"))
+        if at_ts is not None:
+            ttl = quota_entry.get("ttlSeconds") or quota_data.get("ttlSeconds") or _GEMINI_QUOTA_TTL_SECONDS
+            try:
+                ttl_s = float(ttl)
+            except (TypeError, ValueError):
+                ttl_s = _GEMINI_QUOTA_TTL_SECONDS
+            if (now - at_ts).total_seconds() >= max(0.0, ttl_s):
+                return False
+    remaining = quota_data.get("remaining")
+    return bool(
+        quota_data.get("exhausted") is True
+        or quota_data.get("tier") in ("exhausted", "blocked")
+        or (isinstance(remaining, (int, float)) and remaining <= 0)
+    )
+
+
+def _classify_gemini_failure(status, error_text):
+    """Classify a Gemini runner failure into (scope, kind, cooldown_seconds) or None if non-availability."""
+    status_l = _text(status).lower()
+    err_l = _text(error_text).lower()
+    if status_l in ("schema-invalid", "model-mismatch", "incomplete"):
+        return None
+    for marker in ("plan gate", "workspace is dirty", "authority", "policy_denied",
+                   "--work-package", "--produce-artifact", "effort_model_mismatch"):
+        if marker in err_l:
+            return None
+    for marker in ("insufficient_quota", "quota_exhausted", "quota", "exhausted", "limit reached", "billing"):
+        if marker in err_l:
+            return ("lane", "quota_exhausted", 900)
+    for marker, kind, secs in (
+        ("location_cn", "location_cn", 300),
+        ("egress_unverified", "egress_unverified", 300),
+        ("not_running", "not_running", 300),
+        ("instance_invalid", "instance_invalid", 300),
+        ("auth_required", "auth", 3600),
+        ("unauthorized", "auth", 3600),
+        ("permission", "permission", 3600),
+    ):
+        if marker in err_l:
+            return ("lane", kind, secs)
+    for marker in ("429", "rate_limit", "rate limit", "too many requests", "resource_exhausted", "resource exhausted"):
+        if marker in err_l:
+            return ("model", "rate_limit", 900)
+    if status_l == "timeout" or "timeout" in err_l or "timed out" in err_l:
+        return ("model", "timeout", 60)
+    return ("model", "runner_failure", 120)
+
+
+def _gemini_runner_block_reason(project, resolved_model, now=None):
+    """Inspect runner call records and model_calls.jsonl for active Gemini failures/cooldowns."""
+    if not project:
+        return None
+    now = now or cfg_mod.now_utc()
+    events = []
+    seen_requests = set()
+
+    calls_dir = os.path.join(os.path.abspath(project), "_work", "calls")
+    if os.path.isdir(calls_dir):
+        try:
+            candidates = []
+            with os.scandir(calls_dir) as it:
+                for entry in it:
+                    if (entry.is_file() and entry.name.endswith(".json")
+                            and not entry.name.endswith(".binding.json")):
+                        try:
+                            candidates.append((entry.stat().st_mtime, entry.path))
+                        except OSError:
+                            continue
+            candidates.sort(reverse=True)
+            for _mtime, path in candidates[:32]:
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        rec = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(rec, dict) or rec.get("lane") != "gemini":
+                    continue
+                ts = cfg_mod.parse_ts(rec.get("finished_at") or rec.get("started_at"))
+                if ts is None:
+                    continue
+                req_id = _text(rec.get("request_id"))
+                if req_id:
+                    seen_requests.add(req_id)
+                rec_model = _text(rec.get("resolved_model"))
+                if not rec_model:
+                    rec_model, _, _ = _resolve_gemini_model(
+                        rec.get("requested_model") or rec.get("model") or "auto",
+                        rec.get("effort"),
+                    )
+                events.append((ts, 1, {
+                    "status": rec.get("status"),
+                    "model": rec_model,
+                    "error": rec.get("error") or "",
+                    "until": rec.get("until") or rec.get("reset_at") or rec.get("resetAt"),
+                    "cooldown": rec.get("cooldown_seconds") or rec.get("cooldownSeconds") or rec.get("retry_after"),
+                }))
+        except OSError:
+            pass
+
+    calls_log = cfg_mod.paths(project)["calls"]
+    if os.path.isfile(calls_log):
+        try:
+            with open(calls_log, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                tail = fh.read().decode("utf-8", errors="replace").splitlines()
+            for line in tail[-64:]:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("lane") != "gemini":
+                    continue
+                req_id = _text(row.get("requestId"))
+                if req_id and req_id in seen_requests:
+                    continue
+                ts = cfg_mod.parse_ts(row.get("ts"))
+                if ts is None:
+                    continue
+                rec_model = _text(row.get("resolvedModel"))
+                if not rec_model:
+                    rec_model, _, _ = _resolve_gemini_model(row.get("model") or "auto", row.get("effort"))
+                events.append((ts, 0, {
+                    "status": row.get("status"),
+                    "model": rec_model,
+                    "error": row.get("message") or row.get("error") or "",
+                    "until": row.get("until") or row.get("reset_at"),
+                    "cooldown": row.get("cooldownSeconds") or row.get("cooldown_seconds"),
+                }))
+        except OSError:
+            pass
+
+    if not events:
+        return None
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    lane_block = None
+    model_blocks = {}
+    for ts, _prio, info in events:
+        st = _text(info.get("status")).lower()
+        mod = info.get("model")
+        if st == "ok":
+            lane_block = None
+            if mod:
+                model_blocks.pop(mod, None)
+            continue
+        if st not in ("failed", "timeout"):
+            continue
+        classified = _classify_gemini_failure(st, info.get("error"))
+        if not classified:
+            continue
+        scope, kind, default_cd = classified
+        until_ts = cfg_mod.parse_ts(info.get("until"))
+        if until_ts is None:
+            cd_raw = info.get("cooldown")
+            try:
+                cd_s = max(0, int(cd_raw)) if cd_raw is not None else default_cd
+            except (TypeError, ValueError):
+                cd_s = default_cd
+            until_ts = ts + timedelta(seconds=cd_s)
+        detail = _text(info.get("error"))
+        if scope == "lane" or not mod:
+            lane_block = (until_ts, kind, detail)
+        else:
+            model_blocks[mod] = (until_ts, kind, detail)
+
+    if lane_block and lane_block[0] > now:
+        left = max(1, int((lane_block[0] - now).total_seconds()))
+        suffix = f": {lane_block[2]}" if lane_block[2] else ""
+        return f"cooling down for {cfg_mod.seconds_to_text(left)} after {lane_block[1]}{suffix}"
+    if resolved_model and resolved_model in model_blocks:
+        until_ts, kind, detail = model_blocks[resolved_model]
+        if until_ts > now:
+            left = max(1, int((until_ts - now).total_seconds()))
+            suffix = f": {detail}" if detail else ""
+            return f"model cooling down for {cfg_mod.seconds_to_text(left)} after {kind}{suffix}"
+    return None
+
+
+def _gemini_block_reason(lane_cfg, state, slug=None, effort=None, project="."):
     """Return a blocking reason if Gemini is over budget, cooling, in error, or quota-exhausted."""
+    now = cfg_mod.now_utc()
     budget = cfg_mod.budget_block(lane_cfg, state, "gemini")
     if budget:
         return budget
-    lane_cooling = cfg_mod.cooling(state, "gemini")
+    resolved_model, _resolved_effort, resolve_err = _resolve_gemini_model(slug, effort)
+    if resolve_err:
+        return resolve_err
+    lane_cooling = cfg_mod.cooling(state, "gemini", now=now)
     if lane_cooling:
         health = cfg_mod.provider_health(state, "gemini")
         return (
@@ -190,23 +435,19 @@ def _gemini_block_reason(lane_cfg, state, slug=None):
         reason = health.get("reason") or "gemini lane is in error state"
         return f"{kind}: {reason}"
     quota_entry = (state.get("quota") or {}).get("gemini")
-    quota_data = (quota_entry.get("data")
-                  if isinstance(quota_entry, dict) and "data" in quota_entry
-                  else quota_entry)
-    if isinstance(quota_data, dict):
-        remaining = quota_data.get("remaining")
-        if (quota_data.get("exhausted") is True
-                or quota_data.get("tier") in ("exhausted", "blocked")
-                or (isinstance(remaining, (int, float)) and remaining <= 0)):
-            return "gemini quota exhausted"
-    if slug:
-        model_cooling = cfg_mod.cooling(state, "gemini", slug)
+    if _gemini_quota_active(quota_entry, now):
+        return "gemini quota exhausted"
+    if resolved_model:
+        model_cooling = cfg_mod.cooling(state, "gemini", resolved_model, now=now)
         if model_cooling:
-            model_health = (state.get("models", {}).get(f"gemini/{slug}") or {})
+            model_health = (state.get("models", {}).get(f"gemini/{resolved_model}") or {})
             return (
                 f"model cooling down for {cfg_mod.seconds_to_text(model_cooling)} "
                 f"after {model_health.get('kind') or 'a failure'}"
             )
+    runner_block = _gemini_runner_block_reason(project, resolved_model, now=now)
+    if runner_block:
+        return runner_block
     return None
 
 
@@ -230,11 +471,16 @@ def catalog(cfg, state, project="."):
         for slug in lane_cfg.get("models") or ["auto"]:
             slug = _text(slug) or "auto"
             effort = efforts.get(slug) or lane_cfg.get("effort")
-            if lane == "gemini" and slug == "auto":
-                effort = effort or "medium"
+            resolved_model = None
+            if lane == "gemini":
+                resolved_model, resolved_effort, _ = _resolve_gemini_model(slug, effort)
+                if slug == "auto":
+                    effort = effort or "medium"
+                elif effort is None and resolved_effort:
+                    effort = resolved_effort
             reason = None if enabled else f"lane {lane!r} is disabled"
             if reason is None and lane == "gemini":
-                reason = _gemini_block_reason(lane_cfg, state, slug)
+                reason = _gemini_block_reason(lane_cfg, state, slug=slug, effort=effort, project=project)
             entry = {
                 "id": f"{lane}:{slug}",
                 "lane": lane,
@@ -250,6 +496,7 @@ def catalog(cfg, state, project="."):
                           else slug),
                 "format": "cli",
                 "effort": effort,
+                **({"resolvedModel": resolved_model} if lane == "gemini" else {}),
                 "source": "default" if slug == "auto" else "config",
                 "configured": enabled,
                 "usable": enabled and reason is None,
@@ -854,9 +1101,15 @@ def plan_chain(name, cfg, state, project=".", read_quota=True, role=None):
         if not entry.get("usable"):
             dropped.append({"id": model_id, "reason": entry.get("reason")})
             continue
-        cooling = 0 if entry["lane"] in ("codex", "dsh") else \
-            cfg_mod.cooling(state, entry["provider"],
-                            None if entry["model"] is None else entry["model"])
+        if entry["lane"] in ("codex", "dsh"):
+            cooling = 0
+        elif entry["lane"] == "gemini":
+            resolved_model = entry.get("resolvedModel") or _resolve_gemini_model(
+                entry.get("model") or "auto", entry.get("effort"))[0]
+            cooling = cfg_mod.cooling(state, "gemini", resolved_model)
+        else:
+            cooling = cfg_mod.cooling(state, entry["provider"],
+                                      None if entry["model"] is None else entry["model"])
         if cooling:
             dropped.append({"id": model_id,
                             "reason": f"cooling down for {cfg_mod.seconds_to_text(cooling)}"})
