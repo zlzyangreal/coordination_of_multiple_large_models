@@ -1,18 +1,16 @@
 {
-  "version": "3.4.0",
-  "source": "SKILL.md v3.4.0 (rules 1/9/11/17/20/21/22/25 amended under approval; all other rules verbatim from v3.3.0/v2.4.0)",
-  "parent_baseline_sha256": "1b82385525d95f6ff858b7eb75eb992bf524d804275b1d294ebbb560bdbcff0f",
+  "version": "3.4.2",
+  "source": "SKILL.md v3.4.2 (rules 1/9/11/17/21/25 amended under approval; all other rules verbatim from v3.4.1/v3.3.0/v2.4.0)",
+  "parent_baseline_sha256": "a361dc3247eae9b568df1220f6af08eb1725d2465e1aa182cd59bb07335920f5",
   "v24_baseline_sha256": "da4dd9d490f2950f28cd55fd7fe5cfff77504fd986fe088071e671ee8653b482",
-  "baseline_sha256": "81790ab4a2985a9c1c81344ae97298754bd7c564679cf9ffb962bd0e7c9a154d",
-  "approval_sha256": "68be79c97d1203f5530fc67c7bd967f5d32be929a740bde6b90f7cdfba3c1e2c",
+  "baseline_sha256": "653e8022d1827fb71fc006b55914436a48c902b13dfa94231af837286960684a",
+  "approval_sha256": "2ecc3c7ba287a727e9814bf6b068e8cf388d7a789761d623795c3c603d88c446",
   "amended_rules": [
     1,
     9,
     11,
     17,
-    20,
     21,
-    22,
     25
   ],
   "rules": [
@@ -22,7 +20,7 @@
       "mechanism": [
         "prompt"
       ],
-      "text": "The human project owner retains major decisions and final approval. One lead — the DeepSeek execution supervisor — owns the deliverable; other models are roles, not co-commanders."
+      "text": "The human project owner retains major decisions and final approval. One lead — the DeepSeek execution supervisor — owns governance, scheduling, board maintenance, dispatch, lightweight `delivery-check`, tracking and delivery summary, and never produces artifacts; other models are roles, not co-commanders."
     },
     {
       "id": 2,
@@ -87,7 +85,7 @@
       "mechanism": [
         "python"
       ],
-      "text": "GPT review/plan-review goes through `scripts/run_gpt.py`; Gemini production through `scripts/run_gemini.py`; DeepSeek planning, supervision and production stay in the DSH host session. No protected path uses an ephemeral production call. An ephemeral call leaves an incomplete audit trail; `--probe` is connectivity only."
+      "text": "GPT review/plan-review goes through `scripts/run_gpt.py`; Gemini production through `scripts/run_gemini.py`; DeepSeek supervision, planning-dispatch, board governance and lightweight `delivery-check` stay in the DSH host session (no DeepSeek production). No protected path uses an ephemeral production call. An ephemeral call leaves an incomplete audit trail; `--probe` is connectivity only."
     },
     {
       "id": 10,
@@ -105,7 +103,7 @@
         "python",
         "prompt"
       ],
-      "text": "Read the 5 h pool before choosing GPT's work; it governs GPT plan-review, code-review and acceptance allocation and never silently replaces Gemini or DeepSeek production. Hold 8–12% for the final visual gate when the artifact has one."
+      "text": "Read the 5 h pool before choosing GPT's work; it governs GPT plan-review, code-review and acceptance allocation and never silently replaces Gemini production (and DeepSeek never produces). Hold 8–12% for the final visual gate when the artifact has one."
     },
     {
       "id": 12,
@@ -155,7 +153,7 @@
         "python",
         "prompt"
       ],
-      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and `plan-review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never `codex:*`. `plan-review` still excludes the actual planner family, so GPT cannot review a GPT-authored plan. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute."
+      "text": "GPT only through `scripts/run_gpt.py`; DeepSeek only through the DSH host session; Gemini only through `scripts/run_gemini.py` and the local Antigravity app. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and `plan-review` to `codex:*`; `produce` and `vision` are fixed to `gemini:*` only and never `dsh:*` or `codex:*`. `plan-review` still excludes the actual planner family, so GPT cannot review a GPT-authored plan. HTTP rows of the protected families openai/deepseek/google are unusable for routing, production, review or evidence; `allowProtectedFamily` unlocks nothing. A protected-lane failure stops the call; only a new explicit request_id may choose another lane. A GPT/DeepSeek/Gemini model reached over HTTP is never a protected substitute."
     },
     {
       "id": 18,
@@ -189,7 +187,7 @@
         "prompt",
         "python"
       ],
-      "text": "The lead (DeepSeek execution supervisor) turns requirements into the technical route and development plan, decomposes tasks and dependencies, assigns producers, and owns the board, interfaces and integration. It may produce directly for specialist development, complex logic, tooling, small independent modules and fill-in work, but prioritizes supervision. The planner/dispatcher never signs off its own plan: GPT gives the independent strategic review before production, and the plan gate applies."
+      "text": "The lead (DeepSeek execution supervisor) is a pure supervisor: it turns requirements into the technical route and development plan, decomposes tasks and dependencies, assigns Gemini as sole producer, owns the board, tracking, lightweight `delivery-check` and delivery summary, and never produces requirements analysis, design, code, tests, docs, release/integration, or silently takes over Gemini's work. The planner/dispatcher never signs off its own plan: GPT gives the independent strategic review before production, and the plan gate applies."
     },
     {
       "id": 22,
@@ -221,7 +219,7 @@
       "mechanism": [
         "python"
       ],
-      "text": "Any runner-produced work package names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. At S/A each runner-produced unit needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery; DeepSeek host-session production is evidenced by the orchestration board receipt chain. Probes never count and GPT does not produce by default."
+      "text": "Every work package is produced by Gemini and names an id from the reviewed plan's work-package table, an artifact whose path matches that row's output, its recorded hash, and an adoption event. Before GPT `review` at S/A, the DeepSeek supervisor performs a lightweight `delivery-check` (format, path, hash, test-evidence presence) without replacing GPT's technical audit; each unit then needs a matching independent GPT review (different family, same produce request id, WP and artifact hash, adopted after production and review) before delivery. DeepSeek never produces or holds a production-waiver path; probes never count and GPT does not produce by default."
     },
     {
       "id": 26,
