@@ -3,12 +3,18 @@
 规则 1–38 是 v2.4.0 的原文基线（`assets/rule-baseline.v24.sha256` 绑定）；39–40 是本次新增。
 "机制"指插件实现方式：P=提示契约，N=原生守卫/路由/状态，E=保留的 Python 引擎，U=UI。
 
-> v3.4.0 identity update: rules 1, 9, 11, 17, 20, 21, 22 and 25 were amended under the
-> user's detailed role document (DeepSeek plans/dispatches and is secondary production;
-> GPT is independent supervisor/strategic advisor, not planner or default producer;
-> Gemini is primary production/test; the human retains final approval). This matrix records
-> the v2.4.0 → v3.0.0 mapping and its titles are historical; the current text is
-> `SKILL.md` and `lib/rule-manifest.json`.
+> v3.4.0 → v3.4.2 role & contract update: v3.4.0 initially amended rules 1, 9, 11, 17, 20, 21, 22 and 25,
+> and **v3.4.2** further amended rules **1, 9, 11, 17, 21 and 25** (anchored to the `v3.4.1` parent baseline
+> `assets/rule-parent-v341.json` / `assets/rule-baseline.v341.sha256` and governed by
+> `assets/rule-amendments.v342.json` / `assets/rule-amendment-approval.v342.md`) to enforce the strict
+> pure-supervisor three-role boundary:
+> - **DeepSeek** (`dsh:*`): pure execution supervisor (`production_share: 0.0`); plans, dispatches, maintains the board, and runs lightweight `delivery-check`, never produces or remediates, and never takes over Gemini's work even when Gemini is unavailable.
+> - **Gemini** (`gemini:*`): sole production engineer and technical research/solution design engineer (`production_share: 1.0`); owns all design, docs, code, tests, release/integration, and producer-owned remediation.
+> - **GPT** (`codex:*`): independent supervisor and strategic advisor (`plan-review`, `review`, strategic risk advice); never plans, produces, or remediates.
+> - **Human**: retains L1/L2 major decisions, constraint/budget/scope approvals, release/push/activation, and final acceptance.
+>
+> This matrix records the v2.4.0 → v3.0.0 mapping and its titles are historical; the current rule text is
+> `SKILL.md`, `lib/rules.md`, and `lib/rule-manifest.json`.
 
 | # | 规则（简称） | v2.4.0 入口 | v3 机制 | 测试 | 状态 |
 |---|---|---|---|---|---|
@@ -55,7 +61,15 @@
 
 ## 说明
 
-- 规则 1–38 的原文与 `SKILL.md` 逐条一致，`scripts/check_rules.py` 在构建/启动时校验；缺一条或改动基线即失败（I0）。
+- 规则 1–38 的原文与 `SKILL.md` 逐条一致，`scripts/check_rules.py` 与 `lib/contract.js` 在构建/启动时校验；缺一条或未经批准改动基线即失败（I0）。
 - 规则 38 的边界不变：宿主工具、直接 shell/网络、非合作第三方插件与模型推理不在强制范围。
 - 规则 39/40 的“同 Profile 双版本并行”不在声明内：39 是独立验证 Profile + 验证后激活；40 是宿主注入 + 会话确认 + 拒绝守卫。
-- 331 项 Python 离线自测保持通过；新增 37 项 Node 测试覆盖 state/logs/extensions/guard/bundle/规则一致性。
+- 331 项 Python 离线自测保持通过；新增 Node 测试与 v3.4.2 专项测试覆盖 state/logs/extensions/guard/bundle/recovery/规则一致性。
+
+## v3.4.2 角色迁移与兼容说明
+
+- **角色边界迁移（R4）**：彻底移除 v3.4.0/v3.4.1 中 DeepSeek 次要生产（`secondary_role: specialist_development_and_integration_engineer`、`production_share: 0.30`）与 `dsh` 回退生产通道。`PRODUCTION_OWNERS`、`ROLE_LANES["produce"]` 与 `ROLE_LANES["vision"]` 均收紧为 `("gemini",)`；`work`/`integrate`/整改节点强绑定 `gemini`，当 Gemini 不可用、配额耗尽或冷却时保持原责任人并标记 `blocked` 上报用户，绝不静默改派或回退给 `dsh` 或 `codex`。
+- **旧配置与路由兼容**：`scripts/model_route.py`、`scripts/model_config.py` 与 `scripts/models.py` 对旧配置（如 `roles.produce.model: dsh:auto`）、显式 `--pin`/`--model`、`--chain` 或 fallback 链中指向 `dsh` 的 `produce`/`vision` 请求一律硬拒绝（`policy_denied` / exit 2）；`FALLBACK_REASONS`（`unavailable`、`quota_exhausted`、`repeated_failure`）仅作审计与错误分类保留，不可用于将生产或整改转移给 DeepSeek/GPT。
+- **旧 Board 与 `delivery-check` 兼容（V342-07 & V342-D03）**：针对历史遗留的无 `delivery_check` 字段 `_work/orchestration/<task_id>.json`：仅当 `producer.status == "done"` 或 `review.status in {"running", "done"}`（`review.attempt == producer.attempt`）且存在 v3.4.2 切换时间戳之前的有效 GPT 调用记录与收据/事件依据时，才允许 `legacy_exempt`；一旦产物/证据哈希变更、进入 `rework` 或 `attempt` 递增，`legacy_exempt` 立即失效。尚未启动 GPT 评审且缺少切换前依据的 `review` 节点在 `snapshot()` 中标记 `ready: false`（`blocked_reason: "delivery_check_required"`），尝试启动评审以 exit 4 拒绝，需先由 DeepSeek 补做 `delivery-check`。
+- **规则基线链与双端校验兼容**：保留规则 1–38 的 v2.4.0 历史锚点（`assets/rule-baseline.v24.sha256`）与规则 39–40 不可篡改校验；v3.4.2 在受信任父基线 `v3.4.1`（`assets/rule-parent-v341.json`、`assets/rule-baseline.v341.sha256`）之上仅允许修订 `[1, 9, 11, 17, 21, 25]`（`assets/rule-amendments.v342.json`、`assets/rule-amendment-approval.v342.md`），由 `scripts/check_rules.py` 与 `lib/contract.js` 双端执行同强度硬校验。
+- **执行边界（规则 38）**：受控脚本路径与插件工具（`role_policy.py`、`orchestration.py`、`model_route.py`、`recovery.py`、`check_rules.py`、`lib/workflow.js`、`lib/tools.js`）执行硬门禁；DSH 宿主自带文件编辑/Shell 工具与非合作第三方插件仍在规则 38 范围之外，依赖节点归属审计、git commit 归属核查、GPT 独立评审与人类治理监督。
