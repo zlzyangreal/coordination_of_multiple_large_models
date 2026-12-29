@@ -8,6 +8,7 @@ import { WorkflowBridge } from '../lib/workflow.js'
 const ROUTES = [
   { lane: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
   { lane: 'dsh', provider: 'our-free-model', model: 'glm-5.3-flash-free', name: 'GLM 5.3 Flash' },
+  { lane: 'gemini', provider: 'google', model: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
 ]
 
 /** Board: n1 produces with deepseek-flash, r1 reviews n1. */
@@ -51,14 +52,14 @@ async function workspace() {
   return root
 }
 
-function engine(calls, { verdict = true } = {}) {
+function engine(calls, { verdict = true, nodes } = {}) {
   return {
     spawn: async (argv) => {
       calls.push(argv)
       if (String(argv[0]).endsWith('eligibility.py')) {
         return { ok: true, code: '0', stdout: JSON.stringify(verdict ? verdicts() : { ok: false }), stderr: '' }
       }
-      if (argv[1] === 'state') return { ok: true, code: '0', stdout: JSON.stringify(statePayload()), stderr: '' }
+      if (argv[1] === 'state') return { ok: true, code: '0', stdout: JSON.stringify(statePayload(nodes)), stderr: '' }
       return { ok: true, code: '0', stdout: JSON.stringify({ ok: true, code: 0, message: 'ok' }), stderr: '' }
     },
   }
@@ -66,7 +67,7 @@ function engine(calls, { verdict = true } = {}) {
 
 function bridgeFor(root, calls, options = {}) {
   const llm = {
-    listProviders: async () => [{ provider: 'deepseek-account' }, { provider: 'our-free-model' }],
+    listProviders: async () => [{ provider: 'deepseek-account' }, { provider: 'our-free-model' }, { provider: 'google' }],
     listModels: async (provider) => ROUTES.filter((route) => route.provider === provider).map((route) => ({ id: route.model, name: route.name })),
   }
   return new WorkflowBridge({
@@ -115,13 +116,46 @@ test('rules: a model outside the catalog is refused', async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-test('rules: a work node is not constrained by independence', async () => {
+test('rules: a gemini work node is not constrained by independence', async () => {
   const root = await workspace()
   const calls = []
   const bridge = bridgeFor(root, calls)
-  const value = await bridge.run('pin', { task: 't1', node: 'n1', lane: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', expected_revision: 4 })
+  const value = await bridge.run('pin', { task: 't1', node: 'n1', lane: 'gemini', provider: 'google', model: 'gemini-2.5-pro', expected_revision: 4 })
   assert.equal(value.ok, true)
   assert.equal(calls.filter((argv) => argv[1] === 'pin').length, 1)
+  await bridge.close()
+  await rm(root, { recursive: true, force: true })
+})
+
+test('rules: dsh/DeepSeek is ineligible for work production and fallback/integrate nodes (rule 40)', async () => {
+  const root = await workspace()
+  const calls = []
+  const nodes = [
+    { id: 'n1', kind: 'work', status: 'ready', attempt: 1, depends_on: [] },
+    { id: 'n2', kind: 'work', status: 'ready', attempt: 2, fallback_from: 'n1', depends_on: ['n1'] },
+    { id: 'i1', kind: 'integrate', status: 'ready', attempt: 1, depends_on: ['n1'] },
+  ]
+  const bridge = bridgeFor(root, calls, { nodes })
+
+  const workPin = await bridge.run('pin', { task: 't1', node: 'n1', lane: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', expected_revision: 4 })
+  assert.equal(workPin.ok, false)
+  assert.equal(workPin.code, 'rule_violation')
+  assert.equal(workPin.rule, '40')
+  assert.equal(workPin.detail, 'deepseek_gpt_forbidden')
+
+  const fallbackAssign = await bridge.run('assign', { task: 't1', node: 'n2', lane: 'dsh', provider: 'our-free-model', model: 'glm-5.3-flash-free', expected_revision: 4 })
+  assert.equal(fallbackAssign.ok, false)
+  assert.equal(fallbackAssign.code, 'rule_violation')
+  assert.equal(fallbackAssign.rule, '40')
+  assert.equal(fallbackAssign.detail, 'deepseek_gpt_forbidden')
+
+  const integratePin = await bridge.run('pin', { task: 't1', node: 'i1', lane: 'dsh', provider: 'deepseek-account', model: 'deepseek-flash', expected_revision: 4 })
+  assert.equal(integratePin.ok, false)
+  assert.equal(integratePin.code, 'rule_violation')
+  assert.equal(integratePin.rule, '40')
+  assert.equal(integratePin.detail, 'deepseek_gpt_forbidden')
+
+  assert.equal(calls.filter((argv) => argv[1] === 'pin' || argv[1] === 'assign').length, 0, 'python pin/assign must not run')
   await bridge.close()
   await rm(root, { recursive: true, force: true })
 })
