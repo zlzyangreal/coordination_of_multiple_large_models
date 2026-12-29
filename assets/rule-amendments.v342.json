@@ -63,6 +63,6 @@
     25
   ],
   "approval_path": "assets/rule-amendment-approval.v342.md",
-  "approval_sha256": null,
-  "baseline_sha256": null
+  "approval_sha256": "2ecc3c7ba287a727e9814bf6b068e8cf388d7a789761d623795c3c603d88c446",
+  "baseline_sha256": "653e8022d1827fb71fc006b55914436a48c902b13dfa94231af837286960684a"
 }
