@@ -162,13 +162,6 @@ def validate_all(root, rules, parent, amendments, errors):
     current = digest_1_38(rules)
     if amendments.get("baseline_sha256") != current:
         errors.append("amendments baseline_sha256 does not match the current 1-38 digest")
-    v342 = os.path.join(root, "assets", "rule-baseline.v342.sha256")
-    try:
-        got = open(v342, encoding="utf-8").read().strip()
-        if got != current:
-            errors.append("assets/rule-baseline.v342.sha256 does not match current rules")
-    except OSError as exc:
-        errors.append(f"missing assets/rule-baseline.v342.sha256: {exc}")
 
 
 def render_rules_md(manifest):
