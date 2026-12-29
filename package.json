@@ -1,7 +1,7 @@
 {
   "name": "dsh-multimodel-coordination",
-  "version": "3.4.1",
-  "description": "DSH-native multi-model coordination v3.4.1: DeepSeek supervisor + specialist integration, Gemini primary production + research/design and producer-owned remediation, GPT independent supervisor/advisor, protected local lanes, persistent model sessions, exact model verification, forty-rule contract gate, verified activation and local logs.",
+  "version": "3.4.2",
+  "description": "DSH-native multi-model coordination v3.4.2: DeepSeek pure execution supervisor, Gemini sole producer + research/design and remediation, GPT independent supervisor/advisor, protected local lanes, persistent model sessions, recovery windows, exact model verification, forty-rule contract gate, verified activation and local logs.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -41,7 +41,7 @@
     }
   },
   "scripts": {
-    "test": "node --test tests/bundle.test.mjs tests/client.test.mjs tests/contract.test.mjs tests/engine.test.mjs tests/host-boot.test.mjs tests/state.test.mjs tests/logs.test.mjs tests/extensions.test.mjs tests/tools.test.mjs tests/smoke.test.mjs tests/workflow.test.mjs tests/client-workflow.test.mjs tests/agensi.test.mjs tests/gemini.test.mjs",
+    "test": "node --test tests/bundle.test.mjs tests/client.test.mjs tests/contract.test.mjs tests/engine.test.mjs tests/host-boot.test.mjs tests/state.test.mjs tests/logs.test.mjs tests/extensions.test.mjs tests/tools.test.mjs tests/smoke.test.mjs tests/workflow.test.mjs tests/client-workflow.test.mjs tests/agensi.test.mjs tests/gemini.test.mjs tests/v342_recovery.test.mjs",
     "verify": "node verify.mjs",
     "agensi:check": "python scripts/agensi_publish.py check",
     "agensi:package": "python scripts/agensi_publish.py package",
