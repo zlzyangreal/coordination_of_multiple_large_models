@@ -4,49 +4,49 @@ The skill runs three protected lanes and optional HTTP providers beside them —
 API key, custom base URL, local server, or a token minted by an account CLI — under one
 catalog, one router and one call path.
 
-## Identity (v3.4.0)
+## Identity (v3.4.2)
 
 The user's detailed role document is authoritative:
 
 | Model | Default | Primary role | Secondary role |
 |---|---|---|---|
-| DeepSeek | V4.1 Flash (Thinking for complex tasks) | Execution supervisor | Secondary production engineer — specialist development and integration |
-| Gemini | 4 Hydrogen (Medium) | Primary production engineer | Technical research and solution design engineer |
+| DeepSeek | V4.1 Flash (Thinking for complex tasks) | Pure execution supervisor | — |
+| Gemini | 4 Hydrogen (Medium) | Primary production engineer (sole producer) | Technical research and solution design engineer |
 | GPT | 6.2 Sol (Medium) | Independent supervisor | Strategic advisor |
 | Human | — | Project owner | Major decisions and final approval |
 
-DeepSeek plans and dispatches, manages quota/resources and integrates; it also contributes
-specialist development and fill-in production (initial suggestion 30%). Gemini is the main
-production engineer plus technical research and solution design engineer, and remediates its own
-designs/documents/code (initial suggestion 70%). GPT independently reviews the
-plan before production and audits key code/testing/acceptance evidence; it does not plan or
-produce by default and is used at key nodes, not every edit. The human retains major
-decisions and final approval and is not a routable model lane. These shares are suggestions,
-not enforced token quotas.
+DeepSeek is the pure execution supervisor (`production_share: 0.0`): it plans and
+dispatches, manages quota/resources, performs lightweight `delivery-check`, and integrates
+and gates results; it **never** produces, remediates, or fills in production. Gemini is
+the **sole producer** (`production_share: 1.0`) plus technical research and solution
+design engineer, and remediates its own designs/documents/code. GPT independently reviews
+the plan before production and audits key code/testing/acceptance evidence; it does not
+plan or produce by default and is used at key nodes, not every edit. The human retains
+major decisions and final approval and is not a routable model lane.
 
 ## Lanes (and what is protected)
 
 | id form | lane | called by | status |
 |---|---|---|---|
 | `codex:<slug>` | GPT through the codex CLI | `scripts/run_gpt.py` only | **protected — independent supervisor / strategic advisor** |
-| `codex:auto` | whatever `~/.codex/config.toml` names (v3.4.0 default model `gpt-6.2-sol`) | `run_gpt.py` | default for `review` / `plan-review` |
-| `dsh:<slug>` | DeepSeek through the DSH host session | the lead session (never a script) | **protected — execution supervisor/planner + secondary production** |
+| `codex:auto` | whatever `~/.codex/config.toml` names (v3.4.2 default model `gpt-6.2-sol`) | `run_gpt.py` | default for `review` / `plan-review` |
+| `dsh:<slug>` | DeepSeek through the DSH host session | the lead session (never a script) | **protected — pure execution supervisor / planner (never produces)** |
 | `dsh:auto` | the lead itself | the host | default for `lead` / `mechanical` / `plan` |
-| `gemini:<slug>` | Gemini through the local Google Antigravity app | `scripts/run_gemini.py` only | **protected — primary production + technical research/solution design** |
+| `gemini:<slug>` | Gemini through the local Google Antigravity app | `scripts/run_gemini.py` only | **protected — sole producer + technical research/solution design** |
 | `gemini:auto` | effort-mapped Gemini request model | `run_gemini.py` | default for `produce` / `vision` |
 | `<provider>/<model>` | any HTTP endpoint | `scripts/models.py call` | additive; never a second protected path |
 | `chain:<name>` | an ordered list of the above | `scripts/models.py call --chain` | virtual |
 
 `auto` is deliberate: `codex:auto` resolves model and effort from `~/.codex/config.toml`
-(v3.4.0 defaults to `gpt-6.2-sol`), `dsh:auto` means the session reading this, and
+(v3.4.2 defaults to `gpt-6.2-sol`), `dsh:auto` means the session reading this, and
 `gemini:auto` resolves to `gemini-4-hydrogen-medium` by default. Adding a provider never
 changes these defaults. `lead`, `mechanical` and `plan` are fixed to `dsh:*`; `review` and
-`plan-review` to `codex:*`; `produce` and `vision` may use `gemini:*` or `dsh:*` and never
-`codex:*`. `plan-review` is GPT's strategic-advisor lane and still excludes the actual
+`plan-review` to `codex:*`; `produce` and `vision` are fixed to `gemini:*` and never
+`dsh:*` or `codex:*`. `plan-review` is GPT's strategic-advisor lane and still excludes the actual
 planner family, so a GPT-authored plan cannot be reviewed by GPT.
 
 An HTTP provider is usable for ordinary optional calls and probes as soon as it is
-configured, but the v3.4.0 fixed-role lanes mean it cannot stand in for `plan`, `review`,
+configured, but the v3.4.2 fixed-role lanes mean it cannot stand in for `plan`, `review`,
 `plan-review`, `produce`, `vision`, `lead` or `mechanical`. Adds, role switches and
 removals append a row to `_work/models/model_changes.log`.
 
@@ -56,7 +56,7 @@ session. `models.py test codex:auto` delegates to `run_gpt.py --probe`, so there
 exactly one GPT call path; `models.py test gemini:auto` delegates to `run_gemini.py --probe`
 and there is exactly one Gemini call path.
 
-**Protected families.** In v3.4.0 an HTTP row belonging to openai, deepseek or google is
+**Protected families.** In v3.4.2 an HTTP row belonging to openai, deepseek or google is
 always unusable for routing, calls, production, review or evidence. The legacy
 `allowProtectedFamily` flag unlocks nothing. Each protected family has its own lane
 (`codex` / `dsh` / `gemini`), and a model reached over HTTP is never a substitute. A failed
@@ -207,7 +207,7 @@ python scripts/models.py plan --requirements req.md --planner dsh:auto
 python scripts/models.py plan --requirements req.md --dry-run
 ```
 
-In v3.4.0 the `plan` role is fixed to `dsh:*` (DeepSeek execution supervisor). A config
+In v3.4.2 the `plan` role is fixed to `dsh:*` (DeepSeek execution supervisor). A config
 entry, `use` or `--pin` cannot move planning to GPT, Gemini or HTTP; those are refused with
 `policy_denied`. The historical four planning scores remain visible for diagnostics, but
 they no longer choose a separate planner model.
@@ -225,10 +225,10 @@ they no longer choose a separate planner model.
 - `plan_gate.py` rejects a non-GPT or same-family plan reviewer. `models.py call` with no
   `--role` is inferred as `produce` and runs the gate on every lane before
   credentials/network; `--role probe` is text-only and never counts as production.
-- `models.py call --role produce` routes to the protected local Gemini lane by default (or
-  the DSH lead as the secondary production/fill-in engineer); GPT `produce` is
-  policy-denied. Production evidence is not adopted until `review_budget.py adopt` records
-  the decision.
+- `models.py call --role produce` routes exclusively to the protected local Gemini lane;
+  both DeepSeek (`dsh:*`) and GPT (`codex:*`) `produce` or fallback requests are
+  `policy_denied`. Production evidence is not adopted until `review_budget.py adopt`
+  records the decision.
 
 ## Providers and model rows
 
@@ -301,7 +301,7 @@ Selection order: the fixed role lane policy (out-of-lane config/pin is `policy_d
 → an explicit `--pin` (exact, else exit 3 — never a substitute) → the role's configured
 model (`use`) → the protected lane default → capability, health, budget and the `preference`
 list. The GPT quota tier governs GPT plan-review, code-review and acceptance allocation; it
-does not choose or replace Gemini/DeepSeek production. `plan-review` additionally excludes
+does not choose or replace Gemini's sole production lane. `plan-review` additionally excludes
 the actual planner family.
 
 For `review`, the producer's **family** is excluded (`--producer <id>`), and a row
@@ -312,9 +312,10 @@ Declare `overrides.<model>.family` for a private model, or pass
 When no candidate survives, routing fails (exit 3) instead of shipping a same-family
 review.
 
-`auto` for `produce` resolves to the local Gemini primary producer. The DSH link is
-DeepSeek's secondary specialist/integration/fill-in path and is chosen explicitly when
-Gemini is backlogged, failed or unavailable; GPT is never a production fallback.
+`auto` for `produce` and `vision` resolves exclusively to the local Gemini lane
+(`gemini:auto`). When Gemini is unavailable, backlogged, or failed, routing preserves the
+Gemini owner and blocks — neither DeepSeek (`dsh:*`) nor GPT (`codex:*`) is a production
+fallback.
 
 ## Chains
 
@@ -344,10 +345,11 @@ python scripts/models.py call --model codex:auto --prompt-file brief.md --dry-ru
   the selected project, `cwd=project`) and returns the runner's exit code; an empty
   payload is a failed attempt, not a success.
 - `call --role lead` / `--role mechanical` refuses: that role is the session, not a model
-  a script can call. `call --role produce` routes to local Gemini or the DSH lead; GPT
-  production is policy-denied. A `dsh` row is never offered as a fallback link, because a
-  fallback that cannot be called is not a fallback. `call --role plan` refuses and points
-  to `models.py plan`, which writes the DeepSeek lead's brief.
+  a script can call. `call --role produce` and `--role vision` route exclusively to local
+  Gemini; any `dsh:*` or `codex:*` production or fallback request is `policy_denied`. A
+  `dsh` row is never offered as a fallback link, because a fallback that cannot be called
+  is not a fallback. `call --role plan` refuses and points to `models.py plan`, which
+  writes the DeepSeek lead's brief.
 - A `call` with no `--role` is **production**: it is inferred as `produce` and must pass
   `plan_gate.py` on every lane. `--role probe` is the explicit text-only path
   (`--output`, `--result-path`, `--schema`, `--envelope`, `--work-package` and
@@ -379,7 +381,7 @@ Exit codes: `0` ok, `1` failure, `2` misuse/unavailable (including a `dsh:*` cal
 
 ## Compatibility
 
-With no `_work/models/config.json`, the v3.4.0 defaults are: `lead`, `mechanical` and
+With no `_work/models/config.json`, the v3.4.2 defaults are: `lead`, `mechanical` and
 `plan` use `dsh:auto` (DeepSeek); `review` and `plan-review` use `codex:gpt-6.2-sol` (GPT);
 `produce` and `vision` use `gemini:auto`. The envelope/schema/zero-write review gate is
 unchanged. The local Gemini lane is `scripts/run_gemini.py` + `scripts/antigravity_local.py`;
