@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Offline self-test for the v3.4.1 Gemini lane and role/model policy."""
+"""Offline self-test for the v3.4.2 Gemini lane, background launch, exact model, and fail-closed policy."""
 from __future__ import annotations
 
 import json
@@ -68,9 +68,10 @@ def main():
           profiles.get("human", {}).get("role") == "project_owner"
           and profiles.get("human", {}).get("authority")
           == "major_decisions_and_final_approval")
-    check("identity: DeepSeek is supervisor plus specialist production engineer",
-          profiles.get("deepseek", {}).get("role")
-          == "executive_supervisor+secondary_production_engineer")
+    check("identity: DeepSeek is execution_supervisor with zero production share",
+          profiles.get("deepseek", {}).get("role") == "execution_supervisor"
+          and profiles.get("deepseek", {}).get("secondary_role") is None
+          and profiles.get("deepseek", {}).get("production_share") == 0.0)
     check("identity: Gemini is primary production plus technical research and solution design engineer",
           profiles.get("gemini", {}).get("role")
           == "primary_production_engineer+technical_research_and_solution_design_engineer")
@@ -84,9 +85,7 @@ def main():
     check("produce allows same-lane Gemini 4 Carbon escalation",
           complex_prod["primary"]["id"] == "gemini:gemini-4-carbon-high" and complex_prod["primary"]["effort"] == "high")
 
-    dsh_prod = model_route.route(cfg, state, "produce", pin="dsh:auto", project=project, read_quota=False)
-    check("DeepSeek lead is an allowed production lane", dsh_prod["primary"]["lane"] == "dsh")
-    for role, pin in (("produce", "codex:auto"), ("review", "gemini:auto"),
+    for role, pin in (("produce", "dsh:auto"), ("produce", "codex:auto"), ("review", "gemini:auto"),
                       ("plan", "gemini:auto"), ("plan", "codex:auto"),
                       ("plan-review", "gemini:auto"), ("lead", "codex:auto")):
         try:
@@ -149,8 +148,9 @@ def main():
     check("run_gpt allows only review/plan-review/probe",
           all(run_gpt.role_policy_problem(r) is None
               for r in ("review", "plan-review", "probe")))
-    check("role_lane_allowed produce dsh/gemini", model_config.role_lane_allowed("produce", "dsh")
-          and model_config.role_lane_allowed("produce", "gemini")
+    check("role_lane_allowed produce gemini only (not dsh/codex)",
+          model_config.role_lane_allowed("produce", "gemini")
+          and not model_config.role_lane_allowed("produce", "dsh")
           and not model_config.role_lane_allowed("produce", "codex"))
     check("role lanes: DeepSeek plans, GPT review/plan-review, Gemini produces",
           model_config.role_lane_allowed("plan", "dsh")
@@ -172,10 +172,28 @@ def main():
         return {"step_index": idx, "type": typ, "source": source, "status": status,
                 "content": content, **extra}
     good = [step(0, "USER_INPUT", f"<USER_REQUEST>hi {nonce}</USER_REQUEST>", source="USER_EXPLICIT"),
-            step(1, "PLANNER_RESPONSE", '{"a":1}')]
+            step(1, "PLANNER_RESPONSE", '{"a":1}', model="gemini-4-hydrogen-medium")]
     tr.write_text("\n".join(json.dumps(x) for x in good) + "\n", encoding="utf-8")
     final, steps, meta = ag.parse_transcript_full(tr, nonce=nonce)
-    check("valid transcript returns final response", final == '{"a":1}' and len(steps) == 2)
+    check("valid transcript returns final response and planner_models",
+          final == '{"a":1}' and len(steps) == 2
+          and meta.get("planner_models") == ["gemini-4-hydrogen-medium"])
+
+    # Exact model verification across PLANNER_RESPONSE steps
+    ok_m, got_m, err_m = run_gemini.verify_gemini_planner_models(
+        ["gemini-4-hydrogen-medium", "gemini-4-hydrogen-medium"],
+        "gemini-4-hydrogen-medium",
+    )
+    check("verify_gemini_planner_models accepts matching steps",
+          ok_m and got_m == "gemini-4-hydrogen-medium" and err_m is None)
+    for label, models_list in (
+        ("empty list", []),
+        ("missing/blank model", ["gemini-4-hydrogen-medium", ""]),
+        ("wrong model", ["gemini-4-hydrogen-medium", "gemini-4-carbon-high"]),
+    ):
+        ok_bad, _, err_bad = run_gemini.verify_gemini_planner_models(models_list, "gemini-4-hydrogen-medium")
+        check(f"verify_gemini_planner_models rejects {label}",
+              (not ok_bad) and "model_mismatch" in str(err_bad), str(err_bad))
     for label, content, error in (
         ("unterminated tail", "\n".join(json.dumps(x) for x in good), "incomplete"),
         ("missing nonce", json.dumps(good[1]) + "\n", "protocol_mismatch"),
@@ -219,36 +237,234 @@ def main():
                                "lsVersion": "2.43.1"}), encoding="utf-8")
     os.utime(hub, (now, now))
     with mock.patch.object(ag, "_process_info_windows", return_value=(str(ls_image), now - 5)), \
-         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}):
+         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}), \
+         mock.patch.object(ag, "_list_antigravity_processes", return_value=[]):
         rt = ag.discover_runtime(app_root=app)
         check("live hub discovered", rt["port"] == 5555 and rt["version"] == "2.43.1"
               and rt["language_server"] == os.path.realpath(str(ls_image)))
     with mock.patch.object(ag, "_process_info_windows", return_value=(str(ls_image), now - 5)), \
-         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={9999}):
+         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={9999}), \
+         mock.patch.object(ag, "_list_antigravity_processes", return_value=[]):
         try:
-            ag.discover_runtime(app_root=app); check("port owner mismatch rejected", False, "accepted")
+            ag.discover_runtime(app_root=app); check("port owner mismatch rejected as instance_invalid", False, "accepted")
         except ag.AntigravityError as exc:
-            check("port owner mismatch rejected", exc.code == "not_running", str(exc))
+            check("port owner mismatch rejected as instance_invalid", exc.code == "instance_invalid", str(exc))
     with mock.patch.object(ag, "_process_info_windows", return_value=(str(ls_image), now + 30)), \
-         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}):
+         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}), \
+         mock.patch.object(ag, "_list_antigravity_processes", return_value=[]):
         try:
-            ag.discover_runtime(app_root=app); check("stale hub / PID reuse rejected", False, "accepted")
+            ag.discover_runtime(app_root=app); check("stale hub / PID reuse rejected as not_running", False, "accepted")
         except ag.AntigravityError as exc:
-            check("stale hub / PID reuse rejected", exc.code == "not_running", str(exc))
+            check("stale hub / PID reuse rejected as not_running", exc.code == "not_running", str(exc))
     with mock.patch.object(ag, "_process_info_windows", return_value=(str(Path(tmp) / "other.exe"), now - 5)), \
-         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}):
+         mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}), \
+         mock.patch.object(ag, "_list_antigravity_processes", return_value=[]):
         try:
-            ag.discover_runtime(app_root=app); check("non-language_server image rejected", False, "accepted")
+            ag.discover_runtime(app_root=app); check("non-language_server image rejected as instance_invalid", False, "accepted")
         except ag.AntigravityError as exc:
-            check("non-language_server image rejected", exc.code == "not_running", str(exc))
+            check("non-language_server image rejected as instance_invalid", exc.code == "instance_invalid", str(exc))
     hub.write_text(json.dumps({"pid": 4242, "httpPort": 9999, "csrfToken": "secret-csrf-xyz",
                                "lsVersion": "2.43.1"}), encoding="utf-8")
     try:
         with mock.patch.object(ag, "_process_info_windows", return_value=(str(ls_image), now - 5)), \
-             mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}):
-            ag.discover_runtime(app_root=app); check("hub filename port mismatch rejected", False, "accepted")
+             mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5555}), \
+             mock.patch.object(ag, "_list_antigravity_processes", return_value=[]):
+            ag.discover_runtime(app_root=app); check("hub filename port mismatch rejected as instance_invalid", False, "accepted")
     except ag.AntigravityError as exc:
-        check("hub filename port mismatch rejected", exc.code == "not_running", str(exc))
+        check("hub filename port mismatch rejected as instance_invalid", exc.code == "instance_invalid", str(exc))
+
+    # Hub state distinction: starting vs orphaned language_server vs corrupt dead hub
+    app_start = Path(tmp) / "app_start"; (app_start / "daemon").mkdir(parents=True)
+    ag_exe = install / "Antigravity.exe"
+    ag_exe.write_bytes(b"")
+    with mock.patch.object(ag, "_process_command_lines", return_value={7101: f'"{ag_exe}" --user-data-dir "{app_start}"'}):
+        try:
+            ag.discover_runtime(
+                app_root=app_start,
+                process_lister=lambda: [{"pid": 7101, "name": "Antigravity.exe", "exe_path": str(ag_exe)}],
+            )
+            check("Antigravity.exe without hub reports starting", False, "accepted")
+        except ag.AntigravityError as exc:
+            check("Antigravity.exe without hub reports starting", exc.code == "starting", str(exc))
+        try:
+            ag.discover_runtime(
+                app_root=app_start,
+                process_lister=lambda: [{"pid": 7102, "name": "language_server.exe", "exe_path": str(ls_image),
+                                         "command_line": f'"{ls_image}" --user-data-dir "{app_start}"'}],
+            )
+            check("orphaned language_server.exe reports instance_invalid", False, "accepted")
+        except ag.AntigravityError as exc:
+            check("orphaned language_server.exe reports instance_invalid", exc.code == "instance_invalid", str(exc))
+    (app_start / "daemon" / "hub_5556.json").write_text("{corrupt", encoding="utf-8")
+    try:
+        ag.discover_runtime(app_root=app_start, process_lister=lambda: [])
+        check("corrupt hub without live processes reports not_running", False, "accepted")
+    except ag.AntigravityError as exc:
+        check("corrupt hub without live processes reports not_running", exc.code == "not_running", str(exc))
+
+    # Hidden-window background startup (ensure_background_runtime & _clean_launch_env)
+    cleaned_env = ag._clean_launch_env({
+        "ELECTRON_RUN_AS_NODE": "1",
+        "electron_ozone_platform_hint": "auto",
+        "PATH": "C:\\Windows",
+    })
+    check("_clean_launch_env strips Electron override vars",
+          "ELECTRON_RUN_AS_NODE" not in cleaned_env
+          and not any(k.upper() == "ELECTRON_OZONE_PLATFORM_HINT" for k in cleaned_env)
+          and cleaned_env.get("PATH") == "C:\\Windows")
+
+    if os.name == "nt":
+        bg_root = Path(tmp) / "bg_app"; (bg_root / "daemon").mkdir(parents=True)
+        bg_hub = bg_root / "daemon" / "hub_5560.json"
+        spawn_calls = []
+
+        class FakeProc:
+            def __init__(self, pid=8801, returncode=None):
+                self.pid = pid
+                self.returncode = returncode
+            def poll(self):
+                return self.returncode
+
+        def fake_popen_cold(cmd, **kwargs):
+            spawn_calls.append({"cmd": cmd, **kwargs})
+            bg_hub.write_text(json.dumps({"pid": 8802, "httpPort": 5560, "csrfToken": "bg-csrf-token",
+                                          "lsVersion": "2.43.1"}), encoding="utf-8")
+            os.utime(bg_hub, (now, now))
+            return FakeProc(pid=8801)
+
+        def bg_procs():
+            if not spawn_calls:
+                return []
+            return [
+                {"pid": 8801, "name": "Antigravity.exe", "exe_path": str(ag_exe),
+                 "command_line": f'"{ag_exe}" --user-data-dir "{bg_root}"'},
+                {"pid": 8802, "name": "language_server.exe", "exe_path": str(ls_image),
+                 "command_line": f'"{ls_image}" --user-data-dir "{bg_root}"'},
+            ]
+
+        class FakeClientOK:
+            def __init__(self, rt_obj): pass
+            def handshake(self): return {}
+
+        us_egress = lambda: {"ok": True, "country": "US", "ip": "94.26.31.184", "city": "Los Angeles", "proxy": "http://127.0.0.1:7897"}
+        cn_egress = lambda: {"ok": True, "country": "CN", "ip": "1.2.3.4", "city": "Tokyo", "proxy": "http://127.0.0.1:7897"}
+        bad_egress = lambda: {"ok": False, "error": "proxy down"}
+
+        with mock.patch.dict(os.environ, {"ELECTRON_RUN_AS_NODE": "1"}), \
+             mock.patch.object(ag, "find_antigravity_executable", return_value=str(ag_exe)), \
+             mock.patch.object(ag, "_process_info_windows", return_value=(str(ls_image), now - 5)), \
+             mock.patch.object(ag, "_tcp_ports_for_pid", return_value={5560}), \
+             mock.patch.object(ag, "AntigravityClient", FakeClientOK):
+            rt_bg = ag.ensure_background_runtime(
+                app_root=bg_root,
+                timeout=3.0,
+                poll_interval=0.05,
+                egress_fn=us_egress,
+                process_lister=bg_procs,
+                popen_fn=fake_popen_cold,
+                window_handles_fn=lambda pids: {},
+            )
+            si = spawn_calls[0]["startupinfo"]
+            check("ensure_background_runtime cold-starts hidden window without ELECTRON_RUN_AS_NODE or --no-sandbox",
+                  len(spawn_calls) == 1
+                  and spawn_calls[0]["cmd"] == [str(ag_exe)]
+                  and "ELECTRON_RUN_AS_NODE" not in spawn_calls[0]["env"]
+                  and bool(si.dwFlags & ag.subprocess.STARTF_USESHOWWINDOW)
+                  and si.wShowWindow == ag._SW_HIDE
+                  and spawn_calls[0]["creationflags"] == ag._CREATE_NO_WINDOW
+                  and rt_bg["port"] == 5560)
+
+            # Reuse already-healthy runtime without spawning a second process
+            spawn_calls_before = len(spawn_calls)
+            rt_reused = ag.ensure_background_runtime(
+                app_root=bg_root,
+                timeout=2.0,
+                poll_interval=0.05,
+                egress_fn=us_egress,
+                process_lister=bg_procs,
+                popen_fn=fake_popen_cold,
+                window_handles_fn=lambda pids: {},
+            )
+            check("ensure_background_runtime reuses healthy runtime without spawning",
+                  len(spawn_calls) == spawn_calls_before and rt_reused["port"] == 5560)
+
+        # Fail-closed cases for ensure_background_runtime (no_auto_launch, CN egress, unverified egress, visible window, premature exit)
+        cold_root = Path(tmp) / "bg_cold"; (cold_root / "daemon").mkdir(parents=True)
+        for label, kw, expected_code in (
+            ("no_auto_launch=True", {"no_auto_launch": True, "egress_fn": us_egress}, "not_running"),
+            ("CN egress before launch", {"egress_fn": cn_egress}, "location_cn"),
+            ("unverified egress before launch", {"egress_fn": bad_egress}, "egress_unverified"),
+        ):
+            never_spawn = []
+            try:
+                with mock.patch.object(ag, "find_antigravity_executable", return_value=str(ag_exe)):
+                    ag.ensure_background_runtime(
+                        app_root=cold_root,
+                        timeout=1.0,
+                        poll_interval=0.05,
+                        process_lister=lambda: [],
+                        popen_fn=lambda *a, **k: never_spawn.append(1) or FakeProc(),
+                        window_handles_fn=lambda pids: {},
+                        **kw,
+                    )
+                check(f"ensure_background_runtime fails closed on {label}", False, "accepted")
+            except ag.AntigravityError as exc:
+                check(f"ensure_background_runtime fails closed on {label}",
+                      exc.code == expected_code and len(never_spawn) == 0, f"{exc.code}: {exc}")
+
+        # Visible interactive window detected during startup polling -> interactive_window_detected
+        try:
+            with mock.patch.object(ag, "find_antigravity_executable", return_value=str(ag_exe)):
+                ag.ensure_background_runtime(
+                    app_root=cold_root,
+                    timeout=1.0,
+                    poll_interval=0.05,
+                    egress_fn=us_egress,
+                    process_lister=lambda: [],
+                    popen_fn=lambda *a, **k: FakeProc(pid=8810),
+                    window_handles_fn=lambda pids: {8810: 123456},
+                )
+            check("ensure_background_runtime rejects visible interactive window", False, "accepted")
+        except ag.AntigravityError as exc:
+            check("ensure_background_runtime rejects visible interactive window",
+                  exc.code == "interactive_window_detected", f"{exc.code}: {exc}")
+
+        # Premature process exit -> background_launch_failed
+        try:
+            with mock.patch.object(ag, "find_antigravity_executable", return_value=str(ag_exe)):
+                ag.ensure_background_runtime(
+                    app_root=cold_root,
+                    timeout=1.0,
+                    poll_interval=0.05,
+                    egress_fn=us_egress,
+                    process_lister=lambda: [],
+                    popen_fn=lambda *a, **k: FakeProc(pid=8811, returncode=1),
+                    window_handles_fn=lambda pids: {},
+                )
+            check("ensure_background_runtime fails closed on premature exit", False, "accepted")
+        except ag.AntigravityError as exc:
+            check("ensure_background_runtime fails closed on premature exit",
+                  exc.code == "background_launch_failed", f"{exc.code}: {exc}")
+
+    # Nonce lookup & honest reuse_supported=False reporting
+    check("REUSE_SUPPORTED is honestly False", ag.REUSE_SUPPORTED is False and bool(ag.REUSE_LIMITATION))
+    nonce_root = Path(tmp) / "nonce_app"
+    tr_dir = nonce_root / "brain" / "conv-abc-123" / ".system_generated" / "logs"
+    tr_dir.mkdir(parents=True)
+    (tr_dir / "transcript_full.jsonl").write_text(
+        json.dumps(step(0, "USER_INPUT", "<USER_REQUEST>nonce=nonce-xyz-999</USER_REQUEST>", source="USER_EXPLICIT")) + "\n",
+        encoding="utf-8",
+    )
+    found_conv = ag.find_conversation_by_nonce({"transcript_root": str(nonce_root / "brain")}, "nonce-xyz-999")
+    check("find_conversation_by_nonce locates conversation and preserves reuse_supported=False",
+          found_conv.get("found") is True
+          and found_conv.get("conversation_id") == "conv-abc-123"
+          and found_conv.get("reuse_supported") is False)
+    with mock.patch.object(ag, "discover_runtime", side_effect=ag.AntigravityError("not_running", "offline")):
+        st_off = ag.status_summary(nonce="nonce-xyz-999")
+        check("status_summary fails closed when offline",
+              st_off.get("ok") is False and st_off.get("code") == "not_running"
+              and st_off.get("reuse_supported") is False)
 
     # RPC no-redirect and redaction
     class FakeResponse:
