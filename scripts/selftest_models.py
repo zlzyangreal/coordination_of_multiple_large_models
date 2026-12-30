@@ -2956,7 +2956,9 @@ def orchestration_cases(env, work):
     ).hexdigest()
     write_project_json("_work/gates/supervisor_binding.json", binding_body)
 
-    def prepare_production(task_id, node_id, attempt, prod_req, artifact_rel, commit_sha, ev_id):
+    def prepare_production(task_id, node_id, attempt, prod_req, artifact_rel, commit_sha, ev_id,
+                           include_git_head=True, board_verified=True, include_verified_attempt=True,
+                           include_dispatch_intent=True):
         art_abs = os.path.join(project, artifact_rel)
         os.makedirs(os.path.dirname(art_abs), exist_ok=True)
         with open(art_abs, "w", encoding="utf-8") as fh:
@@ -2969,7 +2971,7 @@ def orchestration_cases(env, work):
             fh.write(f"passed {node_id} attempt {attempt}\n")
         log_sha = sha256_file(log_abs)
 
-        ev_abs = write_project_json(f"_work/evidence/{ev_id}.json", {
+        ev_body = {
             "protocol_version": 2,
             "ok": True,
             "work_package": node_id,
@@ -2980,8 +2982,25 @@ def orchestration_cases(env, work):
             "log_sha256": log_sha,
             "tests_passed": 1,
             "tests_failed": 0,
-        })
+        }
+        if include_git_head:
+            ev_body["git_head"] = commit_sha
+        ev_abs = write_project_json(f"_work/evidence/{ev_id}.json", ev_body)
         ev_sha = sha256_file(ev_abs)
+
+        intent_id = f"intent-{prod_req}"
+        intent_abs = write_project_json(f"_work/dispatch/{task_id}/{node_id}.intent.json", {
+            "intent_id": intent_id,
+            "owner": "gemini",
+            "task_id": task_id,
+            "node_id": node_id,
+            "attempt": attempt,
+            "verified_attempt": attempt,
+            "board_verified": True,
+            "request_id": prod_req,
+            "phase": "recorded",
+        })
+
         bind_rel = f"_work/calls/{prod_req}.binding.json"
         bind_body = {
             "kind": "produce",
@@ -2999,9 +3018,11 @@ def orchestration_cases(env, work):
             "head_commit": commit_sha,
             "lane": "gemini",
         }
+        if board_verified:
+            bind_body["board_verified"] = True
         bind_sha = compact_sha256(bind_body)
         bind_abs = write_project_json(bind_rel, {**bind_body, "binding_sha256": bind_sha})
-        write_project_json(f"_work/calls/{prod_req}.json", {
+        call_body = {
             "request_id": prod_req,
             "role": "produce",
             "status": "ok",
@@ -3017,7 +3038,22 @@ def orchestration_cases(env, work):
             "commit": commit_sha,
             "runner_binding_path": os.path.abspath(bind_abs),
             "runner_binding_sha256": bind_sha,
-        })
+        }
+        if board_verified:
+            call_body["board_verified"] = True
+        if include_verified_attempt:
+            call_body["verified_attempt"] = attempt
+        if include_dispatch_intent:
+            call_body["dispatch_intent"] = {
+                "intent_id": intent_id,
+                "task_id": task_id,
+                "node_id": node_id,
+                "attempt": attempt,
+                "verified_attempt": attempt,
+                "board_verified": True,
+                "intent_path": os.path.abspath(intent_abs),
+            }
+        write_project_json(f"_work/calls/{prod_req}.json", call_body)
         return art_sha, ev_sha
 
     def run_delivery_check(task_id, node_id, attempt, artifact_rel, commit_sha, ev_id, ev_sha, dc_req):
@@ -3259,6 +3295,52 @@ def orchestration_cases(env, work):
     )
     check("orchestration: delivery-check passes with valid provenance and evidence",
           code == 0 and (node("t-main", "p1").get("delivery_check") or {}).get("verdict") == "pass",
+          f"{code} {payload}")
+
+    # --- WP1e provenance negative checks ------------------------------------
+    call("init", "--task", "t-dc-neg", "--title", "dcneg", "--expected-revision", "0")
+    call("plan", "--task", "t-dc-neg", "--nodes-file", write_json("orch-dc-neg.json", nodes()),
+         "--expected-revision", "1")
+    call("start", "--task", "t-dc-neg", "--node", "p1",
+         "--expected-revision", str(revision("t-dc-neg")))
+    _neg_art_sha, neg_ev_sha = prepare_production(
+        "t-dc-neg", "p1", 1, "R-DCNEG-P1-A1", "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1",
+        include_git_head=False,
+    )
+    call("result", "--task", "t-dc-neg", "--node", "p1", "--summary", "x",
+         "--artifact", "docs/dcneg-p1.md", "--commit", "abc1234",
+         "--child-session", "R-DCNEG-P1-A1", "--child-model", "model-a",
+         "--expected-revision", str(revision("t-dc-neg")))
+    code, payload = run_delivery_check(
+        "t-dc-neg", "p1", 1, "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1", neg_ev_sha, "R-DC-NEG-1"
+    )
+    check("orchestration: WP1e rejects test evidence with only commit and no git_head", code == 4,
+          f"{code} {payload}")
+    _neg_art_sha, neg_ev_sha = prepare_production(
+        "t-dc-neg", "p1", 1, "R-DCNEG-P1-A1", "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1",
+        board_verified=False,
+    )
+    code, payload = run_delivery_check(
+        "t-dc-neg", "p1", 1, "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1", neg_ev_sha, "R-DC-NEG-2"
+    )
+    check("orchestration: WP1e rejects production call/binding missing board_verified=true", code == 4,
+          f"{code} {payload}")
+    _neg_art_sha, neg_ev_sha = prepare_production(
+        "t-dc-neg", "p1", 1, "R-DCNEG-P1-A1", "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1",
+        include_dispatch_intent=False,
+    )
+    code, payload = run_delivery_check(
+        "t-dc-neg", "p1", 1, "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1", neg_ev_sha, "R-DC-NEG-3"
+    )
+    check("orchestration: WP1e rejects production call missing recorded dispatch_intent", code == 4,
+          f"{code} {payload}")
+    _neg_art_sha, neg_ev_sha = prepare_production(
+        "t-dc-neg", "p1", 1, "R-DCNEG-P1-A1", "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1",
+    )
+    code, payload = run_delivery_check(
+        "t-dc-neg", "p1", 1, "docs/dcneg-p1.md", "abc1234", "ev-dcneg-1", neg_ev_sha, "R-DC-NEG-4"
+    )
+    check("orchestration: WP1e accepts canonical production provenance fixture", code == 0,
           f"{code} {payload}")
     check("orchestration: T7 marks the review ready while the producer is in review",
           node("t-main", "r1").get("ready") is True)
