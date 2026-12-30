@@ -3301,6 +3301,12 @@ def orchestration_cases(env, work):
     with open(board_file, "r", encoding="utf-8") as fh:
         copied = json.load(fh)
     copied["task_id"] = "t-tamper"
+    for n in copied.get("nodes") or []:
+        if isinstance(n.get("delivery_check"), dict):
+            n["delivery_check"]["task_id"] = "t-tamper"
+        for h in n.get("delivery_check_history") or []:
+            if isinstance(h, dict):
+                h["task_id"] = "t-tamper"
     tamper_board = os.path.join(project, "_work", "orchestration", "t-tamper.json")
     with open(tamper_board, "w", encoding="utf-8") as fh:
         json.dump(copied, fh)
@@ -3309,7 +3315,7 @@ def orchestration_cases(env, work):
     with open(tamper_board, "a", encoding="utf-8") as fh:
         fh.write("\n")
     code, payload = call("deliver", "--task", "t-tamper", "--commit", "abc1234",
-                         "--expected-revision", str(revision("t-tamper")),
+                         "--expected-revision", str(copied["revision"]),
                          receipts_path=tampered)
     check("orchestration: an out-of-band board edit breaks the receipt chain", code == 4,
           f"{code} {payload}")
