@@ -2956,7 +2956,7 @@ def orchestration_cases(env, work):
     ).hexdigest()
     write_project_json("_work/gates/supervisor_binding.json", binding_body)
 
-    def prepare_production(node_id, attempt, prod_req, artifact_rel, commit_sha, ev_id):
+    def prepare_production(task_id, node_id, attempt, prod_req, artifact_rel, commit_sha, ev_id):
         art_abs = os.path.join(project, artifact_rel)
         os.makedirs(os.path.dirname(art_abs), exist_ok=True)
         with open(art_abs, "w", encoding="utf-8") as fh:
@@ -2982,16 +2982,41 @@ def orchestration_cases(env, work):
             "tests_failed": 0,
         })
         ev_sha = sha256_file(ev_abs)
+        bind_rel = f"_work/calls/{prod_req}.binding.json"
+        bind_body = {
+            "kind": "produce",
+            "request_id": prod_req,
+            "task_id": task_id,
+            "board_task": task_id,
+            "node_id": node_id,
+            "board_node": node_id,
+            "work_package": node_id,
+            "attempt": attempt,
+            "verified_attempt": attempt,
+            "artifact": artifact_rel,
+            "artifact_sha256": art_sha,
+            "commit": commit_sha,
+            "head_commit": commit_sha,
+            "lane": "gemini",
+        }
+        bind_sha = compact_sha256(bind_body)
+        bind_abs = write_project_json(bind_rel, {**bind_body, "binding_sha256": bind_sha})
         write_project_json(f"_work/calls/{prod_req}.json", {
             "request_id": prod_req,
             "role": "produce",
             "status": "ok",
             "task_owner": "gemini",
+            "task_id": task_id,
+            "board_task": task_id,
+            "node_id": node_id,
+            "board_node": node_id,
             "work_package": node_id,
             "attempt": attempt,
             "artifact": artifact_rel,
             "artifact_sha256": art_sha,
             "commit": commit_sha,
+            "runner_binding_path": os.path.abspath(bind_abs),
+            "runner_binding_sha256": bind_sha,
         })
         return art_sha, ev_sha
 
@@ -3214,7 +3239,7 @@ def orchestration_cases(env, work):
                          "--expected-revision", str(revision("t-main")))
     check("orchestration: I8 refuses a result whose child ran a different model", code == 4,
           f"{code} {payload}")
-    art_sha_1, ev_sha_1 = prepare_production("p1", 1, "R-MAIN-P1-A1", "docs/main-p1.md", "abc1234", "ev-main-1")
+    art_sha_1, ev_sha_1 = prepare_production("t-main", "p1", 1, "R-MAIN-P1-A1", "docs/main-p1.md", "abc1234", "ev-main-1")
     code, _payload = call("result", "--task", "t-main", "--node", "p1", "--summary", "done a",
                           "--artifact", "docs/main-p1.md", "--commit", "abc1234",
                           "--child-session", "R-MAIN-P1-A1", "--child-model", "pinned-model",
@@ -3264,7 +3289,7 @@ def orchestration_cases(env, work):
     check("orchestration: T5 restarts a rework node at attempt 2",
           code == 0 and node("t-main", "p1").get("attempt") == 2,
           f"{code} {node('t-main', 'p1')}")
-    art_sha_2, ev_sha_2 = prepare_production("p1", 2, "R-MAIN-P1-A2", "docs/main-p1.md", "abc1234", "ev-main-2")
+    art_sha_2, ev_sha_2 = prepare_production("t-main", "p1", 2, "R-MAIN-P1-A2", "docs/main-p1.md", "abc1234", "ev-main-2")
     code, _payload = call("result", "--task", "t-main", "--node", "p1", "--summary", "done a v2",
                           "--artifact", "docs/main-p1.md", "--commit", "abc1234",
                           "--child-session", "R-MAIN-P1-A2", "--child-model", "pinned-model",
@@ -3349,7 +3374,7 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-block", "--node", "p1",
          "--expected-revision", str(revision("t-block")))
-    blk_art_sha, blk_ev_sha = prepare_production("p1", 1, "R-BLK-P1-A1", "docs/blk-p1.md", "abc1234", "ev-blk-1")
+    blk_art_sha, blk_ev_sha = prepare_production("t-block", "p1", 1, "R-BLK-P1-A1", "docs/blk-p1.md", "abc1234", "ev-blk-1")
     call("result", "--task", "t-block", "--node", "p1", "--summary", "x",
          "--artifact", "docs/blk-p1.md", "--commit", "abc1234",
          "--child-session", "R-BLK-P1-A1", "--child-model", "model-a",
@@ -3378,7 +3403,7 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-find", "--node", "p1",
          "--expected-revision", str(revision("t-find")))
-    fnd_art_sha, fnd_ev_sha = prepare_production("p1", 1, "R-FND-P1-A1", "docs/fnd-p1.md", "abc1234", "ev-fnd-1")
+    fnd_art_sha, fnd_ev_sha = prepare_production("t-find", "p1", 1, "R-FND-P1-A1", "docs/fnd-p1.md", "abc1234", "ev-fnd-1")
     call("result", "--task", "t-find", "--node", "p1", "--summary", "x",
          "--artifact", "docs/fnd-p1.md", "--commit", "abc1234",
          "--child-session", "R-FND-P1-A1", "--child-model", "model-a",
@@ -3477,7 +3502,7 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-revfail", "--node", "p1",
          "--expected-revision", str(revision("t-revfail")))
-    _rf_art_sha, rf_ev_sha = prepare_production("p1", 1, "R-RF-P1-A1", "docs/rf-p1.md", "abc1234", "ev-rf-1")
+    _rf_art_sha, rf_ev_sha = prepare_production("t-revfail", "p1", 1, "R-RF-P1-A1", "docs/rf-p1.md", "abc1234", "ev-rf-1")
     call("result", "--task", "t-revfail", "--node", "p1", "--summary", "x",
          "--artifact", "docs/rf-p1.md", "--commit", "abc1234",
          "--child-session", "R-RF-P1-A1", "--child-model", "model-a",
