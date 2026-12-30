@@ -41,6 +41,10 @@ try:
     import model_config
 except Exception:  # noqa: BLE001
     model_config = None
+try:
+    import role_policy
+except Exception:  # noqa: BLE001
+    role_policy = None
 
 REVIEW_ROLES = ("review", "plan-review")
 RAW_REPLY = "raw"
@@ -123,23 +127,45 @@ def verify_gemini_planner_models(planner_models, resolved_model):
 def build_binding(kind, record, raw_message):
     auth_block = record.get("authority") if isinstance(record.get("authority"), dict) else {}
     commit = record.get("commit") or auth_block.get("head_after")
-    verified_attempt = (
-        record.get("verified_attempt")
-        if record.get("verified_attempt") is not None
-        else record.get("attempt")
-    )
-    node_id = record.get("node_id") or record.get("work_package")
-    task_id = record.get("task_id")
+    board_verified = bool(record.get("board_verified"))
+    if board_verified:
+        verified_attempt = (
+            record.get("verified_attempt")
+            if record.get("verified_attempt") is not None
+            else record.get("attempt")
+        )
+        attempt_value = verified_attempt
+        task_id = record.get("task_id") or record.get("board_task")
+        board_task = record.get("board_task") or task_id
+        node_id = record.get("node_id") or record.get("board_node") or record.get("work_package")
+        board_node = record.get("board_node") or node_id
+        attempt_verification = record.get("attempt_verification") or "active_board_pre_dispatch"
+        board_verified_at = record.get("board_verified_at")
+        standalone = False
+    else:
+        verified_attempt = None
+        attempt_value = record.get("attempt")
+        task_id = record.get("task_id")
+        board_task = None
+        node_id = record.get("node_id") or record.get("work_package")
+        board_node = None
+        attempt_verification = record.get("attempt_verification") or "standalone_unverified"
+        board_verified_at = None
+        standalone = True
     binding = {
         "kind": kind,
         "request_id": record["request_id"],
         "task_id": task_id,
-        "board_task": task_id,
+        "board_task": board_task,
         "node_id": node_id,
-        "board_node": node_id,
+        "board_node": board_node,
         "work_package": record.get("work_package") or node_id,
-        "attempt": verified_attempt,
+        "attempt": attempt_value,
         "verified_attempt": verified_attempt,
+        "board_verified": board_verified,
+        "attempt_verification": attempt_verification,
+        "board_verified_at": board_verified_at,
+        "standalone": standalone,
         "artifact": record.get("produce_artifact") or record.get("artifact"),
         "artifact_sha256": record.get("produce_artifact_hash") or record.get("artifact_sha256"),
         "commit": commit,
@@ -761,6 +787,200 @@ def reconcile_existing_intent(existing, runtime, client):
     raise DispatchClaimError("ambiguous_submission", f"cannot prove termination for phase={phase!r}")
 
 
+def resolve_active_board_target(
+    project,
+    *,
+    task_id=None,
+    node_id=None,
+    work_package=None,
+    caller_attempt=None,
+    resume_intent_obj=None,
+    for_adoption=False,
+):
+    """Resolve and validate the active board task/node/attempt before producer dispatch.
+
+    Returns a dict describing either a board-verified target or an explicitly standalone target.
+    Raises DispatchClaimError on missing, ambiguous, inactive, or mismatched board targets.
+    """
+    arg_task = str(task_id or "").strip() or None
+    arg_node = str(node_id or "").strip() or None
+    arg_wp = str(work_package or "").strip() or None
+
+    if arg_task == "_standalone":
+        eff_node = arg_node or arg_wp
+        standalone_attempt = (
+            int(caller_attempt)
+            if caller_attempt is not None
+            else (
+                int(resume_intent_obj["attempt"])
+                if resume_intent_obj and resume_intent_obj.get("attempt") is not None
+                else 1
+            )
+        )
+        return {
+            "board_verified": False,
+            "standalone": True,
+            "task_id": "_standalone",
+            "node_id": eff_node,
+            "attempt": standalone_attempt,
+            "verified_attempt": None,
+            "attempt_verification": "standalone_unverified",
+            "board_verified_at": None,
+            "board_node_status": None,
+        }
+
+    boards_dir = Path(os.path.realpath(project)) / "_work" / "orchestration"
+    matched_board = None
+    matched_node = None
+    matched_task_id = None
+
+    def _read_active_board(bpath):
+        try:
+            with open(bpath, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:  # noqa: BLE001
+            raise DispatchClaimError("board_corrupt", f"failed to read board {bpath}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DispatchClaimError("board_corrupt", f"board {bpath} is not a JSON object")
+        return data
+
+    if arg_task:
+        bpath = boards_dir / f"{arg_task}.json"
+        if not bpath.is_file():
+            raise DispatchClaimError("board_missing", f"active board not found for task {arg_task!r}")
+        board = _read_active_board(bpath)
+        if (board.get("delivery") or {}).get("delivered_at"):
+            raise DispatchClaimError("board_delivered", f"board {arg_task!r} is already delivered")
+        target_node = arg_node or arg_wp
+        if arg_node and arg_wp and arg_node != arg_wp:
+            raise DispatchClaimError(
+                "board_node_mismatch",
+                f"--node-id {arg_node!r} does not match --work-package {arg_wp!r}",
+            )
+        if not target_node:
+            raise DispatchClaimError("board_node_missing", f"task {arg_task!r} requires a node_id or work_package")
+        nodes = {n.get("id"): n for n in board.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+        node = nodes.get(target_node)
+        if not node:
+            raise DispatchClaimError(
+                "board_node_missing",
+                f"node {target_node!r} not found in active board {arg_task!r}",
+            )
+        matched_board = board
+        matched_node = node
+        matched_task_id = str(board.get("task_id") or arg_task)
+    elif arg_node or arg_wp:
+        target_node = arg_node or arg_wp
+        if arg_node and arg_wp and arg_node != arg_wp:
+            raise DispatchClaimError(
+                "board_node_mismatch",
+                f"--node-id {arg_node!r} does not match --work-package {arg_wp!r}",
+            )
+        matches = []
+        if boards_dir.is_dir():
+            for bpath in sorted(boards_dir.glob("*.json")):
+                try:
+                    board = _read_active_board(bpath)
+                except DispatchClaimError:
+                    if arg_node:
+                        raise
+                    continue
+                if (board.get("delivery") or {}).get("delivered_at"):
+                    continue
+                for n in board.get("nodes", []):
+                    if isinstance(n, dict) and n.get("id") == target_node:
+                        if arg_node or n.get("kind") in ("work", "integrate"):
+                            matches.append((str(board.get("task_id") or bpath.stem), board, n))
+        if len(matches) > 1:
+            tasks = [m[0] for m in matches]
+            raise DispatchClaimError(
+                "board_ambiguous",
+                f"active board node {target_node!r} matched multiple tasks {tasks}; pass --task-id",
+            )
+        if len(matches) == 1:
+            matched_task_id, matched_board, matched_node = matches[0]
+        elif arg_node:
+            raise DispatchClaimError(
+                "board_node_missing",
+                f"active board node {arg_node!r} not found in any active board",
+            )
+
+    if matched_board is None or matched_node is None:
+        standalone_attempt = (
+            int(caller_attempt)
+            if caller_attempt is not None
+            else (
+                int(resume_intent_obj["attempt"])
+                if resume_intent_obj and resume_intent_obj.get("attempt") is not None
+                else 1
+            )
+        )
+        return {
+            "board_verified": False,
+            "standalone": True,
+            "task_id": "_standalone",
+            "node_id": arg_node or arg_wp,
+            "attempt": standalone_attempt,
+            "verified_attempt": None,
+            "attempt_verification": "standalone_unverified",
+            "board_verified_at": None,
+            "board_node_status": None,
+        }
+
+    if matched_node.get("kind") not in ("work", "integrate"):
+        raise DispatchClaimError(
+            "board_node_invalid",
+            f"board node {matched_node.get('id')!r} kind={matched_node.get('kind')!r} is not work/integrate",
+        )
+    allowed_statuses = ("running", "review", "done") if for_adoption else ("running",)
+    node_status = matched_node.get("status")
+    if node_status not in allowed_statuses:
+        raise DispatchClaimError(
+            "board_node_not_active",
+            f"board node {matched_node.get('id')!r} status={node_status!r} is not in {allowed_statuses}",
+        )
+    assignee = matched_node.get("assignee")
+    if isinstance(assignee, dict) and (assignee.get("lane") or assignee.get("provider") or assignee.get("model")):
+        if role_policy is not None:
+            owner = role_policy.normalize_owner(assignee)
+            if owner != "gemini":
+                raise DispatchClaimError(
+                    "board_owner_mismatch",
+                    f"board node {matched_node.get('id')!r} is owned by {owner!r}, not 'gemini'",
+                )
+    board_attempt = matched_node.get("attempt")
+    if not isinstance(board_attempt, int) or isinstance(board_attempt, bool) or board_attempt < 1:
+        raise DispatchClaimError(
+            "board_attempt_invalid",
+            f"board node {matched_node.get('id')!r} has invalid attempt {board_attempt!r}",
+        )
+    if caller_attempt is not None and int(caller_attempt) != board_attempt:
+        raise DispatchClaimError(
+            "board_attempt_mismatch",
+            f"caller --attempt {caller_attempt} != active board attempt {board_attempt}",
+        )
+    if (
+        resume_intent_obj is not None
+        and resume_intent_obj.get("attempt") is not None
+        and int(resume_intent_obj["attempt"]) != board_attempt
+    ):
+        raise DispatchClaimError(
+            "board_attempt_mismatch",
+            f"resume intent attempt {resume_intent_obj['attempt']} != active board attempt {board_attempt}",
+        )
+    return {
+        "board_verified": True,
+        "standalone": False,
+        "task_id": matched_task_id,
+        "node_id": str(matched_node["id"]),
+        "attempt": board_attempt,
+        "verified_attempt": board_attempt,
+        "attempt_verification": "active_board_pre_dispatch",
+        "board_verified_at": now_iso(),
+        "board_node_status": str(node_status),
+    }
+
+
 def claim_dispatch_intent(
     project,
     task_id,
@@ -779,6 +999,10 @@ def claim_dispatch_intent(
     checkpoint_files=None,
     pre_snapshot=None,
     expected_supersedes_intent_id=None,
+    board_verified=False,
+    attempt_verification="standalone_unverified",
+    board_verified_at=None,
+    board_node_status=None,
 ):
     """Execute the shared atomic claim protocol for a Gemini dispatch."""
     ipath = intent_file_path(project, task_id, node_id)
@@ -829,6 +1053,12 @@ def claim_dispatch_intent(
             "task_id": str(task_id),
             "node_id": str(node_id),
             "attempt": int(attempt),
+            "verified_attempt": int(attempt) if board_verified else None,
+            "board_verified": bool(board_verified),
+            "attempt_verification": attempt_verification,
+            "board_verified_at": board_verified_at,
+            "board_node_status": board_node_status,
+            "standalone": not bool(board_verified),
             "owner": "gemini",
             "lane": "gemini",
             "model": resolved_model,
@@ -860,11 +1090,250 @@ def claim_dispatch_intent(
 
 
 _ALLOWED_PHASE_TRANSITIONS = {
-    "claimed": {"submitting", "failed", "interrupted"},
-    "submitting": {"dispatched", "failed", "interrupted"},
+    "claimed": {"submitting", "completed", "failed", "interrupted"},
+    "submitting": {"dispatched", "completed", "failed", "interrupted"},
     "dispatched": {"completed", "recorded", "failed", "interrupted"},
     "completed": {"recorded", "failed"},
+    "recorded": {"recorded"},
 }
+
+
+def _is_durable_success_published(record_path, auth_request_id, role, calls_dir):
+    """Return existing durable success record dict if canonical record + binding are already durable."""
+    if not os.path.isfile(record_path):
+        return None
+    try:
+        with open(record_path, "r", encoding="utf-8") as fh:
+            existing = json.load(fh)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(existing, dict) or existing.get("status") != "ok":
+        return None
+    if existing.get("request_id") != auth_request_id:
+        return None
+    if role in REVIEW_ROLES or role == "produce":
+        bpath = existing.get("runner_binding_path") or os.path.join(calls_dir, f"{auth_request_id}.binding.json")
+        if not bpath or not os.path.isfile(bpath):
+            return None
+        try:
+            with open(bpath, "r", encoding="utf-8") as fh:
+                bdata = json.load(fh)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(bdata, dict) or bdata.get("request_id") != auth_request_id:
+            return None
+    return existing
+
+
+def rejected_call_record_path(calls_dir, request_id):
+    return os.path.join(
+        os.path.abspath(calls_dir),
+        "rejected",
+        f"{request_id}.{os.getpid()}.{uuid.uuid4().hex[:6]}.rejected.json",
+    )
+
+
+def publish_dispatch_result(
+    *,
+    intent_path,
+    intent_lock,
+    intent_obj,
+    auth_request_id,
+    role,
+    status,
+    scope_violation,
+    post_checkpoint,
+    record,
+    record_path,
+    calls_dir,
+    raw_message,
+    result_obj,
+    no_ledger,
+    ledger_path,
+    finished_iso,
+    is_probe,
+    project,
+    args_model,
+    resolved_model,
+    actual_model,
+    model_verified,
+    resolved_effort,
+    cwd,
+    conv_id,
+    new_session_reason,
+):
+    """Execute a recoverable publication transaction under node_claim_lock.
+
+    Ordering guarantee for success:
+      1. Verify intent ownership/identity/phase under lock (and adopt idempotently if already durably recorded).
+      2. Advance intent to 'completed' with publication_state='publishing' (never 'recorded' yet).
+      3. Durably write binding (temp+fsync+replace) and canonical call record (temp+fsync+replace).
+      4. Only after binding and record are durable on disk, advance intent to 'recorded' (publication_state='committed').
+
+    If ownership/phase verification rejects this publisher, canonical record_path and binding_path
+    are never touched; diagnostics are written to a separate rejected/ path instead.
+    """
+    def _write_side_effects():
+        if not no_ledger and ledger_path:
+            try:
+                note = f"role={role} {auth_request_id} {status} gemini"
+                with open(ledger_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"\n| {finished_iso} | {note} |\n")
+                record["quota_ledger"] = os.path.abspath(ledger_path)
+            except OSError:
+                record["quota_ledger"] = None
+        if not is_probe:
+            try:
+                agent_sessions.update_session(
+                    project,
+                    "gemini",
+                    request_id=auth_request_id,
+                    role=role,
+                    requested_model=args_model or "auto",
+                    resolved_model=resolved_model,
+                    actual_model=actual_model,
+                    model_verified=bool(model_verified),
+                    effort=resolved_effort,
+                    workspace=cwd,
+                    session_id=conv_id,
+                    session_reused=False,
+                    new_session_reason=new_session_reason,
+                    status=status,
+                    started_at=record.get("started_at"),
+                    finished_at=finished_iso,
+                    summary=raw_message,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
+
+    def _write_binding():
+        if role in REVIEW_ROLES and status == "ok" and result_obj is not None:
+            binding = build_binding("review", record, raw_message or "")
+            binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
+            atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
+            record["runner_binding_path"] = os.path.abspath(binding_path)
+            record["runner_binding_sha256"] = binding["binding_sha256"]
+            return os.path.abspath(binding_path)
+        if role == "produce" and status == "ok" and not scope_violation:
+            record["transcript_sha256"] = record.get("transcript_sha256")
+            binding = build_binding("produce", record, raw_message or "")
+            binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
+            atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
+            record["runner_binding_path"] = os.path.abspath(binding_path)
+            record["runner_binding_sha256"] = binding["binding_sha256"]
+            return os.path.abspath(binding_path)
+        return None
+
+    if not (intent_path and intent_lock and intent_obj):
+        _write_binding()
+        _write_side_effects()
+        atomic_write(record_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        return status, record, intent_obj, None
+
+    try:
+        with node_claim_lock(intent_lock):
+            current = read_intent_file(intent_path)
+            if current.get("owner") != "gemini":
+                raise DispatchClaimError(
+                    "owner_mismatch",
+                    f"intent owner {current.get('owner')!r} != expected 'gemini'",
+                )
+            if current.get("intent_id") != intent_obj["intent_id"]:
+                raise DispatchClaimError(
+                    "intent_superseded",
+                    f"intent_id {current.get('intent_id')!r} != expected {intent_obj['intent_id']!r}",
+                )
+            if current.get("request_id") != auth_request_id:
+                raise DispatchClaimError(
+                    "request_mismatch",
+                    f"request_id {current.get('request_id')!r} != expected {auth_request_id!r}",
+                )
+
+            cur_phase = current.get("phase")
+            is_success = status == "ok" and not scope_violation
+
+            if cur_phase == "recorded":
+                existing_durable = _is_durable_success_published(record_path, auth_request_id, role, calls_dir)
+                if is_success and existing_durable is not None:
+                    return "ok", existing_durable, current, None
+                if not is_success:
+                    raise DispatchClaimError(
+                        "phase_conflict",
+                        "intent phase is already 'recorded'; refusing to overwrite canonical record with failure",
+                    )
+                # cur_phase == 'recorded' but durable files are missing/incomplete: recover by completing publication.
+            elif cur_phase not in ("claimed", "submitting", "dispatched", "completed"):
+                raise DispatchClaimError(
+                    "phase_conflict",
+                    f"intent phase {cur_phase!r} not in publishable phases",
+                )
+
+            if is_success:
+                if cur_phase in ("claimed", "submitting", "dispatched"):
+                    current.update({
+                        "phase": "completed",
+                        "publication_state": "publishing",
+                        "publication_started_at": now_iso(),
+                        "checkpoint_files": post_checkpoint,
+                        "known_partial_files": post_checkpoint,
+                        "error_code": None,
+                        "blocked_reason": None,
+                    })
+                    write_intent_file(intent_path, current)
+
+                binding_written = _write_binding()
+                _write_side_effects()
+                record_body = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+                atomic_write(record_path, record_body)
+
+                if not os.path.isfile(record_path):
+                    raise DispatchClaimError("publication_not_durable", f"missing canonical record {record_path}")
+                if binding_written and not os.path.isfile(binding_written):
+                    raise DispatchClaimError("publication_not_durable", f"missing canonical binding {binding_written}")
+
+                current.update({
+                    "phase": "recorded",
+                    "publication_state": "committed",
+                    "published_at": now_iso(),
+                    "checkpoint_files": post_checkpoint,
+                    "known_partial_files": post_checkpoint,
+                    "record_sha256": sha256_text(record_body),
+                    "binding_sha256": record.get("runner_binding_sha256"),
+                    "error_code": None,
+                    "blocked_reason": None,
+                })
+                write_intent_file(intent_path, current)
+                return status, record, current, None
+
+            # Failure / interrupted publication path (cur_phase is not 'recorded').
+            final_phase = "interrupted" if status in ("timeout", "incomplete") else "failed"
+            current.update({
+                "phase": final_phase,
+                "publication_state": "failed",
+                "error_code": status,
+                "blocked_reason": record.get("error"),
+            })
+            write_intent_file(intent_path, current)
+            _write_side_effects()
+            atomic_write(record_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+            return status, record, current, None
+    except DispatchClaimError as exc:
+        err_msg = f"{exc.code}: {exc.message}"
+        record["status"] = "failed"
+        record["error"] = err_msg if not record.get("error") else f"{record['error']}; {err_msg}"
+        record["exit_code"] = 1
+        record["produce_artifact_hash"] = None
+        if role == "produce":
+            record["artifact_sha256"] = None
+        record["publication_rejected"] = True
+        diag_path = rejected_call_record_path(calls_dir, auth_request_id)
+        record["rejected_diagnostic_path"] = diag_path
+        atomic_write(diag_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        print(
+            f"[FAIL] publication transaction rejected publisher ({exc.code}): {exc.message}; diagnostic={diag_path}",
+            file=sys.stderr,
+        )
+        return "failed", record, intent_obj, diag_path
 
 
 def update_intent_phase(
@@ -1011,7 +1480,7 @@ def main():
                     help="orchestration task_id for persistent dispatch intent")
     ap.add_argument("--node-id", default=None,
                     help="orchestration node_id for persistent dispatch intent")
-    ap.add_argument("--attempt", type=int, default=1,
+    ap.add_argument("--attempt", type=int, default=None,
                     help="orchestration attempt number for dispatch intent")
     ap.add_argument("--resume-intent", default=None,
                     help="intent_id or path to intent.json for dirty workspace recovery")
@@ -1227,7 +1696,7 @@ def main():
                 allowed_paths,
                 expected_task_id=args.task_id or resume_intent_obj.get("task_id"),
                 expected_node_id=args.node_id or resume_intent_obj.get("node_id"),
-                expected_attempt=args.attempt,
+                expected_attempt=args.attempt if args.attempt is not None else resume_intent_obj.get("attempt"),
             )
             if reconcile_errs:
                 print(f"[FAIL] dirty workspace attribution failed: {', '.join(reconcile_errs)}", file=sys.stderr)
@@ -1281,7 +1750,7 @@ def main():
         if adopt_intent_obj.get("remote_session_id") != args.poll_conversation:
             print("[FAIL] result adoption conversation_id does not match original intent remote_session_id", file=sys.stderr)
             return 4
-        if adopt_intent_obj.get("phase") not in ("dispatched", "completed", "interrupted"):
+        if adopt_intent_obj.get("phase") not in ("dispatched", "completed", "interrupted", "recorded"):
             print(f"[FAIL] result adoption invalid intent phase: {adopt_intent_obj.get('phase')!r}", file=sys.stderr)
             return 4
         if role == "produce":
@@ -1346,8 +1815,17 @@ def main():
     intent_path = None
     intent_lock = None
     intent_obj = None
-    dispatch_task_id = args.task_id or "_standalone"
-    dispatch_node_id = args.node_id or args.work_package or request_id
+    board_target = {
+        "board_verified": False,
+        "standalone": True,
+        "task_id": "_standalone",
+        "node_id": args.node_id or args.work_package or request_id,
+        "attempt": int(args.attempt) if args.attempt is not None else 1,
+        "verified_attempt": None,
+        "attempt_verification": "standalone_unverified",
+        "board_verified_at": None,
+        "board_node_status": None,
+    }
     if resume_intent_obj is not None:
         if args.task_id and str(args.task_id) != str(resume_intent_obj.get("task_id") or ""):
             print(f"[FAIL] --task-id {args.task_id!r} does not match resume intent task_id {resume_intent_obj.get('task_id')!r}", file=sys.stderr)
@@ -1355,8 +1833,25 @@ def main():
         if args.node_id and str(args.node_id) != str(resume_intent_obj.get("node_id") or ""):
             print(f"[FAIL] --node-id {args.node_id!r} does not match resume intent node_id {resume_intent_obj.get('node_id')!r}", file=sys.stderr)
             return 4
-        dispatch_task_id = resume_intent_obj.get("task_id") or dispatch_task_id
-        dispatch_node_id = resume_intent_obj.get("node_id") or dispatch_node_id
+    if not is_probe and role == "produce":
+        ref_intent = adopt_intent_obj if args.poll_conversation else resume_intent_obj
+        eff_task_arg = args.task_id or (ref_intent.get("task_id") if ref_intent else None)
+        eff_node_arg = args.node_id or (ref_intent.get("node_id") if ref_intent else None)
+        try:
+            board_target = resolve_active_board_target(
+                project,
+                task_id=eff_task_arg,
+                node_id=eff_node_arg,
+                work_package=args.work_package,
+                caller_attempt=args.attempt,
+                resume_intent_obj=ref_intent,
+                for_adoption=bool(args.poll_conversation),
+            )
+        except DispatchClaimError as exc:
+            print(f"[FAIL] active board verification failed ({exc.code}): {exc.message}", file=sys.stderr)
+            return 4
+    dispatch_task_id = board_target["task_id"] or "_standalone"
+    dispatch_node_id = board_target["node_id"] or args.work_package or request_id
 
     # Compute exact runner-owned bookkeeping paths so all other files under
     # _work/dispatch, _work/calls, and _work/agents/gemini remain monitored.
@@ -1404,7 +1899,7 @@ def main():
     initial_checkpoint = collect_checkpoint_files(cwd, allowed_paths) if role == "produce" else {}
     if not is_probe and not args.poll_conversation:
         try:
-            claim_attempt = int(resume_intent_obj["attempt"]) if (resume_intent_obj and resume_intent_obj.get("attempt") is not None) else args.attempt
+            claim_attempt = int(board_target["attempt"])
             intent_path, intent_lock, intent_obj = claim_dispatch_intent(
                 project,
                 dispatch_task_id,
@@ -1422,6 +1917,10 @@ def main():
                 checkpoint_files=initial_checkpoint,
                 pre_snapshot=pre_snapshot,
                 expected_supersedes_intent_id=resume_intent_obj["intent_id"] if resume_intent_obj else None,
+                board_verified=bool(board_target["board_verified"]),
+                attempt_verification=board_target["attempt_verification"],
+                board_verified_at=board_target["board_verified_at"],
+                board_node_status=board_target["board_node_status"],
             )
         except DispatchClaimError as exc:
             print(f"[FAIL] dispatch claim blocked ({exc.code}): {exc.message}", file=sys.stderr)
@@ -1633,26 +2132,43 @@ def main():
             rc_ha, out_ha, _ = _git_run(cwd, "rev-parse", "HEAD")
             head_after = out_ha.strip() if rc_ha == 0 else None
 
-    auth_task_id = (
+    board_verified = bool(board_target["board_verified"]) or bool(intent_obj and intent_obj.get("board_verified"))
+    attempt_verification = (
+        board_target["attempt_verification"]
+        if board_target["board_verified"]
+        else (
+            intent_obj.get("attempt_verification")
+            if intent_obj and intent_obj.get("attempt_verification")
+            else "standalone_unverified"
+        )
+    )
+    board_verified_at = (
+        board_target["board_verified_at"]
+        if board_target["board_verified"]
+        else (intent_obj.get("board_verified_at") if intent_obj else None)
+    )
+    raw_intent_task = (
         intent_obj.get("task_id")
         if intent_obj
         else (resume_intent_obj.get("task_id") if resume_intent_obj else None)
     )
+    auth_task_id = raw_intent_task if (board_verified and raw_intent_task and raw_intent_task != "_standalone") else None
     auth_node_id = (
         intent_obj.get("node_id")
         if intent_obj
         else (resume_intent_obj.get("node_id") if resume_intent_obj else None)
     )
     auth_request_id = (intent_obj.get("request_id") if intent_obj else None) or request_id
-    verified_attempt = (
+    raw_attempt = (
         int(intent_obj["attempt"])
         if intent_obj and intent_obj.get("attempt") is not None
         else (
             int(resume_intent_obj["attempt"])
             if resume_intent_obj and resume_intent_obj.get("attempt") is not None
-            else int(args.attempt)
+            else int(board_target["attempt"])
         )
     )
+    verified_attempt = raw_attempt if board_verified else None
     trusted_checkpoint_out = (
         post_checkpoint
         if (status == "ok" and not scope_violation)
@@ -1672,11 +2188,17 @@ def main():
         "role_source": role_source,
         "task_owner": task_owner,
         "task_id": auth_task_id,
+        "board_task": auth_task_id,
         "node_id": auth_node_id,
+        "board_node": auth_node_id if board_verified else None,
         "milestone": args.milestone,
         "work_package": auth_node_id or args.work_package,
-        "attempt": verified_attempt,
+        "attempt": raw_attempt,
         "verified_attempt": verified_attempt,
+        "board_verified": board_verified,
+        "attempt_verification": attempt_verification,
+        "board_verified_at": board_verified_at,
+        "standalone": not board_verified,
         "produce_request_id": args.produce_request_id,
         "produce_artifact": os.path.abspath(args.produce_artifact) if args.produce_artifact else None,
         "produce_artifact_hash": produced_hash,
@@ -1745,9 +2267,14 @@ def main():
         "dispatch_intent": {
             "intent_id": intent_obj.get("intent_id") if intent_obj else None,
             "intent_path": intent_path,
-            "task_id": auth_task_id if intent_obj else None,
+            "task_id": raw_intent_task if intent_obj else None,
             "node_id": auth_node_id if intent_obj else None,
-            "attempt": verified_attempt if intent_obj else None,
+            "attempt": raw_attempt if intent_obj else None,
+            "verified_attempt": verified_attempt if intent_obj else None,
+            "board_verified": board_verified,
+            "attempt_verification": attempt_verification,
+            "board_verified_at": board_verified_at,
+            "standalone": not board_verified,
             "supersedes_intent_id": intent_obj.get("supersedes_intent_id") if intent_obj else None,
             "supersedes_request_id": intent_obj.get("supersedes_request_id") if intent_obj else None,
             "supersession_proof": intent_obj.get("supersession_proof") if intent_obj else None,
@@ -1761,89 +2288,38 @@ def main():
         "error": err,
     }
 
-    # Verify and transition ownership of the active intent under lock BEFORE publishing
-    # any runner binding or canonical success record. If the intent update rejects the
-    # publisher, fail closed and never publish an ok record.
-    if intent_path and intent_lock and intent_obj:
-        final_phase = "recorded" if status == "ok" else ("interrupted" if status in ("timeout", "incomplete") else "failed")
-        intent_updates = {
-            "phase": final_phase,
-            "error_code": status if status != "ok" else None,
-            "blocked_reason": err if status != "ok" else None,
-        }
-        if status == "ok" and not scope_violation:
-            intent_updates["checkpoint_files"] = post_checkpoint
-            intent_updates["known_partial_files"] = post_checkpoint
-        try:
-            intent_obj = update_intent_phase(
-                intent_path,
-                intent_lock,
-                intent_updates,
-                expected_intent_id=intent_obj["intent_id"],
-                expected_request_id=auth_request_id,
-                expected_phases=("claimed", "submitting", "dispatched", "completed"),
-            )
-        except DispatchClaimError as exc:
-            status = "failed"
-            err = f"{exc.code}: {exc.message}" if not err else f"{err}; {exc.code}: {exc.message}"
-            record["status"] = "failed"
-            record["error"] = err
-            record["exit_code"] = 1
-            record["produce_artifact_hash"] = None
-            if role == "produce":
-                record["artifact_sha256"] = None
-            fail_ev = {"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message, "request_id": auth_request_id}
-            with open(events_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(fail_ev, ensure_ascii=False) + "\n")
-            print(f"[FAIL] final intent ownership verification rejected publisher ({exc.code}): {exc.message}", file=sys.stderr)
-
-    if role in REVIEW_ROLES and status == "ok" and result_obj is not None:
-        binding = build_binding("review", record, raw_message or "")
-        binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
-        atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
-        record["runner_binding_path"] = os.path.abspath(binding_path)
-        record["runner_binding_sha256"] = binding["binding_sha256"]
-    elif role == "produce" and status == "ok" and not scope_violation:
+    if role == "produce" and status == "ok" and not scope_violation:
         # The raw transcript is authoritative for the Gemini production binding.
         record["transcript_sha256"] = transcript_hash
-        binding = build_binding("produce", record, raw_message or "")
-        binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
-        atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
-        record["runner_binding_path"] = os.path.abspath(binding_path)
-        record["runner_binding_sha256"] = binding["binding_sha256"]
 
-    if not args.no_ledger:
-        try:
-            note = f"role={role} {auth_request_id} {status} gemini"
-            with open(args.ledger, "a", encoding="utf-8") as fh:
-                fh.write(f"\n| {finished_iso} | {note} |\n")
-            record["quota_ledger"] = os.path.abspath(args.ledger)
-        except OSError:
-            record["quota_ledger"] = None
-    if not is_probe:
-        try:
-            agent_sessions.update_session(
-                project,
-                "gemini",
-                request_id=auth_request_id,
-                role=role,
-                requested_model=args.model or "auto",
-                resolved_model=resolved_model,
-                actual_model=actual_model,
-                model_verified=bool(model_verified),
-                effort=resolved_effort,
-                workspace=cwd,
-                session_id=conv_id,
-                session_reused=False,
-                new_session_reason=new_session_reason,
-                status=status,
-                started_at=started_iso,
-                finished_at=finished_iso,
-                summary=raw_message,
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
-    atomic_write(record_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    status, record, intent_obj, _rejected_path = publish_dispatch_result(
+        intent_path=intent_path,
+        intent_lock=intent_lock,
+        intent_obj=intent_obj,
+        auth_request_id=auth_request_id,
+        role=role,
+        status=status,
+        scope_violation=scope_violation,
+        post_checkpoint=post_checkpoint,
+        record=record,
+        record_path=record_path,
+        calls_dir=calls_dir,
+        raw_message=raw_message,
+        result_obj=result_obj,
+        no_ledger=args.no_ledger,
+        ledger_path=args.ledger,
+        finished_iso=finished_iso,
+        is_probe=is_probe,
+        project=project,
+        args_model=args.model,
+        resolved_model=resolved_model,
+        actual_model=actual_model,
+        model_verified=model_verified,
+        resolved_effort=resolved_effort,
+        cwd=cwd,
+        conv_id=conv_id,
+        new_session_reason=new_session_reason,
+    )
     if reserved and review_budget:
         review_budget.finalize(project, request_id)
     print(json.dumps(record, ensure_ascii=False))
