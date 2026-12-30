@@ -1279,6 +1279,8 @@ def main():
                     help="orchestration task_id for persistent dispatch intent and delivery_check binding")
     ap.add_argument("--node-id", default=None,
                     help="orchestration node_id for persistent dispatch intent and delivery_check binding")
+    ap.add_argument("--intent-key", default=None,
+                    help="optional dispatch intent storage/lookup key (defaults to --node-id)")
     ap.add_argument("--attempt", type=int, default=None,
                     help="orchestration attempt number for dispatch intent and delivery_check binding")
     ap.add_argument("--resume-intent", default=None,
@@ -1369,6 +1371,7 @@ def main():
     if bool(dispatch_task_id) != bool(dispatch_node_id):
         print("[FAIL] --task-id and --node-id must be provided together", file=sys.stderr)
         return 2
+    dispatch_intent_key = str(args.intent_key or "").strip() or dispatch_node_id
     dispatch_attempt_raw = review_binding_info.get("attempt")
     dispatch_attempt = int(dispatch_attempt_raw) if dispatch_attempt_raw is not None else 1
     effective_produce_request_id = review_binding_info.get("produce_request_id") or args.produce_request_id
@@ -1591,7 +1594,7 @@ def main():
                 intent_path, intent_lock, intent_obj = claim_dispatch_intent(
                     project,
                     dispatch_task_id,
-                    dispatch_node_id,
+                    dispatch_intent_key,
                     attempt=dispatch_attempt,
                     resolved_model=model,
                     resolved_effort=effort,
@@ -1849,6 +1852,7 @@ def main():
             "board_task": dispatch_task_id,
             "board_node": dispatch_node_id,
             "attempt": dispatch_attempt if (dispatch_task_id or args.attempt is not None) else None,
+            "intent_key": dispatch_intent_key if (not is_probe and dispatch_task_id and dispatch_node_id) else None,
             "intent_id": intent_obj.get("intent_id") if intent_obj else None,
             "produce_request_id": effective_produce_request_id,
             "binding_nonce": binding_nonce,
