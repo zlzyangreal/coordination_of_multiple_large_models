@@ -167,6 +167,17 @@ function assertZeroLeakage(payloadOrText, forbiddenTokens = []) {
   }
 }
 
+function compactCanonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => compactCanonicalJson(item)).join(',')}]`
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort()
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${compactCanonicalJson(value[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
 async function setupDeliveryCheckProject() {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'mmc-engine-dc-'))
   await cp(path.join(root, 'scripts'), path.join(tmp, 'scripts'), { recursive: true })
@@ -224,6 +235,34 @@ async function setupDeliveryCheckProject() {
   )
   const evidenceSha256 = sha256Hex(await readFile(evidencePath, 'utf8'))
 
+  const bindingPath = path.join(tmp, '_work', 'calls', 'R-PROD-1.binding.json')
+  const bindingBody = {
+    kind: 'produce',
+    request_id: 'R-PROD-1',
+    task_id: 't1',
+    board_task: 't1',
+    node_id: 'w1',
+    board_node: 'w1',
+    work_package: 'w1',
+    attempt: 1,
+    verified_attempt: 1,
+    artifact: artifactRel,
+    artifact_sha256: artifactSha256,
+    commit: commitSha,
+    head_commit: commitSha,
+    lane: 'gemini',
+    model: 'gemini-4-hydrogen-medium',
+  }
+  const bindingSha256 = sha256Hex(compactCanonicalJson(bindingBody))
+  await writeFile(
+    bindingPath,
+    JSON.stringify({
+      ...bindingBody,
+      binding_sha256: bindingSha256,
+    }),
+    'utf8',
+  )
+
   await writeFile(
     path.join(tmp, '_work', 'calls', 'R-PROD-1.json'),
     JSON.stringify({
@@ -231,11 +270,14 @@ async function setupDeliveryCheckProject() {
       role: 'produce',
       status: 'ok',
       task_owner: 'gemini',
+      task_id: 't1',
       work_package: 'w1',
       attempt: 1,
       artifact: artifactRel,
       artifact_sha256: artifactSha256,
       commit: commitSha,
+      runner_binding_path: bindingPath,
+      runner_binding_sha256: bindingSha256,
     }),
     'utf8',
   )
