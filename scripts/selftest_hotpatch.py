@@ -2287,7 +2287,7 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
     proj_e, _rec_e, art_sha_e, ev_sha_e, ev_file_e, run_orch_e = _setup_board("ev_prov", "t-ev-prov")
     board_e = orchestration.load_board(str(proj_e), "t-ev-prov")
     w1_node_e = next(n for n in board_e["nodes"] if n["id"] == "w1")
-    art_abs_e = str(proj_e / "src" / "app.py")
+    art_abs_e = orchestration._input_path(str(proj_e), "src/app.py")
 
     bad_ev = proj_e / "_work" / "evidence" / "ev-no-git-head.json"
     ev_log_sha_e = hashlib.sha256((proj_e / "_work" / "evidence" / "ev-1.log").read_bytes()).hexdigest()
@@ -2330,6 +2330,17 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
     orig_bind = json.loads(bind_p_e.read_text(encoding="utf-8"))
     orig_intent = json.loads(intent_p_e.read_text(encoding="utf-8"))
 
+    pos_ok = False
+    pos_detail = ""
+    try:
+        orchestration._verify_production_provenance(
+            str(proj_e), w1_node_e, task_id="t-ev-prov", artifact_abs=art_abs_e, artifact_sha256=art_sha_e, commit="3333333"
+        )
+        pos_ok = True
+    except Exception as exc:
+        pos_detail = f"{type(exc).__name__}: {exc}"
+    check("WP1e/V342-R1-03: accepts valid production provenance fixture", pos_ok, pos_detail)
+
     def _expect_prov_reject(label: str, call_mod: dict | None = None, bind_mod: dict | None = None, intent_mod: dict | None = None, remove_intent: bool = False) -> None:
         c_data = dict(orig_call, **(call_mod or {}))
         _write_json(call_p_e, c_data)
@@ -2348,13 +2359,17 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
         else:
             _write_json(intent_p_e, dict(orig_intent, **(intent_mod or {})))
         rejected = False
+        reject_detail = "no BoardError raised"
         try:
             orchestration._verify_production_provenance(
                 str(proj_e), w1_node_e, task_id="t-ev-prov", artifact_abs=art_abs_e, artifact_sha256=art_sha_e, commit="3333333"
             )
         except orchestration.BoardError as exc:
             rejected = exc.code == 4
-        check(f"WP1e/V342-R1-03: rejects {label} with BoardError 4", rejected)
+            reject_detail = f"code={exc.code} err={exc}"
+        except Exception as exc:
+            reject_detail = f"{type(exc).__name__}: {exc}"
+        check(f"WP1e/V342-R1-03: rejects {label} with BoardError 4", rejected, reject_detail)
 
     _expect_prov_reject("call missing board_verified", call_mod={"board_verified": False})
     _expect_prov_reject("call mismatched verified_attempt", call_mod={"verified_attempt": 2})
@@ -2479,8 +2494,10 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
     canon_bind = run_gemini.build_binding("produce", canon_record, "done")
     canon_record["runner_binding_path"] = os.path.abspath(str(canon_bind_p))
     canon_record["runner_binding_sha256"] = canon_bind["binding_sha256"]
-    _write_json(canon_bind_p, canon_bind)
-    _write_json(canon_rec_p, canon_record)
+    canon_bind_text = json.dumps(canon_bind, ensure_ascii=False, indent=2) + "\n"
+    canon_rec_text = json.dumps(canon_record, ensure_ascii=False, indent=2) + "\n"
+    run_gemini.atomic_write(str(canon_bind_p), canon_bind_text)
+    run_gemini.atomic_write(str(canon_rec_p), canon_rec_text)
     rec_bytes_before = canon_rec_p.read_bytes()
     bind_bytes_before = canon_bind_p.read_bytes()
 
@@ -2531,6 +2548,7 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
         and canon_bind_p.read_bytes() == bind_bytes_before
         and disk_intent.get("phase") == "recorded"
         and disk_intent.get("publication_state") == "committed"
+        and disk_intent.get("record_sha256") == run_gemini.sha256_text(canon_rec_text)
         and disk_intent.get("record_sha256") == hashlib.sha256(rec_bytes_before).hexdigest()
         and disk_intent.get("binding_sha256") == canon_bind["binding_sha256"]
         and bool(disk_intent.get("published_at"))
@@ -2542,7 +2560,7 @@ def test_r1_r3_remediation_regressions(work: Path) -> None:
 
     # Corrupt/inconsistent durable record must fail closed and not be overwritten
     corrupt_rec = dict(canon_record, artifact_sha256="f" * 64)
-    _write_json(canon_rec_p, corrupt_rec)
+    run_gemini.atomic_write(str(canon_rec_p), json.dumps(corrupt_rec, ensure_ascii=False, indent=2) + "\n")
     corrupt_bytes_before = canon_rec_p.read_bytes()
     _write_json(intent_path_p, dict(intent_obj_p, phase="completed", publication_state="publishing"))
     c_status, _c_rec, _c_intent, c_diag = run_gemini.publish_dispatch_result(
