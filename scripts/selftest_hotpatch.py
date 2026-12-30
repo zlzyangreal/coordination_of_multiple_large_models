@@ -1262,6 +1262,21 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
     art.parent.mkdir(parents=True, exist_ok=True)
     art.write_text("x = 1\n", encoding="utf-8")
     art_sha = hashlib.sha256(art.read_bytes()).hexdigest()
+    intent_p = proj / "_work" / "dispatch" / "t-r1" / "w1.intent.json"
+    _write_json(
+        intent_p,
+        {
+            "owner": "gemini",
+            "task_id": "t-r1",
+            "node_id": "w1",
+            "attempt": 1,
+            "verified_attempt": 1,
+            "board_verified": True,
+            "request_id": "c-r1",
+            "intent_id": "intent-c-r1",
+            "phase": "recorded",
+        },
+    )
     c_r1_bind_p = proj / "_work" / "calls" / "c-r1.binding.json"
     c_r1_bind_body = {
         "kind": "produce",
@@ -1273,6 +1288,7 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
         "work_package": "w1",
         "attempt": 1,
         "verified_attempt": 1,
+        "board_verified": True,
         "artifact": "src/app.py",
         "artifact_sha256": art_sha,
         "commit": "2222222",
@@ -1293,6 +1309,8 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
             "node_id": "w1",
             "work_package": "w1",
             "attempt": 1,
+            "verified_attempt": 1,
+            "board_verified": True,
             "task_owner": "gemini",
             "lane": "gemini",
             "model": "gemini-4-hydrogen-medium",
@@ -1304,6 +1322,15 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
             "commit": "2222222",
             "runner_binding_path": os.path.abspath(str(c_r1_bind_p)),
             "runner_binding_sha256": c_r1_bind_sha,
+            "dispatch_intent": {
+                "intent_id": "intent-c-r1",
+                "task_id": "t-r1",
+                "node_id": "w1",
+                "attempt": 1,
+                "verified_attempt": 1,
+                "board_verified": True,
+                "intent_path": os.path.abspath(str(intent_p)),
+            },
         },
     )
     ev_log = proj / "_work" / "evidence" / "ev-1.log"
@@ -1322,6 +1349,7 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
             "artifact": "src/app.py",
             "artifact_sha256": art_sha,
             "commit": "2222222",
+            "git_head": "2222222",
             "log_path": "_work/evidence/ev-1.log",
             "log_sha256": ev_log_sha,
         },
@@ -1912,6 +1940,650 @@ def test_delivery_gate_and_version_regression(work: Path) -> None:
     )
 
 
+def test_r1_r3_remediation_regressions(work: Path) -> None:
+    """Focused regression checks for WP1e (V342-R1-02, V342-R1-03) and WP2b (V342-R3-02)."""
+    orch = os.path.join(HERE, "orchestration.py")
+    secret = "test-supervisor-secret-v342-r4"
+    sup_session = "sup-sess-r4-001"
+
+    def _times() -> tuple[str, str]:
+        dt = datetime.now(timezone.utc)
+        return dt.isoformat(timespec="seconds"), (dt + timedelta(seconds=60)).isoformat(timespec="seconds")
+
+    def _setup_board(tag: str, task_id: str) -> tuple[Path, str, str, str, str, str]:
+        proj = work / f"r4_{tag}"
+        proj.mkdir(parents=True, exist_ok=True)
+        receipts = str(work / f"r4_{tag}_receipts.jsonl")
+        nodes_file = _write_json(
+            proj / "_work" / "nodes.json",
+            [
+                {"id": "w1", "title": "impl", "kind": "work", "depends_on": []},
+                {"id": "r1", "title": "rev", "kind": "review", "reviews": "w1", "depends_on": ["w1"]},
+            ],
+        )
+        art = proj / "src" / "app.py"
+        art.parent.mkdir(parents=True, exist_ok=True)
+        art.write_text(f"val = '{tag}'\n", encoding="utf-8")
+        art_sha = hashlib.sha256(art.read_bytes()).hexdigest()
+        intent_p = proj / "_work" / "dispatch" / task_id / "w1.intent.json"
+        _write_json(
+            intent_p,
+            {
+                "owner": "gemini",
+                "task_id": task_id,
+                "node_id": "w1",
+                "attempt": 1,
+                "verified_attempt": 1,
+                "board_verified": True,
+                "request_id": "c-r4",
+                "intent_id": f"intent-{tag}",
+                "phase": "recorded",
+            },
+        )
+        bind_p = proj / "_work" / "calls" / "c-r4.binding.json"
+        bind_body = {
+            "kind": "produce",
+            "request_id": "c-r4",
+            "task_id": task_id,
+            "board_task": task_id,
+            "node_id": "w1",
+            "board_node": "w1",
+            "work_package": "w1",
+            "attempt": 1,
+            "verified_attempt": 1,
+            "board_verified": True,
+            "artifact": "src/app.py",
+            "artifact_sha256": art_sha,
+            "commit": "3333333",
+            "head_commit": "3333333",
+            "model": "gemini-4-hydrogen-medium",
+            "lane": "gemini",
+        }
+        bind_sha = hashlib.sha256(
+            json.dumps(bind_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        _write_json(bind_p, {**bind_body, "binding_sha256": bind_sha})
+        _write_json(
+            proj / "_work" / "calls" / "c-r4.json",
+            {
+                "request_id": "c-r4",
+                "task_id": task_id,
+                "board_task": task_id,
+                "node_id": "w1",
+                "work_package": "w1",
+                "attempt": 1,
+                "verified_attempt": 1,
+                "board_verified": True,
+                "task_owner": "gemini",
+                "lane": "gemini",
+                "model": "gemini-4-hydrogen-medium",
+                "role": "produce",
+                "status": "ok",
+                "model_verified": True,
+                "artifact": "src/app.py",
+                "artifact_sha256": art_sha,
+                "commit": "3333333",
+                "runner_binding_path": os.path.abspath(str(bind_p)),
+                "runner_binding_sha256": bind_sha,
+                "dispatch_intent": {
+                    "intent_id": f"intent-{tag}",
+                    "task_id": task_id,
+                    "node_id": "w1",
+                    "attempt": 1,
+                    "verified_attempt": 1,
+                    "board_verified": True,
+                    "intent_path": os.path.abspath(str(intent_p)),
+                },
+            },
+        )
+        ev_log = proj / "_work" / "evidence" / "ev-1.log"
+        ev_log.parent.mkdir(parents=True, exist_ok=True)
+        ev_log.write_text("w1 ok\n", encoding="utf-8")
+        ev_log_sha = hashlib.sha256(ev_log.read_bytes()).hexdigest()
+        ev_file = proj / "_work" / "evidence" / "ev-1.json"
+        _write_json(
+            ev_file,
+            {
+                "validator": "selftest",
+                "status": "ok",
+                "ok": True,
+                "exit_code": 0,
+                "work_package": "w1",
+                "artifact": "src/app.py",
+                "artifact_sha256": art_sha,
+                "commit": "3333333",
+                "git_head": "3333333",
+                "log_path": "_work/evidence/ev-1.log",
+                "log_sha256": ev_log_sha,
+            },
+        )
+        ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+        _write_json(
+            proj / "_work" / "gates" / "supervisor_binding.json",
+            _sign_proof(
+                {
+                    "active": True,
+                    "issuer": "dsh_host",
+                    "project_root": os.path.abspath(str(proj)),
+                    "supervisor_session": sup_session,
+                    "bound_at": "2026-12-30T10:00:00+08:00",
+                },
+                secret,
+            ),
+        )
+
+        def run_orch(
+            args: list[str],
+            stdin_obj: dict | None = None,
+            inject_mode: str = "",
+        ) -> tuple[int, dict, str]:
+            runner = (
+                "import hashlib, json, os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import orchestration\n"
+                "secret, proj, sid, mode = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[6]\n"
+                "argv = json.loads(sys.argv[5])\n"
+                "orchestration._host_authority_records = lambda: [{\n"
+                "    'active': True,\n"
+                "    'project_root': os.path.abspath(proj),\n"
+                "    'verification_key': secret,\n"
+                "    'key_sha256': hashlib.sha256(secret.encode('utf-8')).hexdigest(),\n"
+                "    'supervisor_session': sid,\n"
+                "    'host_pid': os.getppid(),\n"
+                "    'host_executable': sys.executable,\n"
+                "}]\n"
+                "if mode == 'exit_on_receipt':\n"
+                "    orchestration._append_receipt = lambda *a, **kw: os._exit(9)\n"
+                "elif mode == 'fail_receipt_and_rollback':\n"
+                "    def _boom(*a, **kw):\n"
+                "        raise orchestration.BoardError(1, 'simulated_receipt_write_failure')\n"
+                "    orchestration._append_receipt = _boom\n"
+                "    _orig_replace = orchestration.os.replace\n"
+                "    def _fail_rb(src, dst):\n"
+                "        if str(src).endswith('.rollback.tmp'):\n"
+                "            raise OSError('simulated_rollback_failure')\n"
+                "        return _orig_replace(src, dst)\n"
+                "    orchestration.os.replace = _fail_rb\n"
+                "sys.argv = ['orchestration.py'] + argv\n"
+                "raise SystemExit(orchestration.main())\n"
+            )
+            full_args = args + ["--project", str(proj), "--task", task_id, "--receipts", receipts, "--json"]
+            proc = subprocess.run(
+                [sys.executable, "-c", runner, HERE, secret, str(proj), sup_session, json.dumps(full_args), inject_mode],
+                input=(json.dumps(stdin_obj) if stdin_obj is not None else None),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            payload = {}
+            for line in (proc.stdout or "").splitlines():
+                if line.strip().startswith("{"):
+                    payload = json.loads(line.strip())
+                    break
+            return proc.returncode, payload, (proc.stderr or "")
+
+        def rev() -> int:
+            _, st, _ = run_orch(["state"])
+            return int(st["task"]["revision"])
+
+        run_orch(["init", "--title", f"r4-{tag}", "--expected-revision", "0"])
+        run_orch(["plan", "--nodes-file", nodes_file, "--expected-revision", str(rev())])
+        run_orch(["assign", "--node", "w1", "--lane", "gemini", "--provider", "google", "--model", "gemini-4-hydrogen-medium", "--expected-revision", str(rev())])
+        run_orch(["assign", "--node", "r1", "--lane", "codex", "--provider", "openai", "--model", "gpt-6.2-sol", "--expected-revision", str(rev())])
+        run_orch(["start", "--node", "w1", "--expected-revision", str(rev())])
+        run_orch(["result", "--node", "w1", "--summary", "done", "--artifact", "src/app.py", "--commit", "3333333", "--child-session", "c-r4", "--child-model", "gemini-4-hydrogen-medium", "--expected-revision", str(rev())])
+        return proj, receipts, art_sha, ev_sha, str(ev_file), run_orch
+
+    def _advance_to_pending(
+        proj: Path,
+        task_id: str,
+        run_orch,
+        ev_sha: str,
+        req_id: str,
+        confirm_tok: str,
+        *,
+        do_confirm: bool,
+    ) -> int:
+        now_s, exp_s = _times()
+        _, st, _ = run_orch(["state"])
+        r = int(st["task"]["revision"])
+        c_sha = hashlib.sha256(confirm_tok.encode("utf-8")).hexdigest()
+        dc_rc, _, dc_err = run_orch(
+            [
+                "delivery-check", "--node", "w1", "--artifact", "src/app.py", "--commit", "3333333",
+                "--evidence-id", "ev-1", "--evidence-sha256", ev_sha,
+                "--checks-json", json.dumps({"artifacts_complete": True, "basic_requirements_covered": True, "task_completed": True, "verification_evidence_submitted": True}),
+                "--supervisor-session", sup_session, "--request-id", req_id, "--supervisor-proof-stdin", "--expected-revision", str(r),
+            ],
+            stdin_obj=_sign_proof(
+                {
+                    "issuer": "dsh_host", "op": "delivery-check", "project_root": os.path.abspath(str(proj)),
+                    "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": task_id,
+                    "node_id": "w1", "attempt": 1, "expected_revision": r, "request_id": req_id,
+                    "nonce": f"n-dc-{req_id}", "confirm_token_sha256": c_sha, "issued_at": now_s, "expires_at": exp_s,
+                },
+                secret,
+            ),
+        )
+        assert dc_rc == 0, f"delivery-check failed: {dc_err}"
+        _, st, _ = run_orch(["state"])
+        r = int(st["task"]["revision"])
+        if not do_confirm:
+            return r
+        conf_rc, _, conf_err = run_orch(
+            [
+                "delivery-check-confirm", "--node", "w1", "--supervisor-session", sup_session,
+                "--request-id", req_id, "--supervisor-proof-stdin", "--expected-revision", str(r),
+            ],
+            stdin_obj=_sign_proof(
+                {
+                    "issuer": "dsh_host", "op": "delivery-check-confirm", "project_root": os.path.abspath(str(proj)),
+                    "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": task_id,
+                    "node_id": "w1", "attempt": 1, "request_id": req_id, "pending_revision": r,
+                    "confirm_token": confirm_tok, "cleanup_nonce": f"cn-{req_id}", "cleanup_status": "cleaned",
+                    "issued_at": now_s, "expires_at": exp_s,
+                },
+                secret,
+            ),
+        )
+        assert conf_rc == 0, f"delivery-check-confirm failed: {conf_err}"
+        _, st, _ = run_orch(["state"])
+        return int(st["task"]["revision"])
+
+    # ------------------------------------------------------------------
+    # 1. V342-R1-02: release/abort receipt recovery (crash + rollback fail)
+    # ------------------------------------------------------------------
+    for op in ("delivery-check-release", "delivery-check-abort"):
+        for mode in ("exit_on_receipt", "fail_receipt_and_rollback"):
+            tag = f"{op.split('-')[-1]}_{mode}"
+            task_id = f"t-{tag}"
+            proj, receipts_p, _art_sha, ev_sha, _ev_file, run_orch = _setup_board(tag, task_id)
+            req_id = f"REQ-{tag}"
+            tok = f"tok-{tag}"
+            r_pre = _advance_to_pending(
+                proj, task_id, run_orch, ev_sha, req_id, tok, do_confirm=(op == "delivery-check-release")
+            )
+            now_s, exp_s = _times()
+            orig_nonce = f"n-orig-{tag}"
+            if op == "delivery-check-release":
+                cmd = [
+                    "delivery-check-release", "--node", "w1", "--supervisor-session", sup_session,
+                    "--request-id", req_id, "--supervisor-proof-stdin", "--expected-revision", str(r_pre),
+                ]
+                proof_body = {
+                    "issuer": "dsh_host", "op": op, "project_root": os.path.abspath(str(proj)),
+                    "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": task_id,
+                    "node_id": "w1", "attempt": 1, "request_id": req_id, "expected_revision": r_pre,
+                    "release_status": "released", "transport_released": True, "resources_released": True,
+                    "confirm_token": tok, "nonce": orig_nonce, "issued_at": now_s, "expires_at": exp_s,
+                }
+                expected_verdict = "pass"
+            else:
+                cmd = [
+                    "delivery-check-abort", "--node", "w1", "--supervisor-session", sup_session,
+                    "--request-id", req_id, "--reason", "crash_test", "--supervisor-proof-stdin", "--expected-revision", str(r_pre),
+                ]
+                proof_body = {
+                    "issuer": "dsh_host", "op": op, "project_root": os.path.abspath(str(proj)),
+                    "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": task_id,
+                    "node_id": "w1", "attempt": 1, "request_id": req_id, "expected_revision": r_pre,
+                    "cleanup_failed": True, "nonce": orig_nonce, "issued_at": now_s, "expires_at": exp_s,
+                }
+                expected_verdict = "aborted"
+
+            rc_crash, _, _ = run_orch(cmd, stdin_obj=_sign_proof(proof_body, secret), inject_mode=mode)
+            _, st_crash, _ = run_orch(["state"])
+            w1_dc_crash = next((n for n in st_crash["task"]["nodes"] if n["id"] == "w1"), {}).get("delivery_check") or {}
+            t_journal_p = orchestration._gate_transition_journal_path(str(proj), op, task_id, "w1", 1)
+            gate_p = orchestration._gate_confirm_path(str(proj), task_id, "w1", 1)
+            orig_nonce_p = orchestration._nonce_file_path(str(proj), orig_nonce)
+            receipt_count_before = len(Path(receipts_p).read_text(encoding="utf-8").splitlines())
+            rc_start_blocked, _, _ = run_orch(["start", "--node", "r1", "--expected-revision", str(st_crash["task"]["revision"])])
+
+            crash_ok = (
+                rc_crash != 0
+                and w1_dc_crash.get("verdict") == expected_verdict
+                and st_crash["task"].get("chain") == "stale"
+                and os.path.isfile(t_journal_p)
+                and os.path.isfile(gate_p)
+                and os.path.isfile(orig_nonce_p)
+                and rc_start_blocked == 4
+            )
+            check(
+                f"WP1e/V342-R1-02: {op} ({mode}) preserves recovery journal/gate/nonce, marks chain stale, blocks start",
+                crash_ok,
+                f"rc_crash={rc_crash} verdict={w1_dc_crash.get('verdict')} chain={st_crash['task'].get('chain')} start_rc={rc_start_blocked}",
+            )
+
+            # Authenticated retry with fresh nonce and same request_id
+            r_cur = int(st_crash["task"]["revision"])
+            retry_proof = dict(proof_body)
+            retry_proof["expected_revision"] = r_cur
+            retry_proof["nonce"] = f"n-retry-{tag}"
+            retry_cmd = list(cmd)
+            retry_cmd[-1] = str(r_cur)
+            rc_retry, st_retry, err_retry = run_orch(retry_cmd, stdin_obj=_sign_proof(retry_proof, secret))
+            _, st_after, _ = run_orch(["state"])
+            w1_dc_after = next((n for n in st_after["task"]["nodes"] if n["id"] == "w1"), {}).get("delivery_check") or {}
+            receipt_count_after = len(Path(receipts_p).read_text(encoding="utf-8").splitlines())
+            rc_start_after, _, err_start_after = run_orch(["start", "--node", "r1", "--expected-revision", str(st_after["task"]["revision"])])
+            expected_start_rc = 0 if op == "delivery-check-release" else 4
+            check(
+                f"WP1e/V342-R1-02: {op} ({mode}) authenticated retry recovers chain=ok, appends 1 receipt, cleans artifacts",
+                rc_retry == 0
+                and w1_dc_after.get("verdict") == expected_verdict
+                and st_after["task"].get("chain") == "ok"
+                and receipt_count_after == receipt_count_before + 1
+                and not os.path.exists(t_journal_p)
+                and not os.path.exists(gate_p)
+                and rc_start_after == expected_start_rc,
+                f"rc_retry={rc_retry} chain={st_after['task'].get('chain')} receipts={receipt_count_before}->{receipt_count_after} start={rc_start_after} err={err_retry}/{err_start_after}",
+            )
+
+    # ------------------------------------------------------------------
+    # 2. V342-R1-03: strict evidence git_head & production provenance/intent
+    # ------------------------------------------------------------------
+    proj_e, _rec_e, art_sha_e, ev_sha_e, ev_file_e, run_orch_e = _setup_board("ev_prov", "t-ev-prov")
+    board_e = orchestration.load_board(str(proj_e), "t-ev-prov")
+    w1_node_e = next(n for n in board_e["nodes"] if n["id"] == "w1")
+    art_abs_e = str(proj_e / "src" / "app.py")
+
+    bad_ev = proj_e / "_work" / "evidence" / "ev-no-git-head.json"
+    ev_log_sha_e = hashlib.sha256((proj_e / "_work" / "evidence" / "ev-1.log").read_bytes()).hexdigest()
+    _write_json(
+        bad_ev,
+        {
+            "protocol_version": 2,
+            "ok": True,
+            "exit_code": 0,
+            "tests_passed": 5,
+            "command": "pytest -q",
+            "work_package": "w1",
+            "artifact": "src/app.py",
+            "artifact_sha256": art_sha_e,
+            "commit": "3333333",
+            "log_path": "_work/evidence/ev-1.log",
+            "log_sha256": ev_log_sha_e,
+        },
+    )
+    ev_rejected = False
+    try:
+        orchestration._validate_evidence_applicability(
+            str(proj_e),
+            str(bad_ev),
+            artifact_abs=art_abs_e,
+            artifact_sha256=art_sha_e,
+            commit="3333333",
+            node=w1_node_e,
+            task_id="t-ev-prov",
+        )
+    except orchestration.BoardError as exc:
+        ev_rejected = exc.code == 4 and "git_head" in str(exc)
+    check("WP1e/V342-R1-03: test evidence without execution-start git_head rejected with BoardError 4", ev_rejected)
+
+    # Production call/binding & dispatch_intent negative variants
+    call_p_e = proj_e / "_work" / "calls" / "c-r4.json"
+    bind_p_e = proj_e / "_work" / "calls" / "c-r4.binding.json"
+    intent_p_e = proj_e / "_work" / "dispatch" / "t-ev-prov" / "w1.intent.json"
+    orig_call = json.loads(call_p_e.read_text(encoding="utf-8"))
+    orig_bind = json.loads(bind_p_e.read_text(encoding="utf-8"))
+    orig_intent = json.loads(intent_p_e.read_text(encoding="utf-8"))
+
+    def _expect_prov_reject(label: str, call_mod: dict | None = None, bind_mod: dict | None = None, intent_mod: dict | None = None, remove_intent: bool = False) -> None:
+        c_data = dict(orig_call, **(call_mod or {}))
+        _write_json(call_p_e, c_data)
+        if bind_mod is not None:
+            b_body = {k: v for k, v in orig_bind.items() if k != "binding_sha256"}
+            b_body.update(bind_mod)
+            b_sha = hashlib.sha256(json.dumps(b_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            _write_json(bind_p_e, {**b_body, "binding_sha256": b_sha})
+            c_data["runner_binding_sha256"] = b_sha
+            _write_json(call_p_e, c_data)
+        else:
+            _write_json(bind_p_e, orig_bind)
+        if remove_intent:
+            if intent_p_e.exists():
+                intent_p_e.unlink()
+        else:
+            _write_json(intent_p_e, dict(orig_intent, **(intent_mod or {})))
+        rejected = False
+        try:
+            orchestration._verify_production_provenance(
+                str(proj_e), w1_node_e, task_id="t-ev-prov", artifact_abs=art_abs_e, artifact_sha256=art_sha_e, commit="3333333"
+            )
+        except orchestration.BoardError as exc:
+            rejected = exc.code == 4
+        check(f"WP1e/V342-R1-03: rejects {label} with BoardError 4", rejected)
+
+    _expect_prov_reject("call missing board_verified", call_mod={"board_verified": False})
+    _expect_prov_reject("call mismatched verified_attempt", call_mod={"verified_attempt": 2})
+    _expect_prov_reject("binding missing board_verified", bind_mod={"board_verified": False})
+    _expect_prov_reject("missing dispatch intent file", remove_intent=True)
+    _expect_prov_reject("intent wrong owner", intent_mod={"owner": "codex"})
+    _expect_prov_reject("intent wrong task_id", intent_mod={"task_id": "t-other"})
+    _expect_prov_reject("intent wrong node_id", intent_mod={"node_id": "w2"})
+    _expect_prov_reject("intent wrong attempt", intent_mod={"attempt": 2})
+    _expect_prov_reject("intent wrong request_id", intent_mod={"request_id": "c-other"})
+    _expect_prov_reject("intent wrong intent_id", intent_mod={"intent_id": "intent-wrong"})
+    _expect_prov_reject("intent wrong phase", intent_mod={"phase": "completed"})
+
+    # Also verify CLI delivery-check exits 4 on bad intent and 0 on restored valid fixture
+    _, st_e, _ = run_orch_e(["state"])
+    r_e = int(st_e["task"]["revision"])
+    now_s, exp_s = _times()
+    dc_bad_rc, _, _ = run_orch_e(
+        [
+            "delivery-check", "--node", "w1", "--artifact", "src/app.py", "--commit", "3333333",
+            "--evidence-id", "ev-1", "--evidence-sha256", ev_sha_e,
+            "--checks-json", json.dumps({"artifacts_complete": True, "basic_requirements_covered": True, "task_completed": True, "verification_evidence_submitted": True}),
+            "--supervisor-session", sup_session, "--request-id", "R-EV-BAD", "--supervisor-proof-stdin", "--expected-revision", str(r_e),
+        ],
+        stdin_obj=_sign_proof(
+            {
+                "issuer": "dsh_host", "op": "delivery-check", "project_root": os.path.abspath(str(proj_e)),
+                "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": "t-ev-prov",
+                "node_id": "w1", "attempt": 1, "expected_revision": r_e, "request_id": "R-EV-BAD",
+                "nonce": "n-ev-bad", "confirm_token_sha256": hashlib.sha256(b"tok-bad").hexdigest(),
+                "issued_at": now_s, "expires_at": exp_s,
+            },
+            secret,
+        ),
+    )
+    _write_json(call_p_e, orig_call)
+    _write_json(bind_p_e, orig_bind)
+    _write_json(intent_p_e, orig_intent)
+    dc_good_rc, _, dc_good_err = run_orch_e(
+        [
+            "delivery-check", "--node", "w1", "--artifact", "src/app.py", "--commit", "3333333",
+            "--evidence-id", "ev-1", "--evidence-sha256", ev_sha_e,
+            "--checks-json", json.dumps({"artifacts_complete": True, "basic_requirements_covered": True, "task_completed": True, "verification_evidence_submitted": True}),
+            "--supervisor-session", sup_session, "--request-id", "R-EV-GOOD", "--supervisor-proof-stdin", "--expected-revision", str(r_e),
+        ],
+        stdin_obj=_sign_proof(
+            {
+                "issuer": "dsh_host", "op": "delivery-check", "project_root": os.path.abspath(str(proj_e)),
+                "supervisor_session": sup_session, "host_pid": os.getpid(), "task_id": "t-ev-prov",
+                "node_id": "w1", "attempt": 1, "expected_revision": r_e, "request_id": "R-EV-GOOD",
+                "nonce": "n-ev-good", "confirm_token_sha256": hashlib.sha256(b"tok-good").hexdigest(),
+                "issued_at": now_s, "expires_at": exp_s,
+            },
+            secret,
+        ),
+    )
+    check(
+        "WP1e/V342-R1-03: CLI delivery-check rejects invalid intent with exit 4 and passes valid fixture",
+        dc_bad_rc == 4 and dc_good_rc == 0,
+        f"dc_bad_rc={dc_bad_rc} dc_good_rc={dc_good_rc} err={dc_good_err}",
+    )
+
+    # ------------------------------------------------------------------
+    # 3. V342-R3-02: publish_dispatch_result crash window & corrupt durable guard
+    # ------------------------------------------------------------------
+    proj_p = work / "r4_pub_crash"
+    calls_dir = proj_p / "_work" / "calls"
+    disp_dir = proj_p / "_work" / "dispatch" / "t-pub"
+    calls_dir.mkdir(parents=True, exist_ok=True)
+    disp_dir.mkdir(parents=True, exist_ok=True)
+
+    intent_path_p = disp_dir / "w1.intent.json"
+    intent_lock_p = disp_dir / "w1.lock"
+    req_pub = "R-PUB-001"
+    intent_obj_p = {
+        "owner": "gemini",
+        "intent_id": "int-pub-001",
+        "request_id": req_pub,
+        "task_id": "t-pub",
+        "node_id": "w1",
+        "attempt": 1,
+        "verified_attempt": 1,
+        "board_verified": True,
+        "phase": "completed",
+        "publication_state": "publishing",
+        "checkpoint_files": {"src/a.py": "a" * 64},
+    }
+    _write_json(intent_path_p, intent_obj_p)
+
+    canon_rec_p = calls_dir / f"{req_pub}.json"
+    canon_bind_p = calls_dir / f"{req_pub}.binding.json"
+    canon_record = {
+        "request_id": req_pub,
+        "role": "produce",
+        "status": "ok",
+        "task_id": "t-pub",
+        "board_task": "t-pub",
+        "node_id": "w1",
+        "board_node": "w1",
+        "work_package": "w1",
+        "attempt": 1,
+        "verified_attempt": 1,
+        "board_verified": True,
+        "model": "gemini-4-hydrogen-medium",
+        "commit": "4444444",
+        "events_sha256": "e" * 64,
+        "transcript_sha256": "t" * 64,
+        "final_message": "done",
+        "produce_artifact": "src/a.py",
+        "artifact": "src/a.py",
+        "produce_artifact_hash": "a" * 64,
+        "artifact_sha256": "a" * 64,
+        "started_at": "2026-12-30T22:40:00+08:00",
+        "finished_at": "2026-12-30T22:41:00+08:00",
+        "dispatch_intent": {
+            "intent_id": "int-pub-001",
+            "intent_path": os.path.abspath(str(intent_path_p)),
+            "task_id": "t-pub",
+            "node_id": "w1",
+        },
+    }
+    canon_bind = run_gemini.build_binding("produce", canon_record, "done")
+    canon_record["runner_binding_path"] = os.path.abspath(str(canon_bind_p))
+    canon_record["runner_binding_sha256"] = canon_bind["binding_sha256"]
+    _write_json(canon_bind_p, canon_bind)
+    _write_json(canon_rec_p, canon_record)
+    rec_bytes_before = canon_rec_p.read_bytes()
+    bind_bytes_before = canon_bind_p.read_bytes()
+
+    fail_record = {
+        "request_id": req_pub,
+        "role": "produce",
+        "status": "timeout",
+        "error": "collector timed out after crash",
+        "started_at": "2026-12-30T22:42:00+08:00",
+    }
+    pub_status, pub_rec, pub_intent, pub_diag = run_gemini.publish_dispatch_result(
+        intent_path=str(intent_path_p),
+        intent_lock=str(intent_lock_p),
+        intent_obj=dict(intent_obj_p),
+        auth_request_id=req_pub,
+        role="produce",
+        status="timeout",
+        scope_violation=False,
+        post_checkpoint={"src/a.py": "a" * 64},
+        record=dict(fail_record),
+        record_path=str(canon_rec_p),
+        calls_dir=str(calls_dir),
+        raw_message="",
+        result_obj=None,
+        no_ledger=True,
+        ledger_path=None,
+        finished_iso="2026-12-30T22:43:00+08:00",
+        is_probe=True,
+        project=str(proj_p),
+        args_model="gemini-4-hydrogen-medium",
+        resolved_model="gemini-4-hydrogen-medium",
+        actual_model="gemini-4-hydrogen-medium",
+        model_verified=True,
+        resolved_effort="medium",
+        cwd=str(proj_p),
+        conv_id="conv-pub-1",
+        new_session_reason=None,
+    )
+    disk_intent = json.loads(intent_path_p.read_text(encoding="utf-8"))
+    rej_files = list((calls_dir / "rejected").glob(f"{req_pub}.*.rejected.json"))
+    rej_payload = json.loads(rej_files[0].read_text(encoding="utf-8")) if rej_files else {}
+    check(
+        "WP2b/V342-R3-02: publish_dispatch_result preserves durable ok record/binding, finalizes intent, and writes failure diag to rejected/",
+        pub_status == "ok"
+        and pub_rec == canon_record
+        and pub_diag is None
+        and canon_rec_p.read_bytes() == rec_bytes_before
+        and canon_bind_p.read_bytes() == bind_bytes_before
+        and disk_intent.get("phase") == "recorded"
+        and disk_intent.get("publication_state") == "committed"
+        and disk_intent.get("record_sha256") == hashlib.sha256(rec_bytes_before).hexdigest()
+        and disk_intent.get("binding_sha256") == canon_bind["binding_sha256"]
+        and bool(disk_intent.get("published_at"))
+        and len(rej_files) == 1
+        and rej_payload.get("publication_rejected") is True
+        and rej_payload.get("rejected_reason") == "durable_success_already_published",
+        f"status={pub_status} phase={disk_intent.get('phase')} rej={len(rej_files)}",
+    )
+
+    # Corrupt/inconsistent durable record must fail closed and not be overwritten
+    corrupt_rec = dict(canon_record, artifact_sha256="f" * 64)
+    _write_json(canon_rec_p, corrupt_rec)
+    corrupt_bytes_before = canon_rec_p.read_bytes()
+    _write_json(intent_path_p, dict(intent_obj_p, phase="completed", publication_state="publishing"))
+    c_status, _c_rec, _c_intent, c_diag = run_gemini.publish_dispatch_result(
+        intent_path=str(intent_path_p),
+        intent_lock=str(intent_lock_p),
+        intent_obj=dict(intent_obj_p),
+        auth_request_id=req_pub,
+        role="produce",
+        status="ok",
+        scope_violation=False,
+        post_checkpoint={"src/a.py": "a" * 64},
+        record=dict(canon_record),
+        record_path=str(canon_rec_p),
+        calls_dir=str(calls_dir),
+        raw_message="done",
+        result_obj=None,
+        no_ledger=True,
+        ledger_path=None,
+        finished_iso="2026-12-30T22:44:00+08:00",
+        is_probe=True,
+        project=str(proj_p),
+        args_model="gemini-4-hydrogen-medium",
+        resolved_model="gemini-4-hydrogen-medium",
+        actual_model="gemini-4-hydrogen-medium",
+        model_verified=True,
+        resolved_effort="medium",
+        cwd=str(proj_p),
+        conv_id="conv-pub-1",
+        new_session_reason=None,
+    )
+    check(
+        "WP2b/V342-R3-02: corrupt durable record fails closed and writes separate diagnostic without overwriting",
+        c_status == "failed"
+        and c_diag is not None
+        and os.path.isfile(c_diag)
+        and str(calls_dir / "rejected") in os.path.abspath(c_diag)
+        and canon_rec_p.read_bytes() == corrupt_bytes_before,
+        f"c_status={c_status} c_diag={c_diag}",
+    )
+
+
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="hotpatch_selftest_"))
     try:
@@ -1924,6 +2596,7 @@ def main() -> int:
         test_r2_background_fail_closed(work)
         test_r3_recovery_engine(work)
         test_delivery_gate_and_version_regression(work)
+        test_r1_r3_remediation_regressions(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
