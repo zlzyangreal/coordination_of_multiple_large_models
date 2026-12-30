@@ -3,8 +3,8 @@
 把「2 个及以上大模型怎么协作」变成可执行、可审计的流程：谁负责哪个节点、模型按什么规则选、评审是不是真独立、结果能不能信、新版本什么时候允许生效。插件挂在 DSH 右侧栏，工作流、模型选择与版本审核都在界面里完成。
 
 - 仓库：<https://github.com/zlzyangreal/coordination_of_multiple_large_models>
-- 版本：3.4.2（2026-12-29）
-- 当前离线自测：376 项（mock providers，不联网）
+- 版本：3.4.2（2026-12-30）
+- 当前离线自测：387 项（mock providers，不联网）
 - 上一代：`多模型协作Spec.md` v2.4.1，已冻结，仅作留档
 
 ## 3.4.2 热补丁更新
@@ -205,7 +205,7 @@ python scripts/agensi_publish.py sync --yes # 首次提交；之后按次版本/
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
-| 3.4.2 | 2026-12-29 | 热补丁 v3.4.2：DeepSeek 纯执行主管角色边界（Gemini 唯一生产、GPT 独立评审、规则 1/9/11/17/21/25 审批修订与双端基线锁定）、轻量 `delivery-check` 两阶段门禁、Gemini 后台非交互执行（`antigravity_local.py`/`run_gemini.py`）与一次“继续”断点恢复（`scripts/recovery.py` / `recover`）；376 项离线自测 |
+| 3.4.2 | 2026-12-30 | v3.4.2 hotpatch: lightweight delivery check, supported background Gemini execution, one-click interruption recovery, strict supervisor/producer roles; final evidence and recovery hardening；387 项离线自测 |
 | 3.4.1 | 2026-12-27 | 热补丁 v3.4.1：三角色职责与谁生产谁整改、持久会话/上下文、实际型号校验、工作区授权与严格 schema 修复；已完成候选实现、独立评审与测试，版本号按用户更正为补丁版本 3.4.1；376 项离线自测 |
 | 3.4.0 | 2026-12-27 | 受保护本地 Gemini 生产通道（Antigravity，`run_gemini.py`/`antigravity_local.py`）；按详细职责文档定位 DeepSeek 执行主管＋副生产/集成、Gemini 主生产＋测试调试、GPT 独立监工＋战略顾问、人类最终审批；DeepSeek 制定方案并由 GPT 独立审查；GPT 默认 6.2 Sol（复杂 6.3 Astra）；规则 1/9/11/17/20/21/22/25 父基线/批准绑定修订；HTTP 受保护家族第二路径关闭；376 项离线自测 |
 | 3.3.0 | 2026-11-18 | 上架 Agensi：新增可移植协议层 `agensi/skill/`（SKILL.md + 信封/清单参考，中英双语）与 `scripts/agensi_publish.py`（OAuth 2.1 + PKCE 动态注册、MCP Streamable HTTP 客户端、submit/update、离线 `check`、zip 导出）；同步策略为次版本/大版本才发布（3.2.0 → 3.3.0），patch 不同步；373 项离线自测 |
