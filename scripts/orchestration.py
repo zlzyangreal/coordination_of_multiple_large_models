@@ -545,86 +545,113 @@ def _validate_windows_authority_store(path: str, common_app: str) -> None:
     DACL_SECURITY_INFORMATION = 0x00000004
     AclSizeInformation = 2
     ACCESS_ALLOWED_ACE_TYPE = 0
-    WinWorldSid = 1
-    WinAnonymousSid = 13
-    WinAuthenticatedUserSid = 17
+    ACCESS_DENIED_ACE_TYPE = 1
+    INHERIT_ONLY_ACE = 0x08
     WinLocalSystemSid = 22
     WinBuiltinAdministratorsSid = 26
-    WinBuiltinUsersSid = 27
     UNSAFE_WRITE_MASK = (
-        0x0002  # FILE_WRITE_DATA
-        | 0x0004  # FILE_APPEND_DATA
+        0x0002  # FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
         | 0x0010  # FILE_WRITE_EA
+        | 0x0040  # FILE_DELETE_CHILD
         | 0x0100  # FILE_WRITE_ATTRIBUTES
         | 0x00010000  # DELETE
         | 0x00040000  # WRITE_DAC
         | 0x00080000  # WRITE_OWNER
+        | 0x02000000  # MAXIMUM_ALLOWED
         | 0x40000000  # GENERIC_WRITE
         | 0x10000000  # GENERIC_ALL
     )
-
-    owner_sid = ctypes.c_void_p()
-    dacl = ctypes.c_void_p()
-    sd = ctypes.c_void_p()
-    rc = advapi32.GetNamedSecurityInfoW(
-        resolved_path,
-        SE_FILE_OBJECT,
-        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-        ctypes.byref(owner_sid),
-        None,
-        ctypes.byref(dacl),
-        None,
-        ctypes.byref(sd),
+    UNSAFE_READ_MASK = (
+        0x0001  # FILE_READ_DATA
+        | 0x0008  # FILE_READ_EA
+        | 0x0080  # FILE_READ_ATTRIBUTES
+        | 0x02000000  # MAXIMUM_ALLOWED
+        | 0x80000000  # GENERIC_READ
+        | 0x10000000  # GENERIC_ALL
     )
-    if rc != 0 or not sd.value:
-        raise BoardError(
-            4,
-            f"supervisor_authority_untrusted: cannot query Windows ACL (err={rc})",
+
+    def _inspect_acl(target_path: str, *, allow_unauthorized_read: bool, label: str) -> None:
+        owner_sid = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = advapi32.GetNamedSecurityInfoW(
+            target_path,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            ctypes.byref(owner_sid),
+            None,
+            ctypes.byref(dacl),
+            None,
+            ctypes.byref(sd),
         )
-    try:
-        if not owner_sid.value or not (
-            advapi32.IsWellKnownSid(owner_sid, WinLocalSystemSid)
-            or advapi32.IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid)
-        ):
+        if rc != 0 or not sd.value:
             raise BoardError(
                 4,
-                "supervisor_authority_untrusted: host authority store owner must be SYSTEM or Administrators",
+                f"supervisor_authority_untrusted: cannot query Windows ACL on {label} (err={rc})",
             )
-        if not dacl.value:
-            raise BoardError(
-                4,
-                "supervisor_authority_untrusted: host authority store has null DACL",
-            )
-        acl_info = ACL_SIZE_INFORMATION()
-        if not advapi32.GetAclInformation(
-            dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), AclSizeInformation
-        ):
-            raise BoardError(
-                4,
-                "supervisor_authority_untrusted: cannot inspect host authority DACL",
-            )
-        for idx in range(acl_info.AceCount):
-            ace_ptr = ctypes.c_void_p()
-            if not advapi32.GetAce(dacl, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+        try:
+            if not owner_sid.value or not (
+                advapi32.IsWellKnownSid(owner_sid, WinLocalSystemSid)
+                or advapi32.IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid)
+            ):
                 raise BoardError(
                     4,
-                    "supervisor_authority_untrusted: failed to read host authority ACE",
+                    f"supervisor_authority_untrusted: {label} owner must be SYSTEM or Administrators",
                 )
-            hdr = ACE_HEADER.from_address(ace_ptr.value)
-            if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE:
+            if not dacl.value:
+                raise BoardError(
+                    4,
+                    f"supervisor_authority_untrusted: {label} has null DACL",
+                )
+            acl_info = ACL_SIZE_INFORMATION()
+            if not advapi32.GetAclInformation(
+                dacl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), AclSizeInformation
+            ):
+                raise BoardError(
+                    4,
+                    f"supervisor_authority_untrusted: cannot inspect {label} DACL",
+                )
+            for idx in range(acl_info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if not advapi32.GetAce(dacl, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+                    raise BoardError(
+                        4,
+                        f"supervisor_authority_untrusted: failed to read {label} ACE",
+                    )
+                hdr = ACE_HEADER.from_address(ace_ptr.value)
+                if hdr.AceFlags & INHERIT_ONLY_ACE:
+                    continue
+                if hdr.AceType == ACCESS_DENIED_ACE_TYPE:
+                    continue
+                if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                    raise BoardError(
+                        4,
+                        f"supervisor_authority_untrusted: unverifiable ACE type ({hdr.AceType}) on {label}",
+                    )
                 ace = ACCESS_ALLOWED_ACE.from_address(ace_ptr.value)
                 sid_ptr = ctypes.c_void_p(ace_ptr.value + ACCESS_ALLOWED_ACE.SidStart.offset)
-                if any(
-                    advapi32.IsWellKnownSid(sid_ptr, wk)
-                    for wk in (WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid, WinAnonymousSid)
-                ):
+                is_authorized = bool(
+                    advapi32.IsWellKnownSid(sid_ptr, WinLocalSystemSid)
+                    or advapi32.IsWellKnownSid(sid_ptr, WinBuiltinAdministratorsSid)
+                )
+                if not is_authorized:
                     if ace.Mask & UNSAFE_WRITE_MASK:
                         raise BoardError(
                             4,
-                            "supervisor_authority_untrusted: host authority store has unsafe Windows write ACL",
+                            f"supervisor_authority_untrusted: {label} has unsafe Windows write/modify ACL",
                         )
-    finally:
-        kernel32.LocalFree(sd)
+                    if not allow_unauthorized_read and (ace.Mask & UNSAFE_READ_MASK):
+                        raise BoardError(
+                            4,
+                            f"supervisor_authority_untrusted: {label} has unsafe Windows read ACL",
+                        )
+        finally:
+            kernel32.LocalFree(sd)
+
+    resolved_parent = os.path.normcase(os.path.realpath(parent_dir))
+    _inspect_acl(resolved_parent, allow_unauthorized_read=True, label="host authority directory")
+    _inspect_acl(resolved_path, allow_unauthorized_read=False, label="host authority store")
 
 
 def _host_authority_records() -> list[dict[str, Any]]:
@@ -640,6 +667,7 @@ def _host_authority_records() -> list[dict[str, Any]]:
     for path in candidates:
         if not os.path.isfile(path):
             continue
+        st_mode: int | None = None
         if os.name != "nt":
             try:
                 if os.path.islink(path):
@@ -648,6 +676,7 @@ def _host_authority_records() -> list[dict[str, Any]]:
                         "supervisor_authority_untrusted: host authority store cannot be a symlink",
                     )
                 st = os.stat(path)
+                st_mode = st.st_mode
                 if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
                     raise BoardError(
                         4,
@@ -660,6 +689,17 @@ def _host_authority_records() -> list[dict[str, Any]]:
             _validate_windows_authority_store(path, common_app)
         data = _read_json(path, "host supervisor authority")
         if isinstance(data, dict):
+            if (
+                os.name != "nt"
+                and st_mode is not None
+                and isinstance(data.get("verification_key"), str)
+                and data.get("verification_key").strip()
+                and (st_mode & 0o077) != 0
+            ):
+                raise BoardError(
+                    4,
+                    "supervisor_authority_untrusted: host authority store with verification_key must not be group/world readable",
+                )
             records.append(data)
     return records
 
@@ -1514,8 +1554,6 @@ def _validate_evidence_applicability(
         val = ev.get(commit_key)
         if isinstance(val, str) and val.strip():
             if val.strip() != commit:
-                if commit_key == "git_head" and ev.get("git_head_after") == commit:
-                    continue
                 raise BoardError(4, f"evidence_mismatch: {commit_key} does not match commit")
             has_commit_binding = True
     if not has_commit_binding:
@@ -1550,6 +1588,7 @@ def _verify_production_provenance(
     root: str,
     node: dict[str, Any],
     *,
+    task_id: str | None = None,
     artifact_abs: str,
     artifact_sha256: str,
     commit: str,
@@ -1623,28 +1662,52 @@ def _verify_production_provenance(
     if call_commit.strip() != commit:
         raise BoardError(4, "delivery_check commit != production call commit")
 
+    if task_id is not None:
+        call_task = prod_call.get("task_id") or prod_call.get("board_task")
+        if call_task is not None and str(call_task).strip() != task_id:
+            raise BoardError(
+                4,
+                "delivery_check_produce_call_mismatch: production call task_id does not match board task",
+            )
+
     binding_ref = prod_call.get("runner_binding_path")
     binding_sha = prod_call.get("runner_binding_sha256")
-    if binding_ref is not None or binding_sha is not None:
-        if not isinstance(binding_ref, str) or not binding_ref.strip():
-            raise BoardError(4, "delivery_check_produce_call_invalid: missing runner_binding_path")
-        if not isinstance(binding_sha, str) or not HEX64_RE.fullmatch(binding_sha):
-            raise BoardError(4, "delivery_check_produce_call_invalid: invalid runner_binding_sha256")
-        binding_abs = _input_path(root, binding_ref)
-        calls_dir_norm = _norm(os.path.join(root, "_work", "calls"))
-        if not _within(binding_abs, calls_dir_norm) or not os.path.isfile(binding_abs):
-            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding file missing")
-        binding = _read_json(binding_abs, "production runner binding")
-        if not isinstance(binding, dict):
-            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding must be object")
-        binding_body = {k: v for k, v in binding.items() if k != "binding_sha256"}
-        computed_sha = hashlib.sha256(_compact_canonical_bytes(binding_body)).hexdigest().lower()
-        if str(binding.get("binding_sha256") or "").lower() != computed_sha or binding_sha.lower() != computed_sha:
-            raise BoardError(4, "delivery_check_produce_call_invalid: runner binding digest mismatch")
-        if binding.get("request_id") != prod_req or binding.get("work_package") != node_id:
-            raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding node/request mismatch")
-        if str(binding.get("artifact_sha256") or "").lower() != artifact_sha256.lower():
-            raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding artifact_sha256 mismatch")
+    if not isinstance(binding_ref, str) or not binding_ref.strip():
+        raise BoardError(4, "delivery_check_produce_call_invalid: missing runner_binding_path")
+    if not isinstance(binding_sha, str) or not HEX64_RE.fullmatch(binding_sha):
+        raise BoardError(4, "delivery_check_produce_call_invalid: invalid runner_binding_sha256")
+    binding_abs = _input_path(root, binding_ref)
+    canonical_binding_abs = _norm(os.path.join(root, "_work", "calls", f"{prod_req}.binding.json"))
+    if binding_abs != canonical_binding_abs or not os.path.isfile(binding_abs):
+        raise BoardError(4, "delivery_check_produce_call_invalid: canonical runner binding file missing")
+    binding = _read_json(binding_abs, "production runner binding")
+    if not isinstance(binding, dict):
+        raise BoardError(4, "delivery_check_produce_call_invalid: runner binding must be object")
+    binding_body = {k: v for k, v in binding.items() if k != "binding_sha256"}
+    computed_sha = hashlib.sha256(_compact_canonical_bytes(binding_body)).hexdigest().lower()
+    if str(binding.get("binding_sha256") or "").lower() != computed_sha or binding_sha.lower() != computed_sha:
+        raise BoardError(4, "delivery_check_produce_call_invalid: runner binding digest mismatch")
+    if binding.get("kind") != "produce":
+        raise BoardError(4, "delivery_check_produce_call_invalid: runner binding kind must be produce")
+    if binding.get("request_id") != prod_req:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding request_id mismatch")
+    binding_node = binding.get("work_package") or binding.get("board_node")
+    if not isinstance(binding_node, str) or binding_node.strip() != node_id:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding node mismatch")
+    if task_id is not None:
+        binding_task = binding.get("task_id") or binding.get("board_task")
+        if not isinstance(binding_task, str) or binding_task.strip() != task_id:
+            raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding task_id mismatch")
+    binding_attempt = binding.get("attempt") if binding.get("attempt") is not None else binding.get("board_attempt")
+    if binding_attempt != node.get("attempt"):
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding attempt mismatch")
+    if binding.get("artifact") and _input_path(root, str(binding["artifact"])) != artifact_abs:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding artifact mismatch")
+    if str(binding.get("artifact_sha256") or "").lower() != artifact_sha256.lower():
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding artifact_sha256 mismatch")
+    binding_commit = binding.get("commit") or binding.get("head_commit") or binding.get("git_commit")
+    if not isinstance(binding_commit, str) or binding_commit.strip() != commit:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding commit mismatch")
 
     return prod_call
 
@@ -2042,6 +2105,14 @@ def _delivery_check_status(
                     return False, "delivery_check_artifact_mismatch"
             if res.get("commit") and res["commit"] != dc.get("commit"):
                 return False, "delivery_check_commit_mismatch"
+        task_id = board.get("task_id")
+        node_id = producer.get("id")
+        attempt = producer.get("attempt")
+        if isinstance(task_id, str) and isinstance(node_id, str) and isinstance(attempt, int):
+            if os.path.exists(_gate_confirm_path(root, task_id, node_id, attempt)) or os.path.exists(
+                _gate_confirm_journal_path(root, task_id, node_id, attempt)
+            ):
+                return False, "delivery_check_confirm_incomplete"
     return True, None
 
 
@@ -3514,6 +3585,7 @@ def _apply_op(
             _verify_production_provenance(
                 root,
                 node,
+                task_id=task,
                 artifact_abs=artifact_abs,
                 artifact_sha256=artifact_sha256,
                 commit=commit_arg.strip(),
@@ -3751,6 +3823,7 @@ def _apply_op(
             _verify_production_provenance(
                 root,
                 node,
+                task_id=task,
                 artifact_abs=artifact_abs,
                 artifact_sha256=live_art_sha,
                 commit=str(dc.get("commit") or ""),
@@ -3882,6 +3955,7 @@ def _apply_op(
             _write_gate_confirm(journal_path, journal_record)
 
             wrote_board = False
+            rollback_ok = True
             try:
                 data = write_board(root, board)
                 wrote_board = True
@@ -3889,6 +3963,7 @@ def _apply_op(
                     _append_receipt(receipt_path, at, op, board["revision"], data)
             except Exception:
                 if wrote_board:
+                    rollback_ok = False
                     try:
                         tmp = board_path + ".rollback.tmp"
                         with open(tmp, "wb") as handle:
@@ -3896,13 +3971,15 @@ def _apply_op(
                             handle.flush()
                             os.fsync(handle.fileno())
                         os.replace(tmp, board_path)
+                        rollback_ok = True
                     except OSError:
                         pass
-                try:
-                    _remove_gate_confirm(journal_path)
-                except BoardError:
-                    pass
-                _rollback_nonce(confirm_nonce_path)
+                if rollback_ok:
+                    try:
+                        _remove_gate_confirm(journal_path)
+                    except BoardError:
+                        pass
+                    _rollback_nonce(confirm_nonce_path)
                 raise
             _finalize_nonce(confirm_nonce_path)
             _remove_gate_confirm(journal_path)
@@ -3920,15 +3997,20 @@ def _apply_op(
                 )
             is_stale_recovery = False
             stale_reason: str | None = None
+            explicit_revoke_requested = False
             if dc.get("verdict") == "pending_confirm":
                 pass
             elif dc.get("verdict") == "pass":
                 dc_ok, stale_reason = _delivery_check_status(root, board, node)
                 if dc_ok:
-                    raise BoardError(
-                        4,
-                        "delivery_check_not_pending: only pending_confirm or stale delivery_check can be aborted",
+                    explicit_revoke_requested = bool(options.get("revoke")) or (
+                        isinstance(options.get("reason"), str) and bool(options.get("reason").strip())
                     )
+                    if not explicit_revoke_requested:
+                        raise BoardError(
+                            4,
+                            "delivery_check_not_pending: only pending_confirm, stale, or explicitly revoked delivery_check can be aborted",
+                        )
                 is_stale_recovery = True
             else:
                 raise BoardError(
@@ -3985,6 +4067,14 @@ def _apply_op(
             elif os.path.exists(gate_path):
                 _remove_gate_confirm(gate_path)
             if os.path.exists(journal_path):
+                try:
+                    journal_data = _read_json(journal_path, "delivery confirm journal")
+                    if isinstance(journal_data, dict) and journal_data.get("cleanup_nonce"):
+                        j_nonce_path = _nonce_file_path(root, journal_data.get("cleanup_nonce"))
+                        if os.path.isfile(j_nonce_path):
+                            _finalize_nonce(j_nonce_path)
+                except BoardError:
+                    pass
                 _remove_gate_confirm(journal_path)
 
             dc.pop("confirmed_at", None)
@@ -4223,8 +4313,9 @@ def _parser() -> argparse.ArgumentParser:
     dca.add_argument("--node", required=True)
     dca.add_argument("--supervisor-session", required=True)
     dca.add_argument("--request-id", required=True)
-    dca.add_argument("--reason", default="aborted")
+    dca.add_argument("--reason", default=None)
     dca.add_argument("--rework", action="store_true")
+    dca.add_argument("--revoke", action="store_true")
     dca_proof = dca.add_mutually_exclusive_group(required=True)
     dca_proof.add_argument("--supervisor-proof-stdin", action="store_true")
     dca_proof.add_argument("--supervisor-proof-pipe", default=None)
