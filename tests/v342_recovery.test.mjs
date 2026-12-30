@@ -680,3 +680,569 @@ test('WP6-3: WorkflowBridge.runRecover & coordination tool op=recover bridge to 
     await rm(tmp, { recursive: true, force: true })
   }
 })
+
+test('WP6-3: V342-R3-01 immutable review dispatch inputs & rollout turn isolation', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mmc-v342-r301-'))
+  try {
+    const out = runPy(`
+import hashlib, json, os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
+import orchestration, recovery, run_gpt
+
+proj = ${JSON.stringify(tmp)}
+os.makedirs(os.path.join(proj, "_work", "orchestration"), exist_ok=True)
+os.makedirs(os.path.join(proj, "_work", "calls"), exist_ok=True)
+os.makedirs(os.path.join(proj, "_work", "review", "R-rev-1"), exist_ok=True)
+
+art_path = os.path.join(proj, "artifact.txt")
+with open(art_path, "wb") as fh:
+    fh.write(b"producer output v1\\n")
+art_sha = hashlib.sha256(b"producer output v1\\n").hexdigest()
+
+env_path = os.path.join(proj, "_work", "review", "R-rev-1", "envelope.yaml")
+schema_path = os.path.join(proj, "_work", "review", "R-rev-1", "schema.json")
+res_path = os.path.join(proj, "_work", "review", "R-rev-1", "result.json")
+calls_dir = os.path.join(proj, "_work", "calls")
+call_json = os.path.join(calls_dir, "R-rev-1.json")
+call_binding = os.path.join(calls_dir, "R-rev-1.binding.json")
+
+env_text = (
+    "envelope_version: 1\\n"
+    "request_id: R-rev-1\\n"
+    "milestone: M1\\n"
+    "board_task: t_r3_01\\n"
+    "board_node: W1\\n"
+    "attempt: 1\\n"
+    "produce_request_id: R-prod-1\\n"
+    "artifact: artifact.txt\\n"
+    f"version_hash: {art_sha}\\n"
+    "evidence_id: artifact.txt\\n"
+    f"evidence_sha256: {art_sha}\\n"
+    "units: []\\n"
+)
+with open(env_path, "w", encoding="utf-8") as fh:
+    fh.write(env_text)
+
+schema_obj = {
+    "type": "object",
+    "required": ["request_id", "verdict", "artifact_hash"],
+    "properties": {
+        "request_id": {"type": "string"},
+        "verdict": {"type": "string"},
+        "artifact_hash": {"type": "string"},
+    },
+}
+schema_text = json.dumps(schema_obj, indent=2) + "\\n"
+with open(schema_path, "w", encoding="utf-8") as fh:
+    fh.write(schema_text)
+
+valid_payload = json.dumps({
+    "request_id": "R-rev-1",
+    "verdict": "pass",
+    "artifact_hash": art_sha,
+})
+
+board = {
+    "schema": 1,
+    "task_id": "t_r3_01",
+    "title": "r3-01 test",
+    "status": "running",
+    "revision": 1,
+    "delivery": {},
+    "history": [],
+    "review_policy": {},
+    "created_at": "2026-12-30T00:00:00Z",
+    "updated_at": "2026-12-30T00:00:00Z",
+    "nodes": [
+        {
+            "id": "W1",
+            "title": "work 1",
+            "kind": "work",
+            "status": "review",
+            "attempt": 1,
+            "depends_on": [],
+            "assignee": {"agent": "gemini", "model": "gemini-4-hydrogen-medium", "source": "auto"},
+            "result": {"request_id": "R-prod-1", "produce_request_id": "R-prod-1", "artifact": "artifact.txt", "artifact_sha256": art_sha},
+            "delivery_check": {
+                "schema": 1,
+                "verdict": "pass",
+                "checked_by": "deepseek",
+                "checked_at": "2026-12-30T00:00:00Z",
+                "confirmed_at": "2026-12-30T00:00:01Z",
+                "supervisor_session": "sup-1",
+                "task_id": "t_r3_01",
+                "node_id": "W1",
+                "attempt": 1,
+                "request_id": "R-dc-1",
+                "artifact": "artifact.txt",
+                "artifact_sha256": art_sha,
+                "commit": "0000000",
+                "evidence_id": "artifact.txt",
+                "evidence_sha256": art_sha,
+                "checks": {
+                    "task_completed": True,
+                    "artifacts_complete": True,
+                    "basic_requirements_covered": True,
+                    "verification_evidence_submitted": True,
+                },
+            },
+        },
+        {
+            "id": "REV-W1",
+            "title": "review W1",
+            "kind": "review",
+            "reviews": "W1",
+            "status": "running",
+            "attempt": 1,
+            "depends_on": ["W1"],
+            "milestone": "M1",
+            "envelope_path": env_path,
+            "schema_path": schema_path,
+            "result_path": res_path,
+            "assignee": {"agent": "gpt", "model": "gpt-6.2-sol", "effort": "medium", "source": "auto"},
+        },
+    ],
+}
+orchestration.write_board(proj, board)
+
+# Build synthetic rollout: old turn (< offset) + bound turn (>= offset)
+rpath = os.path.join(proj, "rollout-r301.jsonl")
+with open(rpath, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({"type": "session_meta", "payload": {"id": "thread-r301"}}) + "\\n")
+    fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": "old <!-- MMC-CALL request_id=R-old nonce=nonce-old -->"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": json.dumps({"request_id": "R-old", "verdict": "fail", "artifact_hash": art_sha})}}) + "\\n")
+offset = os.path.getsize(rpath)
+
+with open(rpath, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": "bound <!-- MMC-CALL request_id=R-rev-1 nonce=nonce-rev-1 -->"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": valid_payload}}) + "\\n")
+
+rev_node = board["nodes"][1]
+intent_path = str(run_gpt.intent_file_path(proj, "t_r3_01", "REV-W1"))
+intent_lock = str(run_gpt.intent_lock_path(proj, "t_r3_01", "REV-W1"))
+intent = {
+    "schema": 1,
+    "intent_id": "I-rev-301",
+    "task_id": "t_r3_01",
+    "node_id": "REV-W1",
+    "attempt": 1,
+    "owner": "gpt",
+    "model": "gpt-6.2-sol",
+    "request_id": "R-rev-1",
+    "binding_nonce": "nonce-rev-1",
+    "phase": "dispatched",
+    "remote_session_id": "thread-r301",
+    "rollout_path": rpath,
+    "rollout_offset": offset,
+    "envelope_path": env_path,
+    "schema_path": schema_path,
+    "result_path": res_path,
+    "milestone": "M1",
+    "call_record_path": call_json,
+    "submitted_attempt": True,
+}
+recovery._atomic_write_json(intent_path, intent)
+
+def assert_no_published():
+    assert not os.path.exists(res_path), "result_path must not be published on rejection"
+    assert not os.path.exists(call_json), "call json must not be published on rejection"
+    assert not os.path.exists(call_binding), "binding json must not be published on rejection"
+
+# (a) Missing saved dispatch mapping -> rejected
+res_missing, err_missing = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+assert res_missing is None and err_missing["code"] == "evidence_invalid", err_missing
+assert_no_published()
+
+base_map = {
+    "schema": 1,
+    "task_id": "t_r3_01",
+    "review_node_id": "REV-W1",
+    "producer_node_id": "W1",
+    "attempt": 1,
+    "review_attempt": 1,
+    "request_id": "R-rev-1",
+    "produce_request_id": "R-prod-1",
+    "expected_model": "gpt-6.2-sol",
+    "milestone": "M1",
+    "envelope_path": env_path,
+    "envelope_sha256": recovery._sha256_file(env_path),
+    "schema_path": schema_path,
+    "schema_sha256": recovery._sha256_file(schema_path),
+    "result_path": res_path,
+    "calls_dir": calls_dir,
+    "intent_key": "REV-W1",
+    "intent_path": intent_path,
+    "intent_lock_path": intent_lock,
+}
+mpath = recovery._review_dispatch_map_path(proj, "t_r3_01", "REV-W1")
+
+# (b) Mismatched saved dispatch mapping fields -> rejected
+for bad_patch in (
+    {"review_node_id": "REV-OTHER"},
+    {"producer_node_id": "W-OTHER"},
+    {"request_id": "R-OTHER"},
+    {"attempt": 99},
+    {"intent_key": "W1"},
+):
+    bad_map = dict(base_map, **bad_patch)
+    recovery._atomic_write_json(mpath, bad_map)
+    r_bad, e_bad = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+    assert r_bad is None and e_bad["code"] == "evidence_invalid", (bad_patch, e_bad)
+    assert_no_published()
+
+# (c) Immutable envelope_sha256 & schema_sha256 checks
+recovery._atomic_write_json(mpath, base_map)
+
+with open(env_path, "w", encoding="utf-8") as fh:
+    fh.write(env_text + "# tampered\\n")
+r_env, e_env = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+assert r_env is None and e_env["code"] == "evidence_invalid" and "envelope_sha256" in e_env["reason"], e_env
+assert_no_published()
+with open(env_path, "w", encoding="utf-8") as fh:
+    fh.write(env_text)
+
+with open(schema_path, "w", encoding="utf-8") as fh:
+    fh.write(schema_text + " ")
+r_sch, e_sch = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+assert r_sch is None and e_sch["code"] == "evidence_invalid" and "schema_sha256" in e_sch["reason"], e_sch
+assert_no_published()
+with open(schema_path, "w", encoding="utf-8") as fh:
+    fh.write(schema_text)
+
+# (d) Unchanged digests + clean bound turn -> selects only bound turn's payload & publishes
+extracted, ext_err = recovery._extract_rollout_final_message(
+    rpath, offset, expected_thread_id="thread-r301", expected_nonce="nonce-rev-1", expected_request_id="R-rev-1"
+)
+assert ext_err is None and json.loads(extracted)["request_id"] == "R-rev-1", (extracted, ext_err)
+r_ok, e_ok = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+assert e_ok is None and r_ok is not None, e_ok
+assert os.path.isfile(res_path) and os.path.isfile(call_json) and os.path.isfile(call_binding)
+
+# Clean published files, then append a later turn -> ambiguous/multiple turn boundaries rejected
+for p in (res_path, call_json, call_binding):
+    os.remove(p)
+
+with open(rpath, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": "later <!-- MMC-CALL request_id=R-later nonce=nonce-later -->"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": json.dumps({"request_id": "R-later", "verdict": "fail", "artifact_hash": art_sha})}}) + "\\n")
+
+ext_multi, err_multi = recovery._extract_rollout_final_message(
+    rpath, offset, expected_thread_id="thread-r301", expected_nonce="nonce-rev-1", expected_request_id="R-rev-1"
+)
+assert ext_multi is None and err_multi, (ext_multi, err_multi)
+r_multi, e_multi = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent, "R-rev-1", 1)
+assert r_multi is None and e_multi["code"] == "evidence_invalid", e_multi
+assert_no_published()
+
+# (e) Later-turn-only nonce: bound turn has wrong nonce, expected nonce only appears in later turn -> rejected
+rpath_later = os.path.join(proj, "rollout-later-only.jsonl")
+with open(rpath_later, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({"type": "session_meta", "payload": {"id": "thread-later"}}) + "\\n")
+    fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": "first <!-- MMC-CALL request_id=R-rev-1 nonce=nonce-wrong -->"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": valid_payload}}) + "\\n")
+
+ext_wn, err_wn = recovery._extract_rollout_final_message(
+    rpath_later, 0, expected_thread_id="thread-later", expected_nonce="nonce-rev-1", expected_request_id="R-rev-1"
+)
+assert ext_wn is None and "not found" in (err_wn or ""), (ext_wn, err_wn)
+
+with open(rpath_later, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": "later <!-- MMC-CALL request_id=R-rev-1 nonce=nonce-rev-1 -->"}}) + "\\n")
+    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": valid_payload}}) + "\\n")
+
+intent_later = dict(intent, remote_session_id="thread-later", rollout_path=rpath_later, rollout_offset=0)
+r_later, e_later = recovery._materialize_gpt_review_call(proj, "t_r3_01", board, rev_node, intent_later, "R-rev-1", 1)
+assert r_later is None and e_later["code"] == "evidence_invalid", e_later
+assert_no_published()
+
+print(json.dumps({"ok": True}))
+`)
+    assert.equal(out.ok, true)
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('WP6-3: V342-R3-03 separate review intent key via _default_dispatch_runner and real run_gpt.py subprocess with stubbed model', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mmc-v342-r303-'))
+  try {
+    const out = runPy(`
+import hashlib, json, os, subprocess, sys
+sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
+import orchestration, recovery, run_gemini, run_gpt
+
+proj = os.path.join(${JSON.stringify(tmp)}, "proj")
+fake_home = os.path.join(${JSON.stringify(tmp)}, "home")
+os.makedirs(os.path.join(proj, "_work", "orchestration"), exist_ok=True)
+os.makedirs(os.path.join(proj, "_work", "calls"), exist_ok=True)
+os.makedirs(os.path.join(proj, "_work", "prompts", "t_r3_03"), exist_ok=True)
+os.makedirs(os.path.join(proj, "_work", "review", "R-rev-303"), exist_ok=True)
+os.makedirs(fake_home, exist_ok=True)
+
+art_path = os.path.join(proj, "artifact.txt")
+with open(art_path, "wb") as fh:
+    fh.write(b"gemini deliverable\\n")
+art_sha = hashlib.sha256(b"gemini deliverable\\n").hexdigest()
+
+# 1. Existing RECORDED Gemini producer intent at _work/dispatch/t_r3_03/W1.intent.json
+gem_intent_path = str(run_gemini.intent_file_path(proj, "t_r3_03", "W1"))
+gem_intent = {
+    "schema": 1,
+    "intent_id": "I-gem-W1",
+    "task_id": "t_r3_03",
+    "node_id": "W1",
+    "attempt": 1,
+    "owner": "gemini",
+    "lane": "gemini",
+    "model": "gemini-4-hydrogen-medium",
+    "request_id": "R-prod-303",
+    "binding_nonce": "nonce-prod-303",
+    "phase": "recorded",
+    "submitted_attempt": True,
+}
+recovery._atomic_write_json(gem_intent_path, gem_intent)
+with open(gem_intent_path, "rb") as fh:
+    gem_bytes_before = fh.read()
+gem_sha_before = hashlib.sha256(gem_bytes_before).hexdigest()
+
+prompt_path = os.path.join(proj, "_work", "prompts", "t_r3_03", "REV-W1.md")
+with open(prompt_path, "w", encoding="utf-8") as fh:
+    fh.write("Review W1 deliverable.\\n")
+
+env_path = os.path.join(proj, "_work", "review", "R-rev-303", "envelope.yaml")
+schema_path = os.path.join(proj, "_work", "review", "R-rev-303", "schema.json")
+output_path = os.path.join(proj, "_work", "review", "R-rev-303", "output.json")
+res_path = os.path.join(proj, "_work", "review", "R-rev-303", "result.json")
+calls_dir = os.path.join(proj, "_work", "calls")
+
+with open(env_path, "w", encoding="utf-8") as fh:
+    fh.write(
+        "envelope_version: 1\\n"
+        "request_id: R-rev-303\\n"
+        "milestone: M1\\n"
+        "board_task: t_r3_03\\n"
+        "board_node: W1\\n"
+        "attempt: 1\\n"
+        "produce_request_id: R-prod-303\\n"
+        "artifact: artifact.txt\\n"
+        f"version_hash: {art_sha}\\n"
+        "evidence_id: artifact.txt\\n"
+        f"evidence_sha256: {art_sha}\\n"
+        "units: []\\n"
+    )
+
+with open(schema_path, "w", encoding="utf-8") as fh:
+    json.dump({
+        "type": "object",
+        "required": ["request_id", "verdict", "artifact_hash"],
+        "properties": {
+            "request_id": {"type": "string"},
+            "verdict": {"type": "string"},
+            "artifact_hash": {"type": "string"},
+        },
+    }, fh, indent=2)
+
+board = {
+    "schema": 1,
+    "task_id": "t_r3_03",
+    "title": "r3-03 test",
+    "status": "running",
+    "revision": 1,
+    "delivery": {},
+    "history": [],
+    "review_policy": {},
+    "created_at": "2026-12-30T00:00:00Z",
+    "updated_at": "2026-12-30T00:00:00Z",
+    "nodes": [
+        {
+            "id": "W1",
+            "title": "work 1",
+            "kind": "work",
+            "status": "review",
+            "attempt": 1,
+            "depends_on": [],
+            "assignee": {"agent": "gemini", "model": "gemini-4-hydrogen-medium", "source": "auto"},
+            "result": {"request_id": "R-prod-303", "produce_request_id": "R-prod-303", "artifact": "artifact.txt", "artifact_sha256": art_sha},
+            "delivery_check": {
+                "schema": 1,
+                "verdict": "pass",
+                "checked_by": "deepseek",
+                "checked_at": "2026-12-30T00:00:00Z",
+                "confirmed_at": "2026-12-30T00:00:01Z",
+                "supervisor_session": "sup-1",
+                "task_id": "t_r3_03",
+                "node_id": "W1",
+                "attempt": 1,
+                "request_id": "R-dc-303",
+                "artifact": "artifact.txt",
+                "artifact_sha256": art_sha,
+                "commit": "0000000",
+                "evidence_id": "artifact.txt",
+                "evidence_sha256": art_sha,
+                "checks": {
+                    "task_completed": True,
+                    "artifacts_complete": True,
+                    "basic_requirements_covered": True,
+                    "verification_evidence_submitted": True,
+                },
+            },
+        },
+        {
+            "id": "REV-W1",
+            "title": "review W1",
+            "kind": "review",
+            "reviews": "W1",
+            "status": "running",
+            "attempt": 1,
+            "depends_on": ["W1"],
+            "milestone": "M1",
+            "prompt_file": prompt_path,
+            "envelope_path": env_path,
+            "schema_path": schema_path,
+            "result_path": res_path,
+            "assignee": {"agent": "gpt", "model": "gpt-6.2-sol", "effort": "medium", "source": "auto"},
+        },
+    ],
+}
+orchestration.write_board(proj, board)
+
+# 2. Verify _default_dispatch_runner / _build_gpt_review_runner_cmd passes --intent-key REV-W1
+#    while keeping --node-id and --work-package as producer W1.
+captured = {}
+orig_launch = recovery._launch_runner_nonblocking
+try:
+    def _fake_launch(p, tid, node, owner, cmd, **kw):
+        captured["owner"] = owner
+        captured["cmd"] = list(cmd)
+        return {"launched": True, "owner": owner, "cmd": list(cmd)}
+    recovery._launch_runner_nonblocking = _fake_launch
+    d_res = recovery._default_dispatch_runner(
+        proj, "t_r3_03", board, board["nodes"][1], None, "_work/orchestration/t_r3_03.receipts.jsonl"
+    )
+finally:
+    recovery._launch_runner_nonblocking = orig_launch
+
+assert d_res.get("launched") is True, d_res
+cmd = captured["cmd"]
+def flag_val(flag):
+    idx = cmd.index(flag)
+    return cmd[idx + 1]
+
+assert flag_val("--intent-key") == "REV-W1", cmd
+assert flag_val("--node-id") == "W1", cmd
+assert flag_val("--work-package") == "W1", cmd
+
+rmap = recovery._load_review_dispatch_map(proj, "t_r3_03", "REV-W1")
+assert rmap and rmap.get("intent_key") == "REV-W1" and rmap.get("producer_node_id") == "W1", rmap
+
+# 3. Run real scripts/run_gpt.py main() in a subprocess with a stubbed codex child process
+stub_codex_py = os.path.join(${JSON.stringify(tmp)}, "stub_codex.py")
+with open(stub_codex_py, "w", encoding="utf-8") as fh:
+    fh.write("""import json, os, re, sys
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+model = args[args.index("-m") + 1]
+prompt = sys.stdin.read()
+m_req = re.search(r"request_id=([A-Za-z0-9_.-]+)", prompt)
+m_nonce = re.search(r"nonce=([A-Za-z0-9_.-]+)", prompt)
+req_id = m_req.group(1) if m_req else "R-rev-303"
+nonce = m_nonce.group(1) if m_nonce else "nonce-missing"
+thread_id = "thread-stub-303"
+art_sha = os.environ["STUB_ART_SHA"]
+
+sessions_dir = os.path.join(os.path.expanduser("~"), ".codex", "sessions", "2026", "12", "30")
+os.makedirs(sessions_dir, exist_ok=True)
+rpath = os.path.join(sessions_dir, f"rollout-{thread_id}.jsonl")
+payload = {"request_id": req_id, "verdict": "pass", "artifact_hash": art_sha}
+with open(rpath, "w", encoding="utf-8") as rfh:
+    rfh.write(json.dumps({"type": "session_meta", "payload": {"id": thread_id}}) + "\\\\n")
+    rfh.write(json.dumps({"type": "turn_context", "payload": {"model": model}}) + "\\\\n")
+    rfh.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "text": f"<!-- MMC-CALL request_id={req_id} nonce={nonce} -->"}}) + "\\\\n")
+    rfh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": json.dumps(payload)}}) + "\\\\n")
+
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+with open(out_path, "w", encoding="utf-8") as ofh:
+    json.dump(payload, ofh)
+
+print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}), flush=True)
+""")
+
+wrapper_py = os.path.join(${JSON.stringify(tmp)}, "run_gpt_wrapper.py")
+with open(wrapper_py, "w", encoding="utf-8") as fh:
+    fh.write(
+        "import os, sys\\n"
+        "sys.path.insert(0, os.path.join(os.getcwd(), 'scripts'))\\n"
+        "import run_gpt\\n"
+        "run_gpt.resolve_codex = lambda: sys.executable\\n"
+        "run_gpt.codex_version = lambda _p: 'codex-stub 1.0'\\n"
+        "def _stub_build_cmd(codex, cwd, model, effort, sandbox, *, resume_thread_id=None, "
+        "output_path=None, codex_schema=None, ephemeral=False, prompt=None, feed_prompt=False):\\n"
+        f"    return [sys.executable, {stub_codex_py!r}, '-o', output_path, '-m', model]\\n"
+        "run_gpt.build_codex_cmd = _stub_build_cmd\\n"
+        "sys.exit(run_gpt.main())\\n"
+    )
+
+sub_env = dict(os.environ)
+sub_env["USERPROFILE"] = fake_home
+sub_env["HOME"] = fake_home
+sub_env["STUB_ART_SHA"] = art_sha
+
+proc = subprocess.run(
+    [
+        sys.executable, wrapper_py,
+        "--prompt-file", prompt_path,
+        "--cd", proj,
+        "--role", "review",
+        "--sandbox", "read-only",
+        "--envelope", env_path,
+        "--schema", schema_path,
+        "--output", output_path,
+        "--result-path", res_path,
+        "--milestone", "M1",
+        "--task-id", "t_r3_03",
+        "--node-id", "W1",
+        "--work-package", "W1",
+        "--intent-key", "REV-W1",
+        "--attempt", "1",
+        "--request-id", "R-rev-303",
+        "--produce-request-id", "R-prod-303",
+        "--model", "gpt-6.2-sol",
+        "--effort", "medium",
+        "--calls-dir", calls_dir,
+        "--no-ledger",
+    ],
+    cwd=os.getcwd(),
+    env=sub_env,
+    capture_output=True,
+    text=True,
+)
+assert proc.returncode == 0, f"run_gpt subprocess failed ({proc.returncode}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+assert "owner_mismatch" not in (proc.stdout + proc.stderr), proc.stderr
+
+rev_intent_path = str(run_gpt.intent_file_path(proj, "t_r3_03", "REV-W1"))
+assert os.path.isfile(rev_intent_path), f"missing GPT intent at {rev_intent_path}"
+with open(rev_intent_path, encoding="utf-8") as fh:
+    rev_intent = json.load(fh)
+assert rev_intent["owner"] == "gpt", rev_intent
+assert rev_intent["node_id"] == "REV-W1", rev_intent
+assert rev_intent["request_id"] == "R-rev-303", rev_intent
+assert rev_intent["phase"] == "recorded", rev_intent
+
+with open(gem_intent_path, "rb") as fh:
+    gem_bytes_after = fh.read()
+assert gem_bytes_after == gem_bytes_before
+assert hashlib.sha256(gem_bytes_after).hexdigest() == gem_sha_before
+
+print(json.dumps({"ok": True}))
+`)
+    assert.equal(out.ok, true)
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
+})
