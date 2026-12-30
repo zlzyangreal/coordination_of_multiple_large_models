@@ -2106,6 +2106,8 @@ def cmd_call(args):
                         f"lane(s) {', '.join(allowed)}; {args.model!r} is not allowed", 2)
 
     dropped = []
+    if args.chain and args.model:
+        return fail("pass either --chain or --model, not both", 2)
     if args.chain:
         try:
             if effective_role == "produce":
@@ -2168,6 +2170,7 @@ def cmd_call(args):
             plan = model_route.route(
                 cfg, state, args.role, needs=_needs_from_args(args),
                 exclude_families=tuple(exclude_families),
+                pin=(args.model or None),
                 project=project, read_quota=not args.no_quota,
                 allow_unknown_family=args.allow_unknown_family)
         except model_route.RouteError as exc:
