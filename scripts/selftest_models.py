@@ -2834,13 +2834,20 @@ def governance_cases(env, work):
 
 
 def orchestration_cases(env, work):
-    """v3.1.0 orchestration board: T1-T11, invariants I1-I8, receipts, delivery gate."""
+    """v3.4.2 orchestration board: T1-T11, invariants I1-I8, delivery-check, canonical review, receipts, delivery gate."""
+    import hmac  # noqa: PLC0415
+    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
+
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import authority as auth_module  # noqa: PLC0415
+
     orch = os.path.join(HERE, "orchestration.py")
     project = os.path.join(work, "orch-project")
     os.makedirs(project, exist_ok=True)
     receipts = os.path.join(work, "orch-receipts.jsonl")
 
-    def call(*args, receipts_path=True):
+    def call(*args, receipts_path=True, stdin_data=None):
         argv = [sys.executable, orch, args[0], "--project", project] + list(args[1:])
         if receipts_path:
             task_id = None
@@ -2854,7 +2861,7 @@ def orchestration_cases(env, work):
                 target = receipts_path
             argv += ["--receipts", target]
         argv.append("--json")
-        done = subprocess.run(argv, capture_output=True, text=True, env=env,
+        done = subprocess.run(argv, input=stdin_data, capture_output=True, text=True, env=env,
                               encoding="utf-8", errors="replace", timeout=120)
         payload = {}
         for line in (done.stdout or "").splitlines():
@@ -2880,6 +2887,12 @@ def orchestration_cases(env, work):
 
     fixtures = os.path.join(project, "_work", "orch-fixtures")
     os.makedirs(fixtures, exist_ok=True)
+    calls_dir = os.path.join(project, "_work", "calls")
+    os.makedirs(calls_dir, exist_ok=True)
+    evidence_dir = os.path.join(project, "_work", "evidence")
+    os.makedirs(evidence_dir, exist_ok=True)
+    gates_dir = os.path.join(project, "_work", "gates")
+    os.makedirs(gates_dir, exist_ok=True)
 
     def write_json(name, value):
         path = os.path.join(fixtures, name)
@@ -2887,13 +2900,225 @@ def orchestration_cases(env, work):
             json.dump(value, fh)
         return path
 
-    def nodes(review_lane="codex"):
+    def write_project_json(rel_path, value):
+        abs_path = os.path.join(project, rel_path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, "w", encoding="utf-8") as fh:
+            json.dump(value, fh, ensure_ascii=False, indent=2)
+        return abs_path
+
+    def sha256_file(path):
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+
+    def compact_sha256(value):
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    # Bind supervisor authority once on orch-project for WP1e delivery-check tests.
+    sup_session = "dsh-sup-selftest"
+    sup_secret = "selftest-supervisor-secret-key"
+    env = dict(env)
+    env["DSH_SUPERVISOR_PROOF_SECRET"] = sup_secret
+    auth_init = subprocess.run(
+        [sys.executable, os.path.join(HERE, "authority.py"), "--project", project,
+         "init", "--goal", "orch selftest", "--path", "docs/", "--json"],
+        capture_output=True, text=True, env=env, encoding="utf-8", errors="replace", timeout=60,
+    )
+    check("orchestration: supervisor governance init succeeds", auth_init.returncode == 0,
+          auth_init.stderr or auth_init.stdout)
+    m_path = auth_module._path(project, auth_module.MANDATE)
+    c_path = auth_module._path(project, auth_module.CONTROL)
+    with open(m_path, encoding="utf-8") as fh:
+        mandate = json.load(fh)
+    mandate["authority"]["supervisor_key_sha256"] = hashlib.sha256(sup_secret.encode("utf-8")).hexdigest()
+    mandate["authority"]["supervisor_session"] = sup_session
+    mandate["authority"]["host_pid"] = os.getpid()
+    mandate["authority"]["host_executable"] = sys.executable
+    mh = auth_module.mandate_hash(mandate)
+    mandate["mandate_hash"] = mh
+    auth_module.atomic_json(m_path, mandate)
+    with open(c_path, encoding="utf-8") as fh:
+        control = json.load(fh)
+    control["mandate_hash"] = mh
+    auth_module.atomic_json(c_path, control)
+    auth_module.pin_governance(project, True, mh)
+
+    binding_body = {
+        "active": True,
+        "issuer": "dsh_host",
+        "project_root": project,
+        "supervisor_session": sup_session,
+    }
+    binding_canonical = json.dumps(binding_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    binding_body["signature"] = hmac.new(
+        sup_secret.encode("utf-8"), binding_canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    write_project_json("_work/gates/supervisor_binding.json", binding_body)
+
+    def prepare_production(node_id, attempt, prod_req, artifact_rel, commit_sha, ev_id):
+        art_abs = os.path.join(project, artifact_rel)
+        os.makedirs(os.path.dirname(art_abs), exist_ok=True)
+        with open(art_abs, "w", encoding="utf-8") as fh:
+            fh.write(f"artifact {node_id} attempt {attempt}\n")
+        art_sha = sha256_file(art_abs)
+
+        log_rel = f"_work/evidence/{ev_id}.log"
+        log_abs = os.path.join(project, log_rel)
+        with open(log_abs, "w", encoding="utf-8") as fh:
+            fh.write(f"passed {node_id} attempt {attempt}\n")
+        log_sha = sha256_file(log_abs)
+
+        ev_abs = write_project_json(f"_work/evidence/{ev_id}.json", {
+            "protocol_version": 2,
+            "ok": True,
+            "work_package": node_id,
+            "commit": commit_sha,
+            "artifact": artifact_rel,
+            "artifact_sha256": art_sha,
+            "log_path": log_rel,
+            "log_sha256": log_sha,
+            "tests_passed": 1,
+            "tests_failed": 0,
+        })
+        ev_sha = sha256_file(ev_abs)
+        write_project_json(f"_work/calls/{prod_req}.json", {
+            "request_id": prod_req,
+            "role": "produce",
+            "status": "ok",
+            "task_owner": "gemini",
+            "work_package": node_id,
+            "attempt": attempt,
+            "artifact": artifact_rel,
+            "artifact_sha256": art_sha,
+            "commit": commit_sha,
+        })
+        return art_sha, ev_sha
+
+    def run_delivery_check(task_id, node_id, attempt, artifact_rel, commit_sha, ev_id, ev_sha, dc_req):
+        rev = revision(task_id)
+        now_dt = datetime.now(timezone.utc)
+        proof = {
+            "issuer": "dsh_host",
+            "op": "delivery-check",
+            "supervisor_session": sup_session,
+            "project_root": project,
+            "task_id": task_id,
+            "node_id": node_id,
+            "attempt": attempt,
+            "expected_revision": rev,
+            "request_id": dc_req,
+            "nonce": f"nonce-{dc_req}",
+            "host_pid": os.getpid(),
+            "channel_mode": "direct_stdin",
+            "requires_cleanup_confirm": False,
+            "issued_at": now_dt.isoformat(),
+            "expires_at": (now_dt + timedelta(seconds=30)).isoformat(),
+        }
+        canonical = json.dumps(proof, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        proof["signature"] = hmac.new(
+            sup_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        checks_json = json.dumps({
+            "task_completed": True,
+            "artifacts_complete": True,
+            "basic_requirements_covered": True,
+            "verification_evidence_submitted": True,
+        })
+        return call(
+            "delivery-check",
+            "--task", task_id,
+            "--node", node_id,
+            "--artifact", artifact_rel,
+            "--commit", commit_sha,
+            "--evidence-id", ev_id,
+            "--evidence-sha256", ev_sha,
+            "--checks-json", checks_json,
+            "--supervisor-session", sup_session,
+            "--request-id", dc_req,
+            "--supervisor-proof-stdin",
+            "--expected-revision", str(rev),
+            stdin_data=json.dumps(proof),
+        )
+
+    def prepare_review_call(task_id, producer_id, attempt, prod_req, rev_req, artifact_rel,
+                            art_sha, ev_id, ev_sha, findings=None):
+        art_abs = os.path.join(project, artifact_rel)
+        art_mtime = str(int(os.stat(art_abs).st_mtime))
+        env_rel = f"_work/calls/{rev_req}.envelope.yaml"
+        res_rel = f"_work/calls/{rev_req}.result.json"
+        bind_rel = f"_work/calls/{rev_req}.binding.json"
+
+        env_abs = write_project_json(env_rel, {
+            "request_id": rev_req,
+            "version_hash": art_sha,
+            "artifact_mtime": art_mtime,
+            "board_task": task_id,
+            "board_node": producer_id,
+            "attempt": attempt,
+            "produce_request_id": prod_req,
+            "evidence_id": ev_id,
+            "evidence_sha256": ev_sha,
+            "units": [{"id": "u1"}],
+        })
+        res_abs = write_project_json(res_rel, {
+            "request_id": rev_req,
+            "artifact_hash": art_sha,
+            "artifact_mtime": art_mtime,
+            "units_seen": ["u1"],
+            "units_confirmed": [{"unit": "u1", "observed": "verified"}],
+            "findings": findings or [],
+            "confidence": "high",
+        })
+        env_sha = sha256_file(env_abs)
+        res_sha = sha256_file(res_abs)
+        bind_body = {
+            "review_request_id": rev_req,
+            "produce_request_id": prod_req,
+            "work_package": producer_id,
+            "attempt": attempt,
+            "schema_valid": True,
+            "envelope_sha256": env_sha,
+            "result_sha256": res_sha,
+            "artifact_sha256": art_sha,
+            "evidence_sha256": ev_sha,
+            "artifact": artifact_rel,
+            "model": "model-b",
+            "nonce": f"bind-{rev_req}",
+        }
+        bind_body["binding_sha256"] = compact_sha256(bind_body)
+        write_project_json(bind_rel, bind_body)
+        write_project_json(f"_work/calls/{rev_req}.json", {
+            "request_id": rev_req,
+            "role": "review",
+            "status": "ok",
+            "task_owner": "gpt",
+            "lane": "codex",
+            "model": "model-b",
+            "schema_valid": True,
+            "model_verified": True,
+            "produce_request_id": prod_req,
+            "work_package": producer_id,
+            "attempt": attempt,
+            "artifact_sha256": art_sha,
+            "result_path": res_rel,
+            "result_sha256": res_sha,
+            "envelope_path": env_rel,
+            "envelope_sha256": env_sha,
+            "runner_binding_path": bind_rel,
+            "runner_binding_sha256": bind_body["binding_sha256"],
+            "binding_nonce": bind_body["nonce"],
+        })
+
+    def nodes(work_lane="gemini", review_lane="codex"):
+        work_provider = "google" if work_lane == "gemini" else ("openai" if work_lane == "codex" else "deepseek")
+        rev_provider = "google" if review_lane == "gemini" else ("openai" if review_lane == "codex" else "deepseek")
         return [
             {"id": "p1", "title": "produce A", "kind": "work", "depends_on": [],
-             "assignee": {"lane": "dsh", "provider": "deepseek", "model": "model-a"}},
+             "assignee": {"lane": work_lane, "provider": work_provider, "model": "model-a"}},
             {"id": "r1", "title": "review A", "kind": "review", "reviews": "p1",
              "depends_on": ["p1"],
-             "assignee": {"lane": review_lane, "provider": "openai", "model": "model-b"}},
+             "assignee": {"lane": review_lane, "provider": rev_provider, "model": "model-b"}},
         ]
 
     # --- init / state -------------------------------------------------------
@@ -2912,9 +3137,9 @@ def orchestration_cases(env, work):
 
     cyclic = [
         {"id": "a", "title": "a", "kind": "work", "depends_on": ["b"],
-         "assignee": {"lane": "dsh", "provider": "d", "model": "m"}},
+         "assignee": {"lane": "gemini", "provider": "google", "model": "m"}},
         {"id": "b", "title": "b", "kind": "work", "depends_on": ["a"],
-         "assignee": {"lane": "dsh", "provider": "d", "model": "m"}},
+         "assignee": {"lane": "gemini", "provider": "google", "model": "m"}},
     ]
     call("init", "--task", "t-cycle", "--title", "c", "--expected-revision", "0")
     code, payload = call("plan", "--task", "t-cycle",
@@ -2924,9 +3149,23 @@ def orchestration_cases(env, work):
 
     call("init", "--task", "t-family", "--title", "f", "--expected-revision", "0")
     code, payload = call("plan", "--task", "t-family",
-                         "--nodes-file", write_json("orch-family.json", nodes(review_lane="dsh")),
+                         "--nodes-file", write_json("orch-family.json", nodes(review_lane="gemini")),
                          "--expected-revision", "1")
     check("orchestration: I3 refuses a reviewer in the producer's family", code == 4,
+          f"{code} {payload}")
+
+    call("init", "--task", "t-forbid-ds", "--title", "fds", "--expected-revision", "0")
+    code, payload = call("plan", "--task", "t-forbid-ds",
+                         "--nodes-file", write_json("orch-forbid-ds.json", nodes(work_lane="dsh")),
+                         "--expected-revision", "1")
+    check("orchestration: v3.4.2 refuses DeepSeek/dsh assignment on a work node", code == 4,
+          f"{code} {payload}")
+
+    call("init", "--task", "t-forbid-gpt", "--title", "fgpt", "--expected-revision", "0")
+    code, payload = call("plan", "--task", "t-forbid-gpt",
+                         "--nodes-file", write_json("orch-forbid-gpt.json", nodes(work_lane="codex")),
+                         "--expected-revision", "1")
+    check("orchestration: v3.4.2 refuses GPT/codex assignment on a work node", code == 4,
           f"{code} {payload}")
 
     no_dep = nodes()
@@ -2939,14 +3178,14 @@ def orchestration_cases(env, work):
           f"{code} {payload}")
 
     # --- assignment and pins ------------------------------------------------
-    code, _payload = call("pin", "--task", "t-main", "--node", "p1", "--lane", "dsh",
-                          "--provider", "deepseek", "--model", "pinned-model",
+    code, _payload = call("pin", "--task", "t-main", "--node", "p1", "--lane", "gemini",
+                          "--provider", "google", "--model", "pinned-model",
                           "--by", "user", "--expected-revision", str(revision("t-main")))
     check("orchestration: pin applies a manual model",
           code == 0 and node("t-main", "p1").get("assignee", {}).get("source") == "manual",
           f"{code} {node('t-main', 'p1')}")
-    code, payload = call("assign", "--task", "t-main", "--node", "p1", "--lane", "dsh",
-                         "--provider", "deepseek", "--model", "auto-model",
+    code, payload = call("assign", "--task", "t-main", "--node", "p1", "--lane", "gemini",
+                         "--provider", "google", "--model", "auto-model",
                          "--expected-revision", str(revision("t-main")))
     check("orchestration: I4 refuses to overwrite a manual pin with an auto assign", code == 4,
           f"{code} {payload}")
@@ -2975,15 +3214,27 @@ def orchestration_cases(env, work):
                          "--expected-revision", str(revision("t-main")))
     check("orchestration: I8 refuses a result whose child ran a different model", code == 4,
           f"{code} {payload}")
+    art_sha_1, ev_sha_1 = prepare_production("p1", 1, "R-MAIN-P1-A1", "docs/main-p1.md", "abc1234", "ev-main-1")
     code, _payload = call("result", "--task", "t-main", "--node", "p1", "--summary", "done a",
-                          "--child-session", "child-1", "--child-model", "pinned-model",
+                          "--artifact", "docs/main-p1.md", "--commit", "abc1234",
+                          "--child-session", "R-MAIN-P1-A1", "--child-model", "pinned-model",
                           "--expected-revision", str(revision("t-main")))
     check("orchestration: T3 moves a producer with a verified child into review",
           code == 0 and node("t-main", "p1").get("status") == "review", code)
     check("orchestration: I6 keeps the producer out of done before the verdict",
           node("t-main", "p1").get("status") != "done")
 
-    # --- T7/T8 review start -------------------------------------------------
+    # --- delivery-check gate + T7/T8 review start ---------------------------
+    code, payload = call("start", "--task", "t-main", "--node", "r1",
+                         "--expected-revision", str(revision("t-main")))
+    check("orchestration: WP1e blocks GPT review start before delivery-check passes", code == 4,
+          f"{code} {payload}")
+    code, payload = run_delivery_check(
+        "t-main", "p1", 1, "docs/main-p1.md", "abc1234", "ev-main-1", ev_sha_1, "R-DC-MAIN-1"
+    )
+    check("orchestration: delivery-check passes with valid provenance and evidence",
+          code == 0 and (node("t-main", "p1").get("delivery_check") or {}).get("verdict") == "pass",
+          f"{code} {payload}")
     check("orchestration: T7 marks the review ready while the producer is in review",
           node("t-main", "r1").get("ready") is True)
     code, _payload = call("start", "--task", "t-main", "--node", "r1",
@@ -2993,10 +3244,16 @@ def orchestration_cases(env, work):
           node("t-main", "r1"))
 
     # --- T10 rework loop ----------------------------------------------------
-    findings = write_json("orch-findings.json", [
-        {"id": "F-1", "severity": "medium", "where": "p1:1", "status": "open"}])
+    prepare_review_call(
+        "t-main", "p1", 1, "R-MAIN-P1-A1", "R-MAIN-R1-A1", "docs/main-p1.md", art_sha_1,
+        "ev-main-1", ev_sha_1, findings=[{
+            "id": "F-1", "location": "p1:1", "target": "p1", "severity": "medium",
+            "severity_basis": "test", "issue": "needs fix", "evidence": "ev", "fix": "fix",
+            "origin": "independent",
+        }],
+    )
     code, _payload = call("review", "--task", "t-main", "--node", "r1", "--verdict", "fail",
-                          "--findings-file", findings, "--by", "gpt",
+                          "--request-id", "R-MAIN-R1-A1", "--by", "gpt",
                           "--expected-revision", str(revision("t-main")))
     check("orchestration: T10 sends a failed producer back to rework",
           code == 0 and node("t-main", "p1").get("status") == "rework", node("t-main", "p1"))
@@ -3007,18 +3264,29 @@ def orchestration_cases(env, work):
     check("orchestration: T5 restarts a rework node at attempt 2",
           code == 0 and node("t-main", "p1").get("attempt") == 2,
           f"{code} {node('t-main', 'p1')}")
+    art_sha_2, ev_sha_2 = prepare_production("p1", 2, "R-MAIN-P1-A2", "docs/main-p1.md", "abc1234", "ev-main-2")
     code, _payload = call("result", "--task", "t-main", "--node", "p1", "--summary", "done a v2",
-                          "--child-session", "child-2", "--child-model", "pinned-model",
+                          "--artifact", "docs/main-p1.md", "--commit", "abc1234",
+                          "--child-session", "R-MAIN-P1-A2", "--child-model", "pinned-model",
                           "--expected-revision", str(revision("t-main")))
     check("orchestration: the second attempt returns to review",
           code == 0 and node("t-main", "p1").get("status") == "review", code)
+    code, payload = run_delivery_check(
+        "t-main", "p1", 2, "docs/main-p1.md", "abc1234", "ev-main-2", ev_sha_2, "R-DC-MAIN-2"
+    )
+    check("orchestration: delivery-check passes on attempt 2", code == 0, f"{code} {payload}")
     code, _payload = call("start", "--task", "t-main", "--node", "r1",
                           "--expected-revision", str(revision("t-main")))
     check("orchestration: the re-review binds the new attempt",
           code == 0 and (node("t-main", "r1").get("review") or {}).get("attempt") == 2,
           node("t-main", "r1"))
+    prepare_review_call(
+        "t-main", "p1", 2, "R-MAIN-P1-A2", "R-MAIN-R1-A2", "docs/main-p1.md", art_sha_2,
+        "ev-main-2", ev_sha_2, findings=[],
+    )
     code, _payload = call("review", "--task", "t-main", "--node", "r1", "--verdict", "pass",
-                          "--by", "gpt", "--expected-revision", str(revision("t-main")))
+                          "--request-id", "R-MAIN-R1-A2", "--by", "gpt",
+                          "--expected-revision", str(revision("t-main")))
     check("orchestration: T9 completes both the review and the producer",
           code == 0 and node("t-main", "r1").get("status") == "done"
           and node("t-main", "p1").get("status") == "done",
@@ -3060,7 +3328,7 @@ def orchestration_cases(env, work):
           f"{code} {payload}")
 
     zero_review = [{"id": "solo", "title": "solo", "kind": "work", "depends_on": [],
-                    "assignee": {"lane": "dsh", "provider": "d", "model": "m"}}]
+                    "assignee": {"lane": "gemini", "provider": "google", "model": "m"}}]
     call("init", "--task", "t-zero", "--title", "zero", "--expected-revision", "0")
     code, payload = call("plan", "--task", "t-zero",
                          "--nodes-file", write_json("orch-zero.json", zero_review),
@@ -3075,14 +3343,24 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-block", "--node", "p1",
          "--expected-revision", str(revision("t-block")))
+    blk_art_sha, blk_ev_sha = prepare_production("p1", 1, "R-BLK-P1-A1", "docs/blk-p1.md", "abc1234", "ev-blk-1")
     call("result", "--task", "t-block", "--node", "p1", "--summary", "x",
-         "--child-session", "c9", "--child-model", "model-a",
+         "--artifact", "docs/blk-p1.md", "--commit", "abc1234",
+         "--child-session", "R-BLK-P1-A1", "--child-model", "model-a",
          "--expected-revision", str(revision("t-block")))
+    run_delivery_check("t-block", "p1", 1, "docs/blk-p1.md", "abc1234", "ev-blk-1", blk_ev_sha, "R-DC-BLK-1")
     call("start", "--task", "t-block", "--node", "r1",
          "--expected-revision", str(revision("t-block")))
+    prepare_review_call(
+        "t-block", "p1", 1, "R-BLK-P1-A1", "R-BLK-R1-A1", "docs/blk-p1.md", blk_art_sha,
+        "ev-blk-1", blk_ev_sha, findings=[{
+            "id": "F-9", "location": "p1:1", "target": "p1", "severity": "medium",
+            "severity_basis": "test", "issue": "open issue", "evidence": "ev", "fix": "fix",
+            "origin": "independent",
+        }],
+    )
     code, _payload = call("review", "--task", "t-block", "--node", "r1", "--verdict", "fail",
-                          "--findings-file", write_json("orch-block-find.json", [
-                              {"id": "F-9", "severity": "low", "where": "p1:1", "status": "open"}]),
+                          "--request-id", "R-BLK-R1-A1",
                           "--expected-revision", str(revision("t-block")))
     code, payload = call("deliver", "--task", "t-block", "--commit", "abc1234",
                          "--expected-revision", str(revision("t-block")))
@@ -3094,15 +3372,29 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-find", "--node", "p1",
          "--expected-revision", str(revision("t-find")))
+    fnd_art_sha, fnd_ev_sha = prepare_production("p1", 1, "R-FND-P1-A1", "docs/fnd-p1.md", "abc1234", "ev-fnd-1")
     call("result", "--task", "t-find", "--node", "p1", "--summary", "x",
-         "--child-session", "c10", "--child-model", "model-a",
+         "--artifact", "docs/fnd-p1.md", "--commit", "abc1234",
+         "--child-session", "R-FND-P1-A1", "--child-model", "model-a",
          "--expected-revision", str(revision("t-find")))
+    run_delivery_check("t-find", "p1", 1, "docs/fnd-p1.md", "abc1234", "ev-fnd-1", fnd_ev_sha, "R-DC-FND-1")
     call("start", "--task", "t-find", "--node", "r1",
          "--expected-revision", str(revision("t-find")))
-    code, _payload = call("review", "--task", "t-find", "--node", "r1", "--verdict", "pass",
-                          "--findings-file", write_json("orch-open-medium.json", [
-                              {"id": "F-10", "severity": "medium", "where": "p1:2", "status": "open"}]),
-                          "--expected-revision", str(revision("t-find")))
+    prepare_review_call(
+        "t-find", "p1", 1, "R-FND-P1-A1", "R-FND-R1-A1", "docs/fnd-p1.md", fnd_art_sha,
+        "ev-fnd-1", fnd_ev_sha, findings=[{
+            "id": "F-10", "location": "p1:2", "target": "p1", "severity": "medium",
+            "severity_basis": "test", "issue": "open medium", "evidence": "ev", "fix": "fix",
+            "origin": "independent",
+        }],
+    )
+    code, payload = call("review", "--task", "t-find", "--node", "r1", "--verdict", "pass",
+                         "--request-id", "R-FND-R1-A1",
+                         "--expected-revision", str(revision("t-find")))
+    check("orchestration: WP1e refuses --verdict pass when a medium finding is open", code == 4,
+          f"{code} {payload}")
+    call("review", "--task", "t-find", "--node", "r1", "--request-id", "R-FND-R1-A1",
+         "--expected-revision", str(revision("t-find")))
     code, payload = call("deliver", "--task", "t-find", "--commit", "abc1234",
                          "--expected-revision", str(revision("t-find")))
     check("orchestration: I7 blocks delivery while a medium finding is open", code == 4,
@@ -3111,10 +3403,10 @@ def orchestration_cases(env, work):
     # --- I8 artifact path ---------------------------------------------------
     artifact_nodes = [
         {"id": "a1", "title": "artifact", "kind": "work", "depends_on": [],
-         "assignee": {"lane": "dsh", "provider": "d", "model": "m"}},
+         "assignee": {"lane": "gemini", "provider": "google", "model": "m"}},
         {"id": "a2", "title": "review artifact", "kind": "review", "reviews": "a1",
          "depends_on": ["a1"],
-         "assignee": {"lane": "codex", "provider": "o", "model": "g"}},
+         "assignee": {"lane": "codex", "provider": "openai", "model": "g"}},
     ]
     call("init", "--task", "t-art", "--title", "art", "--expected-revision", "0")
     call("plan", "--task", "t-art", "--nodes-file", write_json("orch-art.json", artifact_nodes),
@@ -3140,8 +3432,8 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-fail", "--node", "p1",
          "--expected-revision", str(revision("t-fail")))
-    code, payload = call("pin", "--task", "t-fail", "--node", "p1", "--lane", "dsh",
-                         "--provider", "d", "--model", "late-model", "--by", "user",
+    code, payload = call("pin", "--task", "t-fail", "--node", "p1", "--lane", "gemini",
+                         "--provider", "google", "--model", "late-model", "--by", "user",
                          "--expected-revision", str(revision("t-fail")))
     check("orchestration: assignment is locked once a node is running", code == 4,
           f"{code} {payload}")
@@ -3167,7 +3459,7 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     raw = subprocess.run(
         [sys.executable, orch, "pin", "--task", "t-nr", "--project", project,
-         "--expected-revision", "2", "--node", "p1", "--lane", "dsh", "--provider", "d",
+         "--expected-revision", "2", "--node", "p1", "--lane", "gemini", "--provider", "google",
          "--model", "x", "--by", "user", "--json"],
         capture_output=True, text=True, env=env, encoding="utf-8", errors="replace")
     check("orchestration: a mutation without --receipts is refused", raw.returncode in (2, 4),
@@ -3179,9 +3471,12 @@ def orchestration_cases(env, work):
          "--expected-revision", "1")
     call("start", "--task", "t-revfail", "--node", "p1",
          "--expected-revision", str(revision("t-revfail")))
+    _rf_art_sha, rf_ev_sha = prepare_production("p1", 1, "R-RF-P1-A1", "docs/rf-p1.md", "abc1234", "ev-rf-1")
     call("result", "--task", "t-revfail", "--node", "p1", "--summary", "x",
-         "--child-session", "c1", "--child-model", "model-a",
+         "--artifact", "docs/rf-p1.md", "--commit", "abc1234",
+         "--child-session", "R-RF-P1-A1", "--child-model", "model-a",
          "--expected-revision", str(revision("t-revfail")))
+    run_delivery_check("t-revfail", "p1", 1, "docs/rf-p1.md", "abc1234", "ev-rf-1", rf_ev_sha, "R-DC-RF-1")
     call("start", "--task", "t-revfail", "--node", "r1",
          "--expected-revision", str(revision("t-revfail")))
     code, payload = call("fail", "--task", "t-revfail", "--node", "r1", "--reason", "nope",
@@ -3192,7 +3487,7 @@ def orchestration_cases(env, work):
     call("init", "--task", "t-two", "--title", "two", "--expected-revision", "0")
     call("plan", "--task", "t-two", "--nodes-file", write_json("orch-two.json", nodes()),
          "--expected-revision", "1")
-    call("pin", "--task", "t-two", "--node", "p1", "--lane", "dsh", "--provider", "d",
+    call("pin", "--task", "t-two", "--node", "p1", "--lane", "gemini", "--provider", "google",
          "--model", "other", "--by", "user", "--expected-revision", str(revision("t-two")))
     check("orchestration: mutating one board does not stale another board's chain",
           task("t-main").get("chain") == "ok" and task("t-two").get("chain") == "ok",
@@ -3208,14 +3503,14 @@ def orchestration_cases(env, work):
     first = subprocess.Popen(
         base + ["pin", "--task", "t-race", "--project", project, "--expected-revision",
                 str(race_revision), "--receipts", race_receipts, "--json",
-                "--node", "p1", "--lane", "dsh", "--provider", "d", "--model", "race-a",
+                "--node", "p1", "--lane", "gemini", "--provider", "google", "--model", "race-a",
                 "--by", "user"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
         encoding="utf-8", errors="replace")
     second = subprocess.Popen(
         base + ["assign", "--task", "t-race", "--project", project, "--expected-revision",
                 str(race_revision), "--receipts", race_receipts, "--json",
-                "--node", "p1", "--lane", "dsh", "--provider", "d", "--model", "race-b"],
+                "--node", "p1", "--lane", "gemini", "--provider", "google", "--model", "race-b"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
         encoding="utf-8", errors="replace")
     first_code = first.wait(timeout=60)
