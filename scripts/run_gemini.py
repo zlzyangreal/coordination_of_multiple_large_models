@@ -1098,31 +1098,183 @@ _ALLOWED_PHASE_TRANSITIONS = {
 }
 
 
-def _is_durable_success_published(record_path, auth_request_id, role, calls_dir):
-    """Return existing durable success record dict if canonical record + binding are already durable."""
-    if not os.path.isfile(record_path):
+def _verify_durable_success(record_path, auth_request_id, role, calls_dir, intent_obj=None, intent_path=None):
+    """Verify canonical record + binding on disk for an already-published success.
+
+    Returns:
+        None if neither the canonical record nor canonical binding exists yet.
+        (existing_record, binding_data_or_none, record_sha256) if fully valid.
+
+    Raises:
+        DispatchClaimError: if canonical success files exist on disk but are
+            corrupt, incomplete, or inconsistent with the active intent/binding.
+    """
+    expected_bpath = os.path.abspath(os.path.join(calls_dir, f"{auth_request_id}.binding.json"))
+    has_record = os.path.isfile(record_path)
+    has_binding = os.path.isfile(expected_bpath)
+    if not has_record and not has_binding:
         return None
+    if not has_record:
+        raise DispatchClaimError(
+            "corrupt_canonical_record",
+            f"canonical binding exists without canonical record at {record_path}",
+        )
+
     try:
         with open(record_path, "r", encoding="utf-8") as fh:
-            existing = json.load(fh)
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(existing, dict) or existing.get("status") != "ok":
-        return None
+            record_raw = fh.read()
+        existing = json.loads(record_raw)
+    except Exception as exc:  # noqa: BLE001
+        raise DispatchClaimError(
+            "corrupt_canonical_record",
+            f"failed to read/parse canonical record {record_path}: {exc}",
+        ) from exc
+
+    if not isinstance(existing, dict):
+        raise DispatchClaimError("corrupt_canonical_record", "canonical record is not a JSON object")
+    if existing.get("status") != "ok":
+        raise DispatchClaimError(
+            "corrupt_canonical_record",
+            f"canonical record status {existing.get('status')!r} != 'ok'",
+        )
     if existing.get("request_id") != auth_request_id:
-        return None
+        raise DispatchClaimError(
+            "corrupt_canonical_record",
+            f"canonical record request_id {existing.get('request_id')!r} != {auth_request_id!r}",
+        )
+    if existing.get("role") != role:
+        raise DispatchClaimError(
+            "corrupt_canonical_record",
+            f"canonical record role {existing.get('role')!r} != {role!r}",
+        )
+
+    if intent_obj is not None:
+        rec_intent = existing.get("dispatch_intent")
+        if not isinstance(rec_intent, dict):
+            raise DispatchClaimError("corrupt_canonical_record", "canonical record missing dispatch_intent")
+        if rec_intent.get("intent_id") != intent_obj.get("intent_id"):
+            raise DispatchClaimError(
+                "corrupt_canonical_record",
+                f"canonical record intent_id {rec_intent.get('intent_id')!r} != {intent_obj.get('intent_id')!r}",
+            )
+        if intent_path:
+            rec_ipath = rec_intent.get("intent_path")
+            if not isinstance(rec_ipath, str) or not rec_ipath.strip():
+                raise DispatchClaimError("corrupt_canonical_record", "canonical record missing dispatch_intent.intent_path")
+            if os.path.normcase(os.path.realpath(rec_ipath)) != os.path.normcase(os.path.realpath(intent_path)):
+                raise DispatchClaimError(
+                    "corrupt_canonical_record",
+                    f"canonical record intent_path {rec_ipath!r} != {intent_path!r}",
+                )
+        if rec_intent.get("task_id") is not None and intent_obj.get("task_id") is not None:
+            if str(rec_intent.get("task_id")) != str(intent_obj.get("task_id")):
+                raise DispatchClaimError(
+                    "corrupt_canonical_record",
+                    f"canonical record task_id {rec_intent.get('task_id')!r} != {intent_obj.get('task_id')!r}",
+                )
+        if rec_intent.get("node_id") is not None and intent_obj.get("node_id") is not None:
+            if str(rec_intent.get("node_id")) != str(intent_obj.get("node_id")):
+                raise DispatchClaimError(
+                    "corrupt_canonical_record",
+                    f"canonical record node_id {rec_intent.get('node_id')!r} != {intent_obj.get('node_id')!r}",
+                )
+
+    bdata = None
     if role in REVIEW_ROLES or role == "produce":
-        bpath = existing.get("runner_binding_path") or os.path.join(calls_dir, f"{auth_request_id}.binding.json")
-        if not bpath or not os.path.isfile(bpath):
-            return None
+        rec_bpath = existing.get("runner_binding_path")
+        if not isinstance(rec_bpath, str) or not rec_bpath.strip():
+            raise DispatchClaimError("corrupt_canonical_binding", "canonical record missing runner_binding_path")
+        if os.path.normcase(os.path.realpath(rec_bpath)) != os.path.normcase(os.path.realpath(expected_bpath)):
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                f"canonical record runner_binding_path {rec_bpath!r} != {expected_bpath!r}",
+            )
+        if not has_binding:
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                f"missing canonical binding {expected_bpath}",
+            )
         try:
-            with open(bpath, "r", encoding="utf-8") as fh:
+            with open(expected_bpath, "r", encoding="utf-8") as fh:
                 bdata = json.load(fh)
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as exc:  # noqa: BLE001
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                f"failed to read/parse canonical binding {expected_bpath}: {exc}",
+            ) from exc
         if not isinstance(bdata, dict) or bdata.get("request_id") != auth_request_id:
-            return None
-    return existing
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                f"canonical binding request_id mismatch in {expected_bpath}",
+            )
+        if bdata.get("lane") not in (None, "gemini"):
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                f"canonical binding lane {bdata.get('lane')!r} != 'gemini'",
+            )
+        stored_binding_sha = bdata.get("binding_sha256")
+        computed_binding_sha = sha256_text(canonical_json({k: v for k, v in bdata.items() if k != "binding_sha256"}))
+        if not isinstance(stored_binding_sha, str) or not stored_binding_sha or stored_binding_sha != computed_binding_sha:
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                "canonical binding binding_sha256 digest mismatch",
+            )
+        if existing.get("runner_binding_sha256") != computed_binding_sha:
+            raise DispatchClaimError(
+                "corrupt_canonical_binding",
+                "canonical record runner_binding_sha256 != computed binding digest",
+            )
+
+        auth_block = existing.get("authority") if isinstance(existing.get("authority"), dict) else {}
+        expected_commit = existing.get("commit") or auth_block.get("head_after")
+        if bdata.get("commit") != expected_commit:
+            raise DispatchClaimError("corrupt_canonical_binding", "canonical binding commit mismatch")
+        if bdata.get("events_sha256") != existing.get("events_sha256"):
+            raise DispatchClaimError("corrupt_canonical_binding", "canonical binding events_sha256 mismatch")
+        if bdata.get("transcript_sha256") != existing.get("transcript_sha256"):
+            raise DispatchClaimError("corrupt_canonical_binding", "canonical binding transcript_sha256 mismatch")
+        if existing.get("final_message") is not None:
+            if sha256_text(str(existing.get("final_message")).rstrip()) != bdata.get("final_message_sha256"):
+                raise DispatchClaimError("corrupt_canonical_binding", "canonical binding final_message_sha256 mismatch")
+
+        expected_artifact = existing.get("produce_artifact") or existing.get("artifact")
+        expected_artifact_hash = existing.get("produce_artifact_hash") or existing.get("artifact_sha256")
+        if bdata.get("artifact") != expected_artifact or bdata.get("artifact_sha256") != expected_artifact_hash:
+            raise DispatchClaimError("corrupt_canonical_binding", "canonical binding artifact/hash mismatch")
+
+        if role == "produce":
+            prod_art = existing.get("produce_artifact")
+            prod_hash = existing.get("produce_artifact_hash")
+            art_hash = existing.get("artifact_sha256")
+            if not isinstance(prod_art, str) or not prod_art.strip():
+                raise DispatchClaimError("corrupt_canonical_record", "produce record missing produce_artifact")
+            if not isinstance(prod_hash, str) or not prod_hash or prod_hash != art_hash:
+                raise DispatchClaimError("corrupt_canonical_record", "produce record artifact hash inconsistency")
+        else:
+            if bdata.get("result_sha256") != existing.get("result_sha256"):
+                raise DispatchClaimError("corrupt_canonical_binding", "review binding result_sha256 mismatch")
+            if bdata.get("envelope_sha256") != existing.get("envelope_sha256"):
+                raise DispatchClaimError("corrupt_canonical_binding", "review binding envelope_sha256 mismatch")
+            if bdata.get("produce_request_id") != existing.get("produce_request_id"):
+                raise DispatchClaimError("corrupt_canonical_binding", "review binding produce_request_id mismatch")
+
+    return existing, bdata, sha256_text(record_raw)
+
+
+def _is_durable_success_published(record_path, auth_request_id, role, calls_dir, intent_obj=None, intent_path=None):
+    """Return existing durable success record dict if canonical record + binding are already durable."""
+    try:
+        verified = _verify_durable_success(
+            record_path,
+            auth_request_id,
+            role,
+            calls_dir,
+            intent_obj=intent_obj,
+            intent_path=intent_path,
+        )
+    except DispatchClaimError:
+        return None
+    return verified[0] if verified is not None else None
 
 
 def rejected_call_record_path(calls_dir, request_id):
@@ -1252,17 +1404,64 @@ def publish_dispatch_result(
             cur_phase = current.get("phase")
             is_success = status == "ok" and not scope_violation
 
-            if cur_phase == "recorded":
-                existing_durable = _is_durable_success_published(record_path, auth_request_id, role, calls_dir)
-                if is_success and existing_durable is not None:
+            if cur_phase in ("completed", "recorded"):
+                # Check for an already-published durable success BEFORE mutating intent or canonical files,
+                # regardless of whether the current collector reports success or failure.
+                verified = _verify_durable_success(
+                    record_path,
+                    auth_request_id,
+                    role,
+                    calls_dir,
+                    intent_obj=current,
+                    intent_path=intent_path,
+                )
+                if verified is not None:
+                    existing_durable, existing_binding, durable_record_sha = verified
+                    if cur_phase == "completed":
+                        durable_checkpoint = (
+                            dict(existing_durable["authority"]["checkpoint_files"])
+                            if isinstance(existing_durable.get("authority"), dict)
+                            and isinstance(existing_durable["authority"].get("checkpoint_files"), dict)
+                            else dict(current.get("checkpoint_files") or {})
+                        )
+                        durable_binding_sha = (
+                            existing_binding.get("binding_sha256")
+                            if isinstance(existing_binding, dict)
+                            else existing_durable.get("runner_binding_sha256")
+                        )
+                        current.update({
+                            "phase": "recorded",
+                            "publication_state": "committed",
+                            "published_at": now_iso(),
+                            "checkpoint_files": durable_checkpoint,
+                            "known_partial_files": durable_checkpoint,
+                            "record_sha256": durable_record_sha,
+                            "binding_sha256": durable_binding_sha,
+                            "error_code": None,
+                            "blocked_reason": None,
+                        })
+                        write_intent_file(intent_path, current)
+                    if not is_success:
+                        diag_record = dict(record)
+                        diag_record["publication_rejected"] = True
+                        diag_record["rejected_reason"] = "durable_success_already_published"
+                        diag_path = rejected_call_record_path(calls_dir, auth_request_id)
+                        diag_record["rejected_diagnostic_path"] = diag_path
+                        atomic_write(diag_path, json.dumps(diag_record, ensure_ascii=False, indent=2) + "\n")
+                        print(
+                            f"[WARN] preserving existing durable success for {auth_request_id}; "
+                            f"later failure diagnostics written to {diag_path}",
+                            file=sys.stderr,
+                        )
                     return "ok", existing_durable, current, None
-                if not is_success:
+                if cur_phase == "recorded" and not is_success:
                     raise DispatchClaimError(
                         "phase_conflict",
                         "intent phase is already 'recorded'; refusing to overwrite canonical record with failure",
                     )
-                # cur_phase == 'recorded' but durable files are missing/incomplete: recover by completing publication.
-            elif cur_phase not in ("claimed", "submitting", "dispatched", "completed"):
+                # cur_phase in ('completed', 'recorded') and no canonical success files exist yet:
+                # recover by completing publication (if success) or recording failure (if completed + failure).
+            elif cur_phase not in ("claimed", "submitting", "dispatched"):
                 raise DispatchClaimError(
                     "phase_conflict",
                     f"intent phase {cur_phase!r} not in publishable phases",
