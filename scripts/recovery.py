@@ -2122,6 +2122,23 @@ def _materialize_gpt_review_call(
             "reason": f"GPT review recovery for {req_id} lacks bound thread_id/binding_nonce/rollout_path/rollout_offset",
         }
 
+    # Isolate and validate the single bound turn window (unambiguous boundaries,
+    # exactly one turn_context, nonce/request binding) BEFORE terminal/model checks
+    # so missing/ambiguous/multiple turn boundaries fail closed as evidence_invalid.
+    final_message, extract_err = _extract_rollout_final_message(
+        str(rpath),
+        roffset,
+        expected_thread_id=tid,
+        expected_nonce=nonce,
+        expected_request_id=req_id,
+    )
+    if extract_err or not final_message:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout payload recovery failed for {req_id}: {extract_err or 'empty payload'}",
+        }
+
     ev = run_gpt.inspect_rollout_turn_events(
         str(rpath), roffset, expected_nonce=nonce, expected_thread_id=tid
     )
@@ -2170,20 +2187,6 @@ def _materialize_gpt_review_call(
             "status": "blocked",
             "code": "model_mismatch",
             "reason": f"GPT rollout model verification failed for {req_id}: {err_m or 'unknown model'}",
-        }
-
-    final_message, extract_err = _extract_rollout_final_message(
-        str(rpath),
-        roffset,
-        expected_thread_id=tid,
-        expected_nonce=nonce,
-        expected_request_id=req_id,
-    )
-    if extract_err or not final_message:
-        return None, {
-            "status": "blocked",
-            "code": "evidence_invalid",
-            "reason": f"GPT rollout payload recovery failed for {req_id}: {extract_err or 'empty payload'}",
         }
 
     tmp_val_path: str | None = None
