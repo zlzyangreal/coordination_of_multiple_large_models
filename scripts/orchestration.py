@@ -4,6 +4,16 @@
 The module deliberately uses only the Python standard library.  Its public helpers are
 ``load_board``, ``write_board``, ``apply_op`` and ``snapshot``; the command-line interface is
 the sole integration surface used by the host bridge.
+
+Two-phase delivery-check confirmation protocol:
+1. ``delivery-check`` records ``pending_confirm`` and writes an isolated confirm gate.
+2. ``delivery-check-confirm`` verifies cleanup proof, writes ``pending_release`` (ineligible
+   for review/start/deliver), and preserves the gate, journal, and in-progress nonce.
+3. ``delivery-check-release`` verifies host attestation that second-phase transport/resources
+   were affirmatively released, promotes ``pending_release`` to ``pass``, and cleans up
+   the gate, journal, and nonces after durable board and receipt persistence.
+4. ``delivery-check-abort`` durably writes ``aborted`` and its receipt before removing any
+   gate, journal, or nonce; failed writes/rollbacks preserve journal and nonce state.
 """
 
 from __future__ import annotations
@@ -59,9 +69,10 @@ MUTATING_OPS = {
     "deliver",
     "delivery-check",
     "delivery-check-confirm",
+    "delivery-check-release",
     "delivery-check-abort",
 }
-DELIVERY_CHECK_VERDICTS = {"pending_confirm", "pass", "fail", "aborted"}
+DELIVERY_CHECK_VERDICTS = {"pending_confirm", "pending_release", "pass", "fail", "aborted"}
 DELIVERY_CHECK_KEYS = (
     "task_completed",
     "artifacts_complete",
@@ -87,6 +98,7 @@ DELIVERY_CHECK_ALLOWED_FIELDS = {
     "checks",
     "note",
     "confirmed_at",
+    "released_at",
     "aborted_at",
     "abort_reason",
 }
@@ -1432,6 +1444,7 @@ def _validate_evidence_applicability(
     artifact_sha256: str,
     commit: str,
     node: dict[str, Any],
+    task_id: str | None = None,
 ) -> None:
     """Verify evidence is a recognized JSON record with a successful outcome, log digest, and bindings."""
 
@@ -1549,18 +1562,52 @@ def _validate_evidence_applicability(
             "evidence_not_applicable: JSON evidence lacks artifact_sha256 binding for current artifact",
         )
 
+    if ev.get("git_head_changed") is True:
+        raise BoardError(
+            4,
+            "evidence_mismatch: git_head_changed=true indicates workspace commit changed during test",
+        )
+
     has_commit_binding = False
-    for commit_key in ("commit", "head_commit", "git_commit", "git_head", "git_head_after"):
+    for commit_key in ("commit", "head_commit", "git_commit", "git_head"):
         val = ev.get(commit_key)
         if isinstance(val, str) and val.strip():
             if val.strip() != commit:
                 raise BoardError(4, f"evidence_mismatch: {commit_key} does not match commit")
             has_commit_binding = True
+    after_val = ev.get("git_head_after")
+    if isinstance(after_val, str) and after_val.strip() and after_val.strip() != commit:
+        raise BoardError(4, "evidence_mismatch: git_head_after does not match commit")
+
+    if is_test_evidence and (
+        "git_head_after" in ev
+        or "git_head_changed" in ev
+        or "git_head" in ev
+        or ev.get("evidence_type") == "test"
+    ):
+        start_head = ev.get("git_head")
+        if not isinstance(start_head, str) or not start_head.strip():
+            raise BoardError(
+                4,
+                "evidence_not_applicable: test evidence lacks execution-start git_head binding",
+            )
+        if start_head.strip() != commit:
+            raise BoardError(4, "evidence_mismatch: git_head does not match commit")
+
     if not has_commit_binding:
         raise BoardError(
             4,
             "evidence_not_applicable: JSON evidence lacks commit/git_head binding",
         )
+
+    if task_id is not None:
+        ev_task = ev.get("task_id") or ev.get("board_task")
+        if isinstance(ev_task, str) and ev_task.strip() and ev_task.strip() != task_id:
+            raise BoardError(4, f"evidence_mismatch: task_id does not match {task_id}")
+
+    ev_attempt = ev.get("attempt") if ev.get("attempt") is not None else ev.get("board_attempt")
+    if ev_attempt is not None and ev_attempt != node.get("attempt"):
+        raise BoardError(4, "evidence_mismatch: attempt does not match node attempt")
 
     has_wp_binding = False
     for wp_key in ("work_package", "node_id"):
@@ -1847,8 +1894,19 @@ def _validate_delivery_check_record(
     if verdict == "pending_confirm":
         if not all_true:
             raise BoardError(4, f"{label} pending_confirm requires all checks true")
-        if any(dc.get(k) is not None for k in ("confirmed_at", "aborted_at", "abort_reason")):
-            raise BoardError(4, f"{label} pending_confirm must not have confirmed_at/aborted_at/abort_reason")
+        if any(dc.get(k) is not None for k in ("confirmed_at", "released_at", "aborted_at", "abort_reason")):
+            raise BoardError(
+                4, f"{label} pending_confirm must not have confirmed_at/released_at/aborted_at/abort_reason"
+            )
+    elif verdict == "pending_release":
+        if not all_true:
+            raise BoardError(4, f"{label} pending_release requires all checks true")
+        if not isinstance(dc.get("confirmed_at"), str) or not dc["confirmed_at"].strip():
+            raise BoardError(4, f"{label} pending_release requires confirmed_at")
+        if any(dc.get(k) is not None for k in ("released_at", "aborted_at", "abort_reason")):
+            raise BoardError(
+                4, f"{label} pending_release must not have released_at/aborted_at/abort_reason"
+            )
     elif verdict == "pass":
         if not all_true:
             raise BoardError(4, f"{label} pass requires all checks true")
@@ -1857,11 +1915,13 @@ def _validate_delivery_check_record(
     elif verdict == "fail":
         if all_true:
             raise BoardError(4, f"{label} fail requires at least one check false")
-        if any(dc.get(k) is not None for k in ("confirmed_at", "aborted_at", "abort_reason")):
-            raise BoardError(4, f"{label} fail must not have confirmed_at/aborted_at/abort_reason")
+        if any(dc.get(k) is not None for k in ("confirmed_at", "released_at", "aborted_at", "abort_reason")):
+            raise BoardError(
+                4, f"{label} fail must not have confirmed_at/released_at/aborted_at/abort_reason"
+            )
     elif verdict == "aborted":
-        if dc.get("confirmed_at") is not None:
-            raise BoardError(4, f"{label} aborted must not have confirmed_at")
+        if any(dc.get(k) is not None for k in ("confirmed_at", "released_at")):
+            raise BoardError(4, f"{label} aborted must not have confirmed_at/released_at")
         if not isinstance(dc.get("aborted_at"), str) or not dc["aborted_at"].strip():
             raise BoardError(4, f"{label} aborted requires aborted_at")
         abort_reason = dc.get("abort_reason")
@@ -2068,6 +2128,8 @@ def _delivery_check_status(
     verdict = dc.get("verdict")
     if verdict == "pending_confirm":
         return False, "delivery_check_pending_confirm"
+    if verdict == "pending_release":
+        return False, "delivery_check_pending_release"
     if verdict == "aborted":
         return False, "delivery_check_aborted"
     if verdict == "fail":
@@ -3115,7 +3177,7 @@ def _is_recoverable_confirm_stale_chain(
     if node.get("kind") not in {"work", "integrate"} or node.get("status") != "review":
         return False
     dc = node.get("delivery_check")
-    if not isinstance(dc, dict) or dc.get("verdict") != "pass" or not dc.get("confirmed_at"):
+    if not isinstance(dc, dict) or dc.get("verdict") != "pending_release" or not dc.get("confirmed_at"):
         return False
     receipts = _read_receipts(receipt_path)
     if not receipts:
@@ -3602,6 +3664,7 @@ def _apply_op(
                 artifact_sha256=artifact_sha256,
                 commit=commit_arg.strip(),
                 node=node,
+                task_id=task,
             )
 
             # Server decides whether two-phase confirmation is required.
@@ -3747,7 +3810,7 @@ def _apply_op(
             if node.get("kind") not in {"work", "integrate"} or node.get("status") != "review":
                 raise BoardError(4, "delivery-check-confirm requires work/integrate node in review")
             dc = node.get("delivery_check")
-            if not isinstance(dc, dict) or dc.get("verdict") not in {"pending_confirm", "pass"}:
+            if not isinstance(dc, dict) or dc.get("verdict") not in {"pending_confirm", "pending_release"}:
                 raise BoardError(
                     4, "delivery_check_not_pending: node does not have a pending_confirm delivery_check"
                 )
@@ -3796,11 +3859,14 @@ def _apply_op(
                 raise BoardError(4, "cleanup_proof_invalid: pending_revision mismatch")
 
             # Normal pending_confirm requires board["revision"] == pending_rev;
-            # crash-recovery allows board["revision"] == pending_rev + 1 when verdict == "pass" and gate still exists.
+            # crash-recovery allows board["revision"] == pending_rev + 1 when verdict == "pending_release"
+            # and the receipt chain has not yet recorded the pending_release revision.
             is_crash_recovery = (
-                dc.get("verdict") == "pass"
+                dc.get("verdict") == "pending_release"
                 and isinstance(pending_rev, int)
                 and board["revision"] == pending_rev + 1
+                and receipt_path is not None
+                and _chain_status(receipt_path, _board_bytes(root, board)) != "ok"
             )
             if not is_crash_recovery:
                 if dc.get("verdict") != "pending_confirm" or board["revision"] != pending_rev:
@@ -3813,7 +3879,7 @@ def _apply_op(
             if not hmac.compare_digest(token_digest.lower(), str(gate.get("confirm_token_sha256", "")).lower()):
                 raise BoardError(4, "confirm_token_mismatch: confirm_token does not match gate")
 
-            # Recheck live artifact, production receipt, and evidence bindings before publishing pass.
+            # Recheck live artifact, production receipt, and evidence bindings before recording pending_release.
             artifact_abs = _input_path(root, str(dc.get("artifact") or ""))
             if not os.path.isfile(artifact_abs):
                 raise BoardError(4, "delivery_check_artifact_missing: artifact no longer exists on disk")
@@ -3839,6 +3905,7 @@ def _apply_op(
                 artifact_sha256=live_art_sha,
                 commit=str(dc.get("commit") or ""),
                 node=node,
+                task_id=task,
             )
 
             cleanup_nonce = (
@@ -3878,7 +3945,7 @@ def _apply_op(
                             "delivery_confirm_journal_mismatch: receipt tip does not match journal prior_receipt_tip",
                         )
                 _assert_proof_not_expired(proof)
-                confirm_nonce_path, _recovered = _consume_nonce(
+                _consume_nonce(
                     root,
                     cleanup_nonce,
                     op="delivery-check-confirm",
@@ -3893,9 +3960,7 @@ def _apply_op(
                 )
                 if receipt_path is not None and _chain_status(receipt_path, data) != "ok":
                     _append_receipt(receipt_path, at, op, board["revision"], data)
-                _finalize_nonce(confirm_nonce_path)
-                _remove_gate_confirm(journal_path)
-                _remove_gate_confirm(gate_path)
+                # Preserve gate, journal, and in-progress nonce until delivery-check-release.
                 return board
 
             prev_board_bytes = _board_bytes(root, board)
@@ -3905,13 +3970,13 @@ def _apply_op(
                 prior_receipts[-1].get("board_digest") if prior_receipts else None
             )
 
-            dc["verdict"] = "pass"
+            dc["verdict"] = "pending_release"
             dc["confirmed_at"] = at
             node["updated_at"] = at
             _finish_mutation(
                 board,
                 op,
-                f"node={node['id']} request_id={request_id} verdict=pass",
+                f"node={node['id']} request_id={request_id} verdict=pending_release",
                 at,
                 project=root,
             )
@@ -3981,9 +4046,214 @@ def _apply_op(
                         pass
                     _rollback_nonce(confirm_nonce_path)
                 raise
-            _finalize_nonce(confirm_nonce_path)
+            # Preserve gate, journal, and in-progress nonce until delivery-check-release.
+            return board
+
+        elif op == "delivery-check-release":
+            node = _get_node(board, options.get("node", ""))
+            if node.get("kind") not in {"work", "integrate"} or node.get("status") != "review":
+                raise BoardError(4, "delivery-check-release requires work/integrate node in review")
+            dc = node.get("delivery_check")
+            if not isinstance(dc, dict) or dc.get("verdict") != "pending_release":
+                raise BoardError(
+                    4,
+                    "delivery_check_not_pending_release: node does not have a pending_release delivery_check",
+                )
+            supervisor_session = options.get("supervisor_session")
+            if not isinstance(supervisor_session, str) or not supervisor_session.strip():
+                raise BoardError(2, "--supervisor-session must not be empty")
+            supervisor_session = supervisor_session.strip()
+            bound_session, secret, launch_meta = _resolve_supervisor_authority(root, board, at)
+            if supervisor_session != bound_session:
+                raise BoardError(4, "supervisor_session_mismatch: session is not the bound supervisor")
+            proof, _, intake_at = _read_proof_from_channel(
+                bool(options.get("supervisor_proof_stdin")),
+                options.get("supervisor_proof_pipe"),
+                launch_meta,
+            )
+            _verify_proof_signature(proof, secret)
+            request_id = _verify_supervisor_proof_envelope(
+                proof,
+                expected_op="delivery-check-release",
+                bound_session=bound_session,
+                root=root,
+                task_id=task,
+                node=node,
+                at=intake_at,
+                expected_revision=board["revision"],
+                expected_request_id=str(dc.get("request_id") or ""),
+                cli_request_id=options.get("request_id"),
+            )
+            if proof.get("release_status") != "released":
+                raise BoardError(4, "release_not_confirmed: release_status must be 'released'")
+            if proof.get("transport_released") is False or proof.get("resources_released") is False:
+                raise BoardError(
+                    4,
+                    "release_not_confirmed: transport_released and resources_released must not be false",
+                )
+
+            gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
+            if not os.path.isfile(gate_path):
+                raise BoardError(4, "delivery_confirm_gate_missing: isolated confirm gate not found")
+            gate = _read_json(gate_path, "delivery confirm gate")
+            if (
+                gate.get("task_id") != task
+                or gate.get("node_id") != node["id"]
+                or gate.get("attempt") != node["attempt"]
+                or gate.get("request_id") != request_id
+                or gate.get("supervisor_session") != bound_session
+            ):
+                raise BoardError(4, "delivery_confirm_gate_mismatch: gate binding mismatch")
+
+            if proof.get("confirm_token") is not None:
+                confirm_token = proof.get("confirm_token")
+                if not isinstance(confirm_token, str) or not confirm_token:
+                    raise BoardError(4, "confirm_token_mismatch: invalid confirm_token")
+                token_digest = hashlib.sha256(confirm_token.encode("utf-8")).hexdigest()
+                if not hmac.compare_digest(
+                    token_digest.lower(), str(gate.get("confirm_token_sha256", "")).lower()
+                ):
+                    raise BoardError(4, "confirm_token_mismatch: confirm_token does not match gate")
+
+            journal_path = _gate_confirm_journal_path(root, task, node["id"], node["attempt"])
+            if not os.path.isfile(journal_path):
+                raise BoardError(4, "delivery_confirm_journal_missing: confirmation journal not found")
+            journal = _read_json(journal_path, "delivery confirm journal")
+            if not isinstance(journal, dict):
+                raise BoardError(4, "delivery_confirm_journal_invalid: journal must be an object")
+            _verify_proof_signature(journal, secret)
+            if (
+                journal.get("op") != "delivery-check-confirm"
+                or journal.get("state") != "in_progress"
+                or journal.get("task_id") != task
+                or journal.get("node_id") != node["id"]
+                or journal.get("attempt") != node["attempt"]
+                or journal.get("request_id") != request_id
+                or journal.get("supervisor_session") != bound_session
+                or journal.get("target_revision") != board["revision"]
+                or journal.get("confirm_token_sha256") != gate.get("confirm_token_sha256")
+            ):
+                raise BoardError(4, "delivery_confirm_journal_mismatch: journal binding mismatch")
+            current_board_bytes = _board_bytes(root, board)
+            if hashlib.sha256(current_board_bytes).hexdigest() != journal.get("intended_board_digest"):
+                raise BoardError(
+                    4,
+                    "delivery_confirm_journal_mismatch: current board bytes do not match intended digest",
+                )
+
+            # Recheck live artifact, production receipt, and evidence bindings before promoting to pass.
+            artifact_abs = _input_path(root, str(dc.get("artifact") or ""))
+            if not os.path.isfile(artifact_abs):
+                raise BoardError(4, "delivery_check_artifact_missing: artifact no longer exists on disk")
+            live_art_sha = _sha256_file(artifact_abs)
+            if live_art_sha.lower() != str(dc.get("artifact_sha256") or "").lower():
+                raise BoardError(4, "delivery_check_artifact_stale: artifact changed before release")
+            _verify_production_provenance(
+                root,
+                node,
+                task_id=task,
+                artifact_abs=artifact_abs,
+                artifact_sha256=live_art_sha,
+                commit=str(dc.get("commit") or ""),
+            )
+            ev_abs = _resolve_evidence_file(root, str(dc.get("evidence_id") or ""))
+            live_ev_sha = _sha256_file(ev_abs)
+            if live_ev_sha.lower() != str(dc.get("evidence_sha256") or "").lower():
+                raise BoardError(4, "delivery_check_evidence_stale: evidence changed before release")
+            _validate_evidence_applicability(
+                root,
+                ev_abs,
+                artifact_abs=artifact_abs,
+                artifact_sha256=live_art_sha,
+                commit=str(dc.get("commit") or ""),
+                node=node,
+                task_id=task,
+            )
+
+            _assert_proof_not_expired(proof)
+            prev_board_bytes = current_board_bytes
+            release_nonce_path, _ = _consume_nonce(
+                root,
+                proof.get("nonce"),
+                op="delivery-check-release",
+                task_id=task,
+                node_id=node["id"],
+                request_id=request_id,
+                at=at,
+                attempt=node["attempt"],
+                pending_revision=board["revision"],
+                state="in_progress",
+            )
+
+            dc["verdict"] = "pass"
+            dc["released_at"] = at
+            node["updated_at"] = at
+            nodes_map = _node_map(board)
+            for rev_node in board.get("nodes", []):
+                if (
+                    rev_node.get("kind") == "review"
+                    and rev_node.get("reviews") == node["id"]
+                    and rev_node.get("status") == "pending"
+                ):
+                    deps = rev_node.get("depends_on", [])
+                    if node["id"] in deps and all(
+                        dep == node["id"]
+                        or (dep in nodes_map and nodes_map[dep].get("status") == "done")
+                        for dep in deps
+                    ):
+                        rev_node["status"] = "ready"
+                        rev_node["updated_at"] = at
+            _finish_mutation(
+                board,
+                op,
+                f"node={node['id']} request_id={request_id} verdict=pass",
+                at,
+                project=root,
+            )
+
+            wrote_board = False
+            rollback_ok = True
+            try:
+                data = write_board(root, board)
+                wrote_board = True
+                if receipt_path is not None:
+                    _append_receipt(receipt_path, at, op, board["revision"], data)
+            except Exception:
+                if wrote_board:
+                    rollback_ok = False
+                    try:
+                        tmp = board_path + ".rollback.tmp"
+                        with open(tmp, "wb") as handle:
+                            handle.write(prev_board_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp, board_path)
+                        rollback_ok = True
+                    except OSError:
+                        pass
+                if rollback_ok:
+                    _rollback_nonce(release_nonce_path)
+                raise
+
+            _finalize_nonce(release_nonce_path)
+            cleanup_nonce = journal.get("cleanup_nonce")
+            if cleanup_nonce:
+                try:
+                    c_nonce_path = _nonce_file_path(root, cleanup_nonce)
+                    if os.path.isfile(c_nonce_path):
+                        _finalize_nonce(c_nonce_path)
+                except BoardError:
+                    pass
             _remove_gate_confirm(journal_path)
             _remove_gate_confirm(gate_path)
+            _append_gate_event(
+                root,
+                "delivery_check_released",
+                task_id=task,
+                node_id=node["id"],
+                attempt=node["attempt"],
+                request_id=request_id,
+            )
             return board
 
         elif op == "delivery-check-abort":
@@ -3998,7 +4268,7 @@ def _apply_op(
             is_stale_recovery = False
             stale_reason: str | None = None
             explicit_revoke_requested = False
-            if dc.get("verdict") == "pending_confirm":
+            if dc.get("verdict") in {"pending_confirm", "pending_release"}:
                 pass
             elif dc.get("verdict") == "pass":
                 dc_ok, stale_reason = _delivery_check_status(root, board, node)
@@ -4009,12 +4279,12 @@ def _apply_op(
                     if not explicit_revoke_requested:
                         raise BoardError(
                             4,
-                            "delivery_check_not_pending: only pending_confirm, stale, or explicitly revoked delivery_check can be aborted",
+                            "delivery_check_not_pending: only pending_confirm, pending_release, stale, or explicitly revoked delivery_check can be aborted",
                         )
                 is_stale_recovery = True
             else:
                 raise BoardError(
-                    4, "delivery_check_not_pending: only pending_confirm or stale delivery_check can be aborted"
+                    4, "delivery_check_not_pending: only pending_confirm, pending_release, or stale delivery_check can be aborted"
                 )
             supervisor_session = options.get("supervisor_session")
             if not isinstance(supervisor_session, str) or not supervisor_session.strip():
@@ -4049,7 +4319,8 @@ def _apply_op(
                 cli_request_id=request_id_cli,
             )
             _assert_proof_not_expired(proof)
-            _consume_nonce(
+            prev_board_bytes = _board_bytes(root, board)
+            abort_nonce_path, _ = _consume_nonce(
                 root,
                 proof.get("nonce"),
                 op="delivery-check-abort",
@@ -4058,26 +4329,15 @@ def _apply_op(
                 request_id=request_id,
                 at=at,
                 attempt=node["attempt"],
+                pending_revision=board["revision"],
+                state="in_progress",
             )
 
             gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
             journal_path = _gate_confirm_journal_path(root, task, node["id"], node["attempt"])
-            if not is_stale_recovery:
-                _remove_gate_confirm(gate_path)
-            elif os.path.exists(gate_path):
-                _remove_gate_confirm(gate_path)
-            if os.path.exists(journal_path):
-                try:
-                    journal_data = _read_json(journal_path, "delivery confirm journal")
-                    if isinstance(journal_data, dict) and journal_data.get("cleanup_nonce"):
-                        j_nonce_path = _nonce_file_path(root, journal_data.get("cleanup_nonce"))
-                        if os.path.isfile(j_nonce_path):
-                            _finalize_nonce(j_nonce_path)
-                except BoardError:
-                    pass
-                _remove_gate_confirm(journal_path)
 
             dc.pop("confirmed_at", None)
+            dc.pop("released_at", None)
             dc["verdict"] = "aborted"
             dc["aborted_at"] = at
             dc["abort_reason"] = reason.strip()
@@ -4097,6 +4357,56 @@ def _apply_op(
                 if options.get("rework"):
                     node["status"] = "rework"
                     node["result"] = None
+
+            _finish_mutation(
+                board,
+                op,
+                f"node={node['id']} request_id={dc['request_id']} verdict=aborted",
+                at,
+                project=root,
+            )
+
+            wrote_board = False
+            rollback_ok = True
+            try:
+                data = write_board(root, board)
+                wrote_board = True
+                if receipt_path is not None:
+                    _append_receipt(receipt_path, at, op, board["revision"], data)
+            except Exception:
+                if wrote_board:
+                    rollback_ok = False
+                    try:
+                        tmp = board_path + ".rollback.tmp"
+                        with open(tmp, "wb") as handle:
+                            handle.write(prev_board_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(tmp, board_path)
+                        rollback_ok = True
+                    except OSError:
+                        pass
+                if rollback_ok:
+                    _rollback_nonce(abort_nonce_path)
+                # Gate, journal, and prior cleanup nonce were not deleted/finalized yet,
+                # so they remain preserved on write/receipt failure or failed rollback.
+                raise
+
+            _finalize_nonce(abort_nonce_path)
+            if os.path.exists(journal_path):
+                try:
+                    journal_data = _read_json(journal_path, "delivery confirm journal")
+                    if isinstance(journal_data, dict) and journal_data.get("cleanup_nonce"):
+                        j_nonce_path = _nonce_file_path(root, journal_data.get("cleanup_nonce"))
+                        if os.path.isfile(j_nonce_path):
+                            _finalize_nonce(j_nonce_path)
+                except BoardError:
+                    pass
+                _remove_gate_confirm(journal_path)
+            if os.path.exists(gate_path):
+                _remove_gate_confirm(gate_path)
+
+            if is_stale_recovery:
                 _append_gate_event(
                     root,
                     "delivery_check_invalidated",
@@ -4117,13 +4427,7 @@ def _apply_op(
                 request_id=dc["request_id"],
                 reason=dc["abort_reason"],
             )
-            _finish_mutation(
-                board,
-                op,
-                f"node={node['id']} request_id={dc['request_id']} verdict=aborted",
-                at,
-                project=root,
-            )
+            return board
 
         elif op == "review":
             node = _get_node(board, options.get("node", ""))
@@ -4299,7 +4603,10 @@ def _parser() -> argparse.ArgumentParser:
     dc_proof.add_argument("--supervisor-proof-stdin", action="store_true")
     dc_proof.add_argument("--supervisor-proof-pipe", default=None)
 
-    dcc = subparsers.add_parser("delivery-check-confirm")
+    dcc = subparsers.add_parser(
+        "delivery-check-confirm",
+        help="Verify cleanup proof, record ineligible pending_release, and preserve gate/journal.",
+    )
     _add_common(dcc, mutating=True, receipts_required=True)
     dcc.add_argument("--node", required=True)
     dcc.add_argument("--supervisor-session", required=True)
@@ -4308,7 +4615,22 @@ def _parser() -> argparse.ArgumentParser:
     dcc_proof.add_argument("--supervisor-proof-stdin", action="store_true")
     dcc_proof.add_argument("--supervisor-proof-pipe", default=None)
 
-    dca = subparsers.add_parser("delivery-check-abort")
+    dcr = subparsers.add_parser(
+        "delivery-check-release",
+        help="Verify host release attestation and promote pending_release to pass.",
+    )
+    _add_common(dcr, mutating=True, receipts_required=True)
+    dcr.add_argument("--node", required=True)
+    dcr.add_argument("--supervisor-session", required=True)
+    dcr.add_argument("--request-id", default=None)
+    dcr_proof = dcr.add_mutually_exclusive_group(required=True)
+    dcr_proof.add_argument("--supervisor-proof-stdin", action="store_true")
+    dcr_proof.add_argument("--supervisor-proof-pipe", default=None)
+
+    dca = subparsers.add_parser(
+        "delivery-check-abort",
+        help="Abort pending_confirm/pending_release or revoke pass durably before gate cleanup.",
+    )
     _add_common(dca, mutating=True, receipts_required=True)
     dca.add_argument("--node", required=True)
     dca.add_argument("--supervisor-session", required=True)
