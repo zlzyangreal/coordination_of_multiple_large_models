@@ -1780,8 +1780,8 @@ def _slice_isolated_rollout_turn(
 
         if turn_context_count == 1:
             turn_lines.append((obj, raw_text))
-            if kind in _TERMINAL_TOP_TYPES or (
-                kind == "event_msg" and ev_type in _TERMINAL_EVENT_MSG_TYPES
+            if kind in run_gpt._TERMINAL_TOP_TYPES or (
+                kind == "event_msg" and ev_type in run_gpt._TERMINAL_EVENT_MSG_TYPES
             ):
                 saw_terminal = True
 
