@@ -206,6 +206,7 @@ async function setupDeliveryCheckProject() {
   await mkdir(path.join(tmp, 'work'), { recursive: true })
   await mkdir(path.join(tmp, '_work', 'evidence'), { recursive: true })
   await mkdir(path.join(tmp, '_work', 'calls'), { recursive: true })
+  await mkdir(path.join(tmp, '_work', 'dispatch', 't1'), { recursive: true })
   await mkdir(path.join(tmp, '_work', 'gates'), { recursive: true })
 
   const artifactRel = 'work/out.txt'
@@ -227,6 +228,7 @@ async function setupDeliveryCheckProject() {
       ok: true,
       work_package: 'w1',
       commit: commitSha,
+      git_head: commitSha,
       artifact: artifactRel,
       artifact_sha256: artifactSha256,
       log_path: logRel,
@@ -237,6 +239,24 @@ async function setupDeliveryCheckProject() {
     'utf8',
   )
   const evidenceSha256 = sha256Hex(await readFile(evidencePath, 'utf8'))
+
+  const intentId = 'intent-r-prod-1'
+  const intentPath = path.join(tmp, '_work', 'dispatch', 't1', 'w1.intent.json')
+  await writeFile(
+    intentPath,
+    JSON.stringify({
+      intent_id: intentId,
+      owner: 'gemini',
+      task_id: 't1',
+      node_id: 'w1',
+      attempt: 1,
+      verified_attempt: 1,
+      board_verified: true,
+      request_id: 'R-PROD-1',
+      phase: 'recorded',
+    }),
+    'utf8',
+  )
 
   const bindingPath = path.join(tmp, '_work', 'calls', 'R-PROD-1.binding.json')
   const bindingBody = {
@@ -249,6 +269,7 @@ async function setupDeliveryCheckProject() {
     work_package: 'w1',
     attempt: 1,
     verified_attempt: 1,
+    board_verified: true,
     artifact: artifactRel,
     artifact_sha256: artifactSha256,
     commit: commitSha,
@@ -276,11 +297,22 @@ async function setupDeliveryCheckProject() {
       task_id: 't1',
       work_package: 'w1',
       attempt: 1,
+      verified_attempt: 1,
+      board_verified: true,
       artifact: artifactRel,
       artifact_sha256: artifactSha256,
       commit: commitSha,
       runner_binding_path: bindingPath,
       runner_binding_sha256: bindingSha256,
+      dispatch_intent: {
+        intent_id: intentId,
+        task_id: 't1',
+        node_id: 'w1',
+        attempt: 1,
+        verified_attempt: 1,
+        board_verified: true,
+        intent_path: intentPath,
+      },
     }),
     'utf8',
   )
