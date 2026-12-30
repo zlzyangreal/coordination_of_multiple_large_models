@@ -1530,7 +1530,7 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
         f"c_abort={c_abort} c_confirm_aborted={c_confirm_aborted} err={err_abort}",
     )
 
-    # Re-check after aborted with new request_id & nonce -> pending_confirm -> confirm -> pass
+    # Re-check after aborted with new request_id & nonce -> pending_confirm -> confirm (pending_release) -> release -> pass
     confirm_tok_2 = "tok-2-secret-value"
     confirm_sha_2 = hashlib.sha256(confirm_tok_2.encode("utf-8")).hexdigest()
     rev_dc2 = int(rev())
@@ -1592,7 +1592,7 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
         ),
         with_host_auth=True,
     )
-    # Valid confirm_tok_2 publishes pass
+    # Valid confirm_tok_2 publishes pending_release (ineligible until delivery-check-release)
     c_conf2, st_conf2, err_conf2 = call_orch(
         [
             "delivery-check-confirm", "--node", "w1", "--supervisor-session", sup_session,
@@ -1620,17 +1620,53 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
         ),
         with_host_auth=True,
     )
-    w1_dc2 = next((n for n in (st_conf2.get("task") or {}).get("nodes", []) if n["id"] == "w1"), {}).get("delivery_check") or {}
+    w1_dc2_conf = next((n for n in (st_conf2.get("task") or {}).get("nodes", []) if n["id"] == "w1"), {}).get("delivery_check") or {}
+    c_start_blocked_rel, _, err_sbr = call_orch(["start", "--node", "r1", "--expected-revision", rev()], with_host_auth=True)
+    pending_rel_rev = int(rev())
+    c_rel2, st_rel2, err_rel2 = call_orch(
+        [
+            "delivery-check-release", "--node", "w1", "--supervisor-session", sup_session,
+            "--request-id", "R-DC-2", "--supervisor-proof-stdin", "--expected-revision", str(pending_rel_rev),
+        ],
+        stdin_obj=_sign_proof(
+            {
+                "issuer": "dsh_host",
+                "op": "delivery-check-release",
+                "project_root": os.path.abspath(str(proj)),
+                "supervisor_session": sup_session,
+                "host_pid": os.getpid(),
+                "task_id": "t-r1",
+                "node_id": "w1",
+                "attempt": 1,
+                "request_id": "R-DC-2",
+                "expected_revision": pending_rel_rev,
+                "release_status": "released",
+                "transport_released": True,
+                "resources_released": True,
+                "confirm_token": confirm_tok_2,
+                "nonce": "nonce-rel-2",
+                "issued_at": orchestration._now(),
+                "expires_at": exp_str,
+            },
+            secret,
+        ),
+        with_host_auth=True,
+    )
+    w1_dc2 = next((n for n in (st_rel2.get("task") or {}).get("nodes", []) if n["id"] == "w1"), {}).get("delivery_check") or {}
     c_start_r1, _, err_sr1 = call_orch(["start", "--node", "r1", "--expected-revision", rev()], with_host_auth=True)
     check(
-        "R1/WP1e: re-check after aborted records supersedes_request_id, rejects stale token, and unlocks start after confirm",
+        "R1/WP1e: re-check after aborted records supersedes_request_id, rejects stale token, and unlocks start after confirm+release",
         c_dc2 == 0
         and c_old_tok == 4
         and c_conf2 == 0
+        and w1_dc2_conf.get("verdict") == "pending_release"
+        and c_start_blocked_rel == 4
+        and "delivery_check_pending_release" in err_sbr
+        and c_rel2 == 0
         and w1_dc2.get("verdict") == "pass"
         and w1_dc2.get("supersedes_request_id") == "R-DC-1"
         and c_start_r1 == 0,
-        f"codes={(c_dc2, c_old_tok, c_conf2, c_start_r1)} dc={w1_dc2} err={err_dc2}/{err_conf2}/{err_sr1}",
+        f"codes={(c_dc2, c_old_tok, c_conf2, c_start_blocked_rel, c_rel2, c_start_r1)} dc_conf={w1_dc2_conf} dc={w1_dc2} err={err_dc2}/{err_conf2}/{err_sbr}/{err_rel2}/{err_sr1}",
     )
 
     # 3. Review verdict derivation (V342-D03): unclosed medium -> fail; closed medium -> pass
