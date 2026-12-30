@@ -8,12 +8,15 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +112,81 @@ def _runner_pid_path(project: str | os.PathLike[str], task_id: str, node_id: str
     return dispatch_root(project) / str(task_id) / f"{node_id}.runner.json"
 
 
+def _review_dispatch_map_path(project: str | os.PathLike[str], task_id: str, review_node_id: str) -> Path:
+    return dispatch_root(project) / str(task_id) / f"{review_node_id}.review_dispatch.json"
+
+
+def _load_review_dispatch_map(
+    project: str | os.PathLike[str], task_id: str, review_node_id: str
+) -> dict[str, Any] | None:
+    mpath = _review_dispatch_map_path(project, task_id, review_node_id)
+    if not mpath.is_file():
+        return None
+    try:
+        return _read_json(mpath)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _persist_review_dispatch_inputs(
+    project: str | os.PathLike[str],
+    task_id: str,
+    review_node_id: str,
+    payload: dict[str, Any],
+) -> Path:
+    """Persist immutable recovery inputs and review->producer mapping before GPT dispatch."""
+    mpath = _review_dispatch_map_path(project, task_id, review_node_id)
+    if mpath.is_file():
+        try:
+            existing = _read_json(mpath)
+            if (
+                existing.get("request_id") == payload.get("request_id")
+                and existing.get("attempt") == payload.get("attempt")
+                and existing.get("producer_node_id") == payload.get("producer_node_id")
+            ):
+                return mpath
+        except Exception:  # noqa: BLE001
+            pass
+    _atomic_write_json(mpath, payload)
+    return mpath
+
+
+def _read_launched_runner_record(
+    project: str | os.PathLike[str],
+    task_id: str,
+    node: dict[str, Any],
+    *,
+    is_pid_alive_fn: Callable[[Any], bool] | None = None,
+) -> dict[str, Any] | None:
+    """Inspect launched runner metadata for node/attempt, including alive status and log tail."""
+    rpath = _runner_pid_path(project, task_id, str(node.get("id") or ""))
+    if not rpath.is_file():
+        return None
+    try:
+        info = _read_json(rpath)
+    except Exception:  # noqa: BLE001
+        return None
+    if info.get("attempt") is not None and node.get("attempt") is not None:
+        try:
+            if int(info["attempt"]) != int(node["attempt"]):
+                return None
+        except (TypeError, ValueError):
+            return None
+    pid = info.get("pid")
+    alive = False
+    if isinstance(pid, int) and pid > 0:
+        alive_fn = is_pid_alive_fn or run_gpt.is_pid_alive
+        alive = bool(alive_fn(pid))
+    tail = ""
+    log_path = info.get("log_path")
+    if not alive and isinstance(log_path, str) and os.path.isfile(log_path):
+        try:
+            tail = Path(log_path).read_text(encoding="utf-8", errors="replace").strip()[-240:]
+        except OSError:
+            pass
+    return {**info, "alive": alive, "log_tail": tail}
+
+
 def _is_launched_runner_alive(
     project: str | os.PathLike[str],
     task_id: str,
@@ -117,24 +195,8 @@ def _is_launched_runner_alive(
     is_pid_alive_fn: Callable[[Any], bool] | None = None,
 ) -> bool:
     """Return True if a background runner launched by recovery for this node/attempt is still alive."""
-    rpath = _runner_pid_path(project, task_id, str(node.get("id") or ""))
-    if not rpath.is_file():
-        return False
-    try:
-        info = _read_json(rpath)
-    except Exception:  # noqa: BLE001
-        return False
-    pid = info.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if info.get("attempt") is not None and node.get("attempt") is not None:
-        try:
-            if int(info["attempt"]) != int(node["attempt"]):
-                return False
-        except (TypeError, ValueError):
-            return False
-    alive_fn = is_pid_alive_fn or run_gpt.is_pid_alive
-    return bool(alive_fn(pid))
+    rec = _read_launched_runner_record(project, task_id, node, is_pid_alive_fn=is_pid_alive_fn)
+    return bool(rec and rec.get("alive"))
 
 
 def _try_reclaim_stale_lock(
@@ -1018,13 +1080,40 @@ def _bind_intent_to_board(
         problems.append(f"owner_mismatch:{intent.get('owner')}!={expected_owner}")
     if str(intent.get("task_id") or "") != str(task_id):
         problems.append(f"task_mismatch:{intent.get('task_id')}!={task_id}")
-    if str(intent.get("node_id") or "") != nid:
-        problems.append(f"node_mismatch:{intent.get('node_id')}!={nid}")
-    try:
-        if int(intent.get("attempt")) != int(node.get("attempt")):
-            problems.append(f"attempt_mismatch:{intent.get('attempt')}!={node.get('attempt')}")
-    except (TypeError, ValueError):
-        problems.append(f"attempt_invalid:{intent.get('attempt')!r}")
+    intent_nid = str(intent.get("node_id") or "")
+    if kind == "review":
+        rmap = _load_review_dispatch_map(project, task_id, nid)
+        producer_nid = str((rmap or {}).get("producer_node_id") or node.get("reviews") or "").strip()
+        allowed_nids = {nid}
+        if producer_nid:
+            allowed_nids.add(producer_nid)
+        if intent_nid not in allowed_nids:
+            problems.append(f"node_mismatch:{intent_nid}!={nid}")
+        expected_attempt = node.get("attempt")
+        if producer_nid and intent_nid == producer_nid and producer_nid != nid:
+            try:
+                b = orchestration.load_board(os.path.abspath(project), task_id)
+                pnode = next((n for n in b.get("nodes", []) if n.get("id") == producer_nid), None)
+                if pnode and pnode.get("attempt") is not None:
+                    expected_attempt = pnode.get("attempt")
+                elif rmap and rmap.get("attempt") is not None:
+                    expected_attempt = rmap.get("attempt")
+            except Exception:  # noqa: BLE001
+                if rmap and rmap.get("attempt") is not None:
+                    expected_attempt = rmap.get("attempt")
+        try:
+            if int(intent.get("attempt")) != int(expected_attempt):
+                problems.append(f"attempt_mismatch:{intent.get('attempt')}!={expected_attempt}")
+        except (TypeError, ValueError):
+            problems.append(f"attempt_invalid:{intent.get('attempt')!r}")
+    else:
+        if intent_nid != nid:
+            problems.append(f"node_mismatch:{intent.get('node_id')}!={nid}")
+        try:
+            if int(intent.get("attempt")) != int(node.get("attempt")):
+                problems.append(f"attempt_mismatch:{intent.get('attempt')}!={node.get('attempt')}")
+        except (TypeError, ValueError):
+            problems.append(f"attempt_invalid:{intent.get('attempt')!r}")
 
     if expected_owner == PRODUCTION_OWNER:
         work_dir = os.path.abspath(cwd or project)
@@ -1441,6 +1530,59 @@ def _load_node_intent(project: str, task_id: str, node_id: str) -> dict[str, Any
     return _read_json(ipath)
 
 
+def _resolve_node_intent_location(
+    project: str,
+    task_id: str,
+    node: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Resolve (intent_path, lock_path, intent_node_id) for a board node.
+
+    For review nodes, run_gpt.py binds its intent to the producer node_id (recorded in
+    the review dispatch mapping or node['reviews']) with owner == 'gpt'.
+    """
+    nid = str(node.get("id") or "")
+    if node.get("kind") != "review":
+        return (
+            run_gemini.intent_file_path(project, task_id, nid),
+            run_gemini.intent_lock_path(project, task_id, nid),
+            nid,
+        )
+
+    direct_ipath = run_gemini.intent_file_path(project, task_id, nid)
+    if os.path.isfile(direct_ipath):
+        try:
+            direct = _read_json(direct_ipath)
+            if direct.get("owner") == REVIEW_OWNER:
+                return direct_ipath, run_gemini.intent_lock_path(project, task_id, nid), nid
+        except Exception:  # noqa: BLE001
+            pass
+
+    rmap = _load_review_dispatch_map(project, task_id, nid)
+    producer_nid = str((rmap or {}).get("producer_node_id") or node.get("reviews") or "").strip()
+    if producer_nid:
+        return (
+            run_gpt.intent_file_path(project, task_id, producer_nid),
+            run_gpt.intent_lock_path(project, task_id, producer_nid),
+            producer_nid,
+        )
+    return direct_ipath, run_gemini.intent_lock_path(project, task_id, nid), nid
+
+
+def _load_intent_for_node(
+    project: str,
+    task_id: str,
+    node: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Load intent for node, ensuring review nodes only adopt GPT-owned intents."""
+    ipath, lpath, _intent_nid = _resolve_node_intent_location(project, task_id, node)
+    if not os.path.isfile(ipath):
+        return None, ipath, lpath
+    data = _read_json(ipath)
+    if node.get("kind") == "review" and data.get("owner") != REVIEW_OWNER:
+        return None, ipath, lpath
+    return data, ipath, lpath
+
+
 def _default_receipts_path(project: str, task_id: str) -> str:
     return os.path.join("_work", "orchestration", f"{task_id}.receipts.jsonl")
 
@@ -1546,6 +1688,130 @@ def _verify_git_commit_binding(
     return True, None
 
 
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in ("output_text", "text", "input_text"):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _extract_rollout_final_message(
+    rollout_path: str,
+    offset: int,
+    *,
+    expected_thread_id: str | None = None,
+    expected_nonce: str | None = None,
+    expected_request_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Recover the bound turn's final assistant payload strictly from complete lines >= offset."""
+    if not rollout_path or not os.path.isfile(rollout_path):
+        return None, "rollout file missing"
+    try:
+        offset_int = int(offset)
+    except (TypeError, ValueError):
+        return None, f"invalid rollout_offset {offset!r}"
+    if offset_int < 0:
+        return None, f"negative rollout_offset {offset_int}"
+    try:
+        with open(rollout_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if offset_int > file_size:
+                return None, f"rollout_offset {offset_int} exceeds file size {file_size}"
+            if offset_int > 0:
+                fh.seek(offset_int - 1)
+                if fh.read(1) != b"\n":
+                    return None, f"rollout_offset {offset_int} is not at a line boundary"
+            fh.seek(offset_int)
+            raw = fh.read()
+    except OSError as exc:
+        return None, f"cannot read rollout from offset {offset_int}: {exc}"
+    if not raw or not raw.endswith(b"\n"):
+        return None, "rollout turn is empty or has an unterminated trailing line"
+
+    saw_nonces: set[str] = set()
+    saw_req_ids: set[str] = set()
+    req_re = re.compile(r"request_id=([A-Za-z0-9_.-]+)")
+    task_complete_msg: str | None = None
+    final_answer_msg: str | None = None
+    item_agent_msg: str | None = None
+    last_assistant_msg: str | None = None
+
+    for line_no, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return None, f"malformed JSONL at line {line_no}: {exc}"
+        if not isinstance(obj, dict):
+            continue
+        raw_text = line.decode("utf-8", errors="replace")
+        for m in run_gpt._NONCE_RE.finditer(raw_text):
+            saw_nonces.add(m.group(1))
+        for m in req_re.finditer(raw_text):
+            saw_req_ids.add(m.group(1))
+
+        kind = obj.get("type")
+        if kind == "session_meta" and offset_int == 0 and expected_thread_id:
+            meta_id = (obj.get("payload") or {}).get("id")
+            if meta_id and str(meta_id) != str(expected_thread_id):
+                return None, f"rollout session_meta.id {meta_id!r} != {expected_thread_id!r}"
+        elif kind == "event_msg":
+            payload = obj.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
+            ev_type = payload.get("type")
+            if ev_type == "task_complete":
+                msg = payload.get("last_agent_message")
+                if isinstance(msg, str) and msg.strip():
+                    task_complete_msg = msg
+            elif ev_type == "item_completed":
+                item = payload.get("item") or {}
+                if isinstance(item, dict) and item.get("type") in ("AgentMessage", "agent_message"):
+                    txt = item.get("text") if isinstance(item.get("text"), str) else _extract_message_text(item.get("content"))
+                    if txt and txt.strip():
+                        item_agent_msg = txt
+        elif kind == "response_item":
+            payload = obj.get("payload") or {}
+            if isinstance(payload, dict) and payload.get("type") == "message" and payload.get("role") == "assistant":
+                txt = _extract_message_text(payload.get("content"))
+                if txt and txt.strip():
+                    last_assistant_msg = txt
+                    if payload.get("phase") == "final_answer":
+                        final_answer_msg = txt
+        elif kind == "item.completed":
+            item = obj.get("item") or {}
+            if isinstance(item, dict) and item.get("type") in ("agent_message", "AgentMessage"):
+                txt = item.get("text") if isinstance(item.get("text"), str) else _extract_message_text(item.get("content"))
+                if txt and txt.strip():
+                    item_agent_msg = txt
+        elif kind == "turn.completed":
+            msg = obj.get("last_agent_message") or obj.get("final_message")
+            if isinstance(msg, str) and msg.strip():
+                task_complete_msg = msg
+
+    if expected_nonce:
+        if expected_nonce not in saw_nonces:
+            return None, f"binding_nonce {expected_nonce!r} not found in bound rollout turn"
+    if expected_request_id and saw_req_ids and expected_request_id not in saw_req_ids:
+        return None, f"request_id {expected_request_id!r} not matched in bound rollout turn ({sorted(saw_req_ids)})"
+
+    final_msg = task_complete_msg or final_answer_msg or item_agent_msg or last_assistant_msg
+    if not final_msg or not final_msg.strip():
+        return None, "no final assistant payload found in bound rollout turn"
+    return final_msg, None
+
+
 def _materialize_gpt_review_call(
     proj: str,
     task_id: str,
@@ -1555,15 +1821,20 @@ def _materialize_gpt_review_call(
     req_id: str,
     attempt_num: Any,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate finished GPT turn envelope/result and materialize canonical call & binding records."""
+    """Validate finished GPT turn from bound rollout and materialize canonical call & binding records."""
+    nid = str(node.get("id") or "")
+    rmap = _load_review_dispatch_map(proj, task_id, nid) or {}
+
     env_ref = (
-        intent.get("envelope_path")
+        rmap.get("envelope_path")
+        or intent.get("envelope_path")
         or intent.get("envelope")
         or node.get("envelope_path")
         or node.get("envelope")
     )
     res_ref = (
-        intent.get("result_path")
+        rmap.get("result_path")
+        or intent.get("result_path")
         or node.get("result_path")
         or os.path.join(proj, "_work", "review", req_id, "result.json")
     )
@@ -1571,6 +1842,7 @@ def _materialize_gpt_review_call(
         (
             cand
             for cand in (
+                rmap.get("schema_path"),
                 intent.get("schema_path"),
                 intent.get("schema") if isinstance(intent.get("schema"), str) else None,
                 node.get("schema_path"),
@@ -1583,7 +1855,8 @@ def _materialize_gpt_review_call(
     )
     if not env_ref or not res_ref:
         return None, {
-            "status": "outstanding",
+            "status": "blocked",
+            "code": "evidence_invalid",
             "reason": f"missing envelope_path/result_path for GPT review recovery ({req_id})",
         }
 
@@ -1594,15 +1867,114 @@ def _materialize_gpt_review_call(
         if os.path.isabs(str(schema_ref))
         else os.path.abspath(os.path.join(proj, str(schema_ref)))
     )
-    if not os.path.isfile(env_abs) or not os.path.isfile(res_abs):
+    if not os.path.isfile(env_abs) or not os.path.isfile(schema_abs):
         return None, {
-            "status": "outstanding",
-            "reason": f"envelope or result file missing for GPT review recovery ({req_id})",
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"envelope or schema file missing for GPT review recovery ({req_id})",
         }
 
+    tid = str(intent.get("remote_session_id") or "").strip()
+    nonce = str(intent.get("binding_nonce") or "").strip()
+    rpath = intent.get("rollout_path") or (run_gpt.find_rollout(tid) if tid else None)
+    raw_offset = intent.get("rollout_offset")
     try:
+        roffset = int(raw_offset)
+    except (TypeError, ValueError):
+        roffset = -1
+    expected_model = str(
+        rmap.get("expected_model")
+        or intent.get("model")
+        or (node.get("assignee") or {}).get("model")
+        or ""
+    ).strip()
+
+    if not tid or not nonce or not rpath or not os.path.isfile(str(rpath)) or roffset < 0:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review recovery for {req_id} lacks bound thread_id/binding_nonce/rollout_path/rollout_offset",
+        }
+    if not expected_model:
+        return None, {
+            "status": "blocked",
+            "code": "model_mismatch",
+            "reason": f"GPT review recovery for {req_id} lacks expected_model",
+        }
+
+    ev = run_gpt.inspect_rollout_turn_events(
+        str(rpath), roffset, expected_nonce=nonce, expected_thread_id=tid
+    )
+    if ev.get("error"):
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout inspection failed for {req_id}: {ev['error']}",
+        }
+    if not ev.get("terminal") or str(ev.get("terminal_kind") or "") not in _GPT_SUCCESS_TERMINAL_KINDS:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout turn for {req_id} has no bound success terminal event",
+        }
+    if ev.get("nonce_matched") is not True:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout turn for {req_id} is not bound to binding_nonce",
+        }
+    if ev.get("thread_id") and str(ev["thread_id"]) != tid:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout thread_id {ev['thread_id']!r} != {tid!r}",
+        }
+    if ev.get("request_id") and str(ev["request_id"]) != req_id:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout request_id {ev['request_id']!r} != {req_id!r}",
+        }
+
+    ok_m, actual_model, err_m = run_gpt.verify_rollout_turn_model(
+        str(rpath), roffset, expected_model, expected_thread_id=tid
+    )
+    if not ok_m or not actual_model:
+        return None, {
+            "status": "blocked",
+            "code": "model_mismatch",
+            "reason": f"GPT rollout model verification failed for {req_id}: {err_m or 'unknown model'}",
+        }
+
+    final_message, extract_err = _extract_rollout_final_message(
+        str(rpath),
+        roffset,
+        expected_thread_id=tid,
+        expected_nonce=nonce,
+        expected_request_id=req_id,
+    )
+    if extract_err or not final_message:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT rollout payload recovery failed for {req_id}: {extract_err or 'empty payload'}",
+        }
+
+    tmp_val_path: str | None = None
+    try:
+        os.makedirs(os.path.dirname(res_abs) or ".", exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(res_abs) or None,
+            prefix=f".{req_id}.recover.",
+            suffix=".json",
+            delete=False,
+        ) as tfh:
+            tfh.write(final_message)
+            tmp_val_path = tfh.name
         result_data, errors, _warnings = validate_result.validate_files(
-            res_abs, schema_path=schema_abs, envelope_path=env_abs
+            tmp_val_path, schema_path=schema_abs, envelope_path=env_abs
         )
         env = validate_result.load_envelope(env_abs)
     except (OSError, ValueError, TypeError) as exc:
@@ -1611,6 +1983,13 @@ def _materialize_gpt_review_call(
             "code": "evidence_invalid",
             "reason": f"GPT review validation failed for {req_id}: {exc}",
         }
+    finally:
+        if tmp_val_path and os.path.isfile(tmp_val_path):
+            try:
+                os.unlink(tmp_val_path)
+            except OSError:
+                pass
+
     if errors or not isinstance(result_data, dict):
         return None, {
             "status": "blocked",
@@ -1624,11 +2003,30 @@ def _materialize_gpt_review_call(
             "reason": f"GPT review result request_id {result_data.get('request_id')!r} != {req_id!r}",
         }
 
+    if os.path.isfile(res_abs):
+        try:
+            existing_res = _read_json(res_abs)
+        except Exception as exc:  # noqa: BLE001
+            return None, {
+                "status": "blocked",
+                "code": "evidence_invalid",
+                "reason": f"existing result_path {res_abs} is unreadable/corrupt: {exc}",
+            }
+        if existing_res != result_data:
+            return None, {
+                "status": "blocked",
+                "code": "evidence_invalid",
+                "reason": f"existing result_path {res_abs} does not match bound rollout payload for {req_id}",
+            }
+
     nodes_by_id = {n["id"]: n for n in board.get("nodes", []) if isinstance(n, dict) and n.get("id")}
-    producer = nodes_by_id.get(node.get("reviews") or "")
-    work_package = str((producer or {}).get("id") or env.get("board_node") or node.get("id") or "")
-    prod_attempt = producer.get("attempt") if producer else attempt_num
-    produce_req_id = str(env.get("produce_request_id") or "").strip()
+    producer_nid = str(rmap.get("producer_node_id") or node.get("reviews") or env.get("board_node") or "").strip()
+    producer = nodes_by_id.get(producer_nid)
+    work_package = str((producer or {}).get("id") or env.get("board_node") or producer_nid or nid)
+    prod_attempt = producer.get("attempt") if producer and producer.get("attempt") is not None else (
+        rmap.get("attempt") if rmap.get("attempt") is not None else attempt_num
+    )
+    produce_req_id = str(rmap.get("produce_request_id") or env.get("produce_request_id") or "").strip()
     if not produce_req_id:
         return None, {
             "status": "blocked",
@@ -1636,12 +2034,31 @@ def _materialize_gpt_review_call(
             "reason": f"GPT review envelope {env_abs} lacks produce_request_id",
         }
 
-    model = str(intent.get("model") or (node.get("assignee") or {}).get("model") or "gpt-5.4")
+    rv_args = SimpleNamespace(
+        task_id=str(task_id),
+        node_id=work_package,
+        work_package=work_package,
+        attempt=prod_attempt,
+        produce_request_id=produce_req_id,
+    )
+    dc_problem, _resolved_rv = run_gpt.verify_review_delivery_and_binding(proj, rv_args, env)
+    if dc_problem:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review delivery/binding verification failed for {req_id}: {dc_problem}",
+        }
+
+    if not os.path.isfile(res_abs):
+        _atomic_write_text(res_abs, final_message.rstrip("\n") + "\n")
+
     res_sha = _sha256_file(res_abs)
     env_sha = _sha256_file(env_abs)
     art_sha = str(result_data.get("artifact_hash") or "").lower()
-    calls_dir = os.path.join(proj, "_work", "calls")
+    calls_dir = rmap.get("calls_dir") or os.path.join(proj, "_work", "calls")
     os.makedirs(calls_dir, exist_ok=True)
+    events_path = os.path.join(calls_dir, f"{req_id}.events.jsonl")
+    events_sha = _sha256_file(events_path) if os.path.isfile(events_path) else None
     binding_path = os.path.join(calls_dir, f"{req_id}.binding.json")
     call_path = os.path.join(calls_dir, f"{req_id}.json")
     now_ts = _now_iso()
@@ -1660,13 +2077,13 @@ def _materialize_gpt_review_call(
         "evidence_sha256": env.get("evidence_sha256"),
         "envelope_sha256": env_sha,
         "result_sha256": res_sha,
-        "final_message_sha256": hashlib.sha256(b"").hexdigest(),
-        "events_sha256": None,
-        "rollout_path": intent.get("rollout_path"),
-        "rollout_offset": intent.get("rollout_offset", 0),
-        "thread_id": intent.get("remote_session_id"),
-        "model": model,
-        "nonce": intent.get("binding_nonce"),
+        "final_message_sha256": hashlib.sha256(final_message.encode("utf-8")).hexdigest(),
+        "events_sha256": events_sha,
+        "rollout_path": str(rpath),
+        "rollout_offset": roffset,
+        "thread_id": tid,
+        "model": actual_model,
+        "nonce": nonce,
         "started_at": intent.get("created_at") or now_ts,
         "finished_at": now_ts,
     }
@@ -1683,19 +2100,22 @@ def _materialize_gpt_review_call(
         "role": "review",
         "task_owner": REVIEW_OWNER,
         "lane": "codex",
-        "model": model,
+        "model": actual_model,
+        "requested_model": expected_model,
+        "resolved_model": expected_model,
+        "actual_model": actual_model,
         "model_verified": True,
-        "milestone": env.get("milestone") or node.get("milestone") or intent.get("milestone"),
+        "milestone": rmap.get("milestone") or env.get("milestone") or node.get("milestone") or intent.get("milestone"),
         "work_package": work_package,
         "board_task": str(task_id),
         "board_node": work_package,
         "attempt": prod_attempt,
         "intent_id": intent.get("intent_id"),
         "produce_request_id": produce_req_id,
-        "binding_nonce": intent.get("binding_nonce"),
-        "thread_id": intent.get("remote_session_id"),
-        "rollout_path": intent.get("rollout_path"),
-        "rollout_offset": intent.get("rollout_offset", 0),
+        "binding_nonce": nonce,
+        "thread_id": tid,
+        "rollout_path": str(rpath),
+        "rollout_offset": roffset,
         "result_path": res_abs,
         "result_sha256": res_sha,
         "envelope_path": env_abs,
@@ -1706,6 +2126,7 @@ def _materialize_gpt_review_call(
         "evidence_sha256": env.get("evidence_sha256"),
         "schema_path": schema_abs,
         "schema_valid": True,
+        "final_message": final_message,
         "started_at": intent.get("created_at") or now_ts,
         "finished_at": now_ts,
         "runner_binding_path": os.path.abspath(binding_path),
@@ -1735,8 +2156,7 @@ def _collect_and_writeback(
     if collect_fn is not None:
         cres = collect_fn(board, node, intent)
         if cres.get("recorded"):
-            lpath = run_gemini.intent_lock_path(proj, task_id, nid)
-            ipath = run_gemini.intent_file_path(proj, task_id, nid)
+            ipath, lpath, _intent_nid = _resolve_node_intent_location(proj, task_id, node)
             with run_gemini.node_claim_lock(lpath):
                 if os.path.isfile(ipath):
                     cur = _read_json(ipath)
@@ -1917,8 +2337,7 @@ def _collect_and_writeback(
             except orchestration.BoardError as exc:
                 return {"status": "blocked", "code": "review_writeback_failed", "reason": str(exc)}
 
-    lpath = run_gemini.intent_lock_path(proj, task_id, nid)
-    ipath = run_gemini.intent_file_path(proj, task_id, nid)
+    ipath, lpath, _intent_nid = _resolve_node_intent_location(proj, task_id, fresh_node)
     with run_gemini.node_claim_lock(lpath):
         if os.path.isfile(ipath):
             cur = _read_json(ipath)
@@ -1988,6 +2407,71 @@ def _launch_runner_nonblocking(
     if thread_id:
         res["thread_id"] = thread_id
     return res
+
+
+def _build_gpt_review_runner_cmd(
+    *,
+    prompt_file: str,
+    proj: str,
+    env_path: str,
+    schema_path: str,
+    output_path: str,
+    result_path: str,
+    milestone: str,
+    task_id: str,
+    producer_node_id: str,
+    producer_attempt: int,
+    request_id: str | None = None,
+    produce_request_id: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    calls_dir: str | None = None,
+    resume_intent: str | None = None,
+) -> list[str]:
+    """Build CLI arguments for scripts/run_gpt.py matching its normal review contract."""
+    cmd = [
+        sys.executable,
+        os.path.join(_SCRIPTS_DIR, "run_gpt.py"),
+        "--prompt-file",
+        str(prompt_file),
+        "--cd",
+        proj,
+        "--role",
+        "review",
+        "--sandbox",
+        "read-only",
+        "--envelope",
+        str(env_path),
+        "--schema",
+        str(schema_path),
+        "--output",
+        str(output_path),
+        "--result-path",
+        str(result_path),
+        "--milestone",
+        str(milestone),
+        "--task-id",
+        str(task_id),
+        "--node-id",
+        str(producer_node_id),
+        "--work-package",
+        str(producer_node_id),
+        "--attempt",
+        str(int(producer_attempt)),
+    ]
+    if request_id:
+        cmd.extend(["--request-id", str(request_id)])
+    if produce_request_id:
+        cmd.extend(["--produce-request-id", str(produce_request_id)])
+    if model:
+        cmd.extend(["--model", str(model)])
+    if effort:
+        cmd.extend(["--effort", str(effort)])
+    if calls_dir:
+        cmd.extend(["--calls-dir", str(calls_dir)])
+    if resume_intent:
+        cmd.extend(["--resume-intent", str(resume_intent)])
+    return cmd
 
 
 def _default_dispatch_runner(
@@ -2069,8 +2553,10 @@ def _default_dispatch_runner(
         return _launch_runner_nonblocking(proj, task_id, node, owner, cmd)
 
     # REVIEW_OWNER (GPT)
+    rmap = _load_review_dispatch_map(proj, task_id, nid) or {}
     env_path = (
-        node.get("envelope_path")
+        rmap.get("envelope_path")
+        or node.get("envelope_path")
         or node.get("envelope")
         or (intent or {}).get("envelope_path")
         or (intent or {}).get("envelope")
@@ -2079,6 +2565,7 @@ def _default_dispatch_runner(
         (
             cand
             for cand in (
+                rmap.get("schema_path"),
                 node.get("schema_path"),
                 node.get("schema") if isinstance(node.get("schema"), str) else None,
                 (intent or {}).get("schema_path"),
@@ -2088,42 +2575,117 @@ def _default_dispatch_runner(
         ),
         None,
     )
-    res_path = node.get("result_path") or (intent or {}).get("result_path")
-    milestone = node.get("milestone") or (intent or {}).get("milestone")
+    res_path = rmap.get("result_path") or node.get("result_path") or (intent or {}).get("result_path")
+    milestone = rmap.get("milestone") or node.get("milestone") or (intent or {}).get("milestone")
     if not all([env_path, schema_path, res_path, milestone]):
         return {
             "blocked": True,
             "code": "missing_dispatch_inputs",
             "reason": f"GPT review dispatch for {nid} requires envelope, schema, result_path, and milestone",
         }
-    cmd = [
-        sys.executable,
-        os.path.join(_SCRIPTS_DIR, "run_gpt.py"),
-        "--prompt-file",
-        str(prompt_file),
-        "--cd",
+
+    env_abs = env_path if os.path.isabs(str(env_path)) else os.path.abspath(os.path.join(proj, str(env_path)))
+    schema_abs = schema_path if os.path.isabs(str(schema_path)) else os.path.abspath(os.path.join(proj, str(schema_path)))
+    res_abs = res_path if os.path.isabs(str(res_path)) else os.path.abspath(os.path.join(proj, str(res_path)))
+    try:
+        env_info = validate_result.load_envelope(env_abs) if os.path.isfile(env_abs) else {}
+    except Exception:  # noqa: BLE001
+        env_info = {}
+
+    nodes_by_id = {n["id"]: n for n in board.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+    producer_nid = str(
+        rmap.get("producer_node_id")
+        or node.get("reviews")
+        or env_info.get("board_node")
+        or ""
+    ).strip()
+    if not producer_nid:
+        return {
+            "blocked": True,
+            "code": "missing_dispatch_inputs",
+            "reason": f"GPT review dispatch for {nid} requires producer node id (node.reviews or envelope.board_node)",
+        }
+    producer = nodes_by_id.get(producer_nid)
+    prod_attempt = (
+        producer.get("attempt")
+        if producer and producer.get("attempt") is not None
+        else (env_info.get("attempt") or rmap.get("attempt") or node.get("attempt") or 1)
+    )
+    produce_req_id = str(
+        rmap.get("produce_request_id") or env_info.get("produce_request_id") or ""
+    ).strip() or None
+    req_id = str(
+        (intent or {}).get("request_id")
+        or env_info.get("request_id")
+        or rmap.get("request_id")
+        or run_gpt.new_request_id()
+    ).strip()
+    expected_model = str(
+        rmap.get("expected_model")
+        or (node.get("assignee") or {}).get("model")
+        or (intent or {}).get("model")
+        or run_gpt.config_value("model", "gpt-6.2-sol")
+    ).strip()
+    effort = str(
+        rmap.get("effort")
+        or (node.get("assignee") or {}).get("effort")
+        or (intent or {}).get("effort")
+        or run_gpt.config_value("model_reasoning_effort", "medium")
+    ).strip()
+    output_path = str(
+        rmap.get("output_path")
+        or os.path.join(proj, "_work", "review", req_id, "output.json")
+    )
+    calls_dir = str(rmap.get("calls_dir") or os.path.join(proj, "_work", "calls"))
+
+    _persist_review_dispatch_inputs(
         proj,
-        "--role",
-        "review",
-        "--sandbox",
-        "read-only",
-        "--envelope",
-        str(env_path),
-        "--schema",
-        str(schema_path),
-        "--result-path",
-        str(res_path),
-        "--milestone",
-        str(milestone),
-        "--task-id",
-        str(task_id),
-        "--node-id",
+        task_id,
         nid,
-        "--attempt",
-        str(node.get("attempt") or 1),
-    ]
-    if is_restart and intent and intent.get("intent_id"):
-        cmd.extend(["--resume-intent", str(intent["intent_id"])])
+        {
+            "schema": 1,
+            "task_id": str(task_id),
+            "review_node_id": nid,
+            "producer_node_id": producer_nid,
+            "attempt": int(prod_attempt),
+            "review_attempt": int(node.get("attempt") or 1),
+            "request_id": req_id,
+            "produce_request_id": produce_req_id,
+            "expected_model": expected_model,
+            "effort": effort,
+            "milestone": str(milestone),
+            "prompt_file": os.path.abspath(str(prompt_file)),
+            "envelope_path": env_abs,
+            "envelope_sha256": _sha256_file(env_abs) if os.path.isfile(env_abs) else None,
+            "schema_path": schema_abs,
+            "schema_sha256": _sha256_file(schema_abs) if os.path.isfile(schema_abs) else None,
+            "output_path": os.path.abspath(output_path),
+            "result_path": res_abs,
+            "calls_dir": os.path.abspath(calls_dir),
+            "intent_path": str(run_gpt.intent_file_path(proj, task_id, producer_nid)),
+            "intent_lock_path": str(run_gpt.intent_lock_path(proj, task_id, producer_nid)),
+            "created_at": _now_iso(),
+        },
+    )
+
+    cmd = _build_gpt_review_runner_cmd(
+        prompt_file=str(prompt_file),
+        proj=proj,
+        env_path=env_abs,
+        schema_path=schema_abs,
+        output_path=output_path,
+        result_path=res_abs,
+        milestone=str(milestone),
+        task_id=str(task_id),
+        producer_node_id=producer_nid,
+        producer_attempt=int(prod_attempt),
+        request_id=req_id,
+        produce_request_id=produce_req_id,
+        model=expected_model,
+        effort=effort,
+        calls_dir=calls_dir,
+        resume_intent=(str(intent["intent_id"]) if is_restart and intent and intent.get("intent_id") else None),
+    )
     return _launch_runner_nonblocking(
         proj,
         task_id,
@@ -2137,12 +2699,15 @@ def _default_dispatch_runner(
 def _verify_durable_claim(
     proj: str,
     task_id: str,
-    nid: str,
+    node: dict[str, Any] | str,
     prior_request_id: str | None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Verify after runner invocation (outside lock) that a durable intent claim exists."""
-    ipath = run_gemini.intent_file_path(proj, task_id, nid)
-    lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+    if isinstance(node, dict):
+        ipath, lpath, _intent_nid = _resolve_node_intent_location(proj, task_id, node)
+    else:
+        ipath = run_gemini.intent_file_path(proj, task_id, str(node))
+        lpath = run_gemini.intent_lock_path(proj, task_id, str(node))
     with run_gemini.node_claim_lock(lpath):
         if not os.path.isfile(ipath):
             return False, None
@@ -2222,13 +2787,13 @@ def recover_task(
             continue
 
         # Phase A: Inspect & classify under node_claim_lock, then release lock BEFORE runner calls.
-        lpath = run_gemini.intent_lock_path(proj, task_id, nid)
+        ipath, lpath, _intent_nid = _resolve_node_intent_location(proj, task_id, node)
         intent: dict[str, Any] | None = None
         rec: dict[str, Any] | None = None
         prep_block: tuple[str, str] | None = None
 
         with run_gemini.node_claim_lock(lpath):
-            intent = _load_node_intent(proj, task_id, nid)
+            intent, ipath, lpath = _load_intent_for_node(proj, task_id, node)
             if intent is not None:
                 rec = (
                     reconcile_fn(node, intent)
@@ -2242,7 +2807,7 @@ def recover_task(
                 )
                 if rec.get("intent_updated"):
                     intent["updated_at"] = _now_iso()
-                    _atomic_write_json(run_gemini.intent_file_path(proj, task_id, nid), intent)
+                    _atomic_write_json(ipath, intent)
 
                 cls = rec.get("classification")
                 if cls == "done":
@@ -2392,7 +2957,7 @@ def recover_task(
                         "reason": dres.get("reason") or "restart dispatch blocked",
                     })
                     continue
-                _verify_durable_claim(proj, task_id, nid, prior_req)
+                _verify_durable_claim(proj, task_id, node, prior_req)
                 if owner == PRODUCTION_OWNER:
                     actions["restarted_with_migration"].append({
                         "task_id": task_id,
@@ -2425,6 +2990,20 @@ def recover_task(
 
         # No active intent (or recorded intent superseded by rework/failed):
         if intent is None and status == "running":
+            runner_rec = _read_launched_runner_record(proj, task_id, node)
+            if runner_rec is not None and not runner_rec.get("alive"):
+                tail = runner_rec.get("log_tail") or ""
+                owner_name = runner_rec.get("owner") or assignee or (REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER)
+                actions["blocked"].append({
+                    "task_id": task_id,
+                    "node_id": nid,
+                    "code": "runner_exited_before_claim",
+                    "reason": (
+                        f"launched {owner_name} runner pid={runner_rec.get('pid')} exited before creating "
+                        f"dispatch intent for {nid}" + (f": {tail}" if tail else "")
+                    ),
+                })
+                continue
             in_flight_nodes.append({
                 "task_id": task_id,
                 "node_id": nid,
