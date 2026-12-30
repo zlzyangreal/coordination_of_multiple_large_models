@@ -1363,6 +1363,17 @@ def _gate_confirm_journal_path(root: str, task_id: str, node_id: str, attempt: i
     return path
 
 
+def _gate_transition_journal_path(root: str, op: str, task_id: str, node_id: str, attempt: int) -> str:
+    safe_node = re.sub(r"[^A-Za-z0-9._-]+", "_", node_id)
+    suffix = "release" if op == "delivery-check-release" else "abort"
+    path = os.path.join(
+        root, DELIVERY_CONFIRM_DIR, f"{task_id}__{safe_node}__a{attempt}.{suffix}.journal.json"
+    )
+    if not _within(path, root):
+        raise BoardError(4, f"gate {suffix} journal path escapes project")
+    return path
+
+
 def _sign_record(data: dict[str, Any], secret: str) -> dict[str, Any]:
     body = {k: v for k, v in data.items() if k != "signature"}
     sig = hmac.new(
@@ -1579,12 +1590,7 @@ def _validate_evidence_applicability(
     if isinstance(after_val, str) and after_val.strip() and after_val.strip() != commit:
         raise BoardError(4, "evidence_mismatch: git_head_after does not match commit")
 
-    if is_test_evidence and (
-        "git_head_after" in ev
-        or "git_head_changed" in ev
-        or "git_head" in ev
-        or ev.get("evidence_type") == "test"
-    ):
+    if is_test_evidence:
         start_head = ev.get("git_head")
         if not isinstance(start_head, str) or not start_head.strip():
             raise BoardError(
@@ -1593,8 +1599,7 @@ def _validate_evidence_applicability(
             )
         if start_head.strip() != commit:
             raise BoardError(4, "evidence_mismatch: git_head does not match commit")
-
-    if not has_commit_binding:
+    elif not has_commit_binding:
         raise BoardError(
             4,
             "evidence_not_applicable: JSON evidence lacks commit/git_head binding",
@@ -1679,15 +1684,29 @@ def _verify_production_provenance(
         raise BoardError(4, "delivery_check_produce_call_unauthorized: production call not owned by gemini")
 
     node_id = str(node.get("id") or "")
+    node_attempt = node.get("attempt")
+    if not isinstance(node_attempt, int) or isinstance(node_attempt, bool) or node_attempt < 1:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: node attempt must be a positive integer")
     call_wp = prod_call.get("work_package") or prod_call.get("board_node")
     if not isinstance(call_wp, str) or call_wp.strip() != node_id:
         raise BoardError(4, "delivery_check_produce_call_mismatch: production call work_package mismatch")
 
-    call_attempt = prod_call.get("attempt") if prod_call.get("attempt") is not None else prod_call.get("board_attempt")
-    if call_attempt != node.get("attempt"):
+    if prod_call.get("board_verified") is not True:
+        raise BoardError(4, "delivery_check_produce_call_unverified: production call board_verified must be true")
+    if prod_call.get("verified_attempt") != node_attempt:
+        raise BoardError(
+            4,
+            "delivery_check_produce_call_mismatch: production call verified_attempt does not match node attempt",
+        )
+    if prod_call.get("attempt") != node_attempt:
         raise BoardError(
             4,
             "delivery_check_produce_call_mismatch: production call attempt does not match node attempt",
+        )
+    if prod_call.get("board_attempt") is not None and prod_call.get("board_attempt") != node_attempt:
+        raise BoardError(
+            4,
+            "delivery_check_produce_call_mismatch: production call board_attempt does not match node attempt",
         )
 
     call_art = prod_call.get("produce_artifact") or prod_call.get("artifact")
@@ -1745,9 +1764,14 @@ def _verify_production_provenance(
         binding_task = binding.get("task_id") or binding.get("board_task")
         if not isinstance(binding_task, str) or binding_task.strip() != task_id:
             raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding task_id mismatch")
-    binding_attempt = binding.get("attempt") if binding.get("attempt") is not None else binding.get("board_attempt")
-    if binding_attempt != node.get("attempt"):
+    if binding.get("board_verified") is not True:
+        raise BoardError(4, "delivery_check_produce_call_unverified: runner binding board_verified must be true")
+    if binding.get("verified_attempt") != node_attempt:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding verified_attempt mismatch")
+    if binding.get("attempt") != node_attempt:
         raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding attempt mismatch")
+    if binding.get("board_attempt") is not None and binding.get("board_attempt") != node_attempt:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding board_attempt mismatch")
     if binding.get("artifact") and _input_path(root, str(binding["artifact"])) != artifact_abs:
         raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding artifact mismatch")
     if str(binding.get("artifact_sha256") or "").lower() != artifact_sha256.lower():
@@ -1755,6 +1779,74 @@ def _verify_production_provenance(
     binding_commit = binding.get("commit") or binding.get("head_commit") or binding.get("git_commit")
     if not isinstance(binding_commit, str) or binding_commit.strip() != commit:
         raise BoardError(4, "delivery_check_produce_call_mismatch: runner binding commit mismatch")
+
+    effective_task_id = task_id or str(prod_call.get("task_id") or prod_call.get("board_task") or "").strip()
+    if not effective_task_id or not TASK_RE.fullmatch(effective_task_id) or effective_task_id in {".", ".."}:
+        raise BoardError(4, "delivery_check_produce_call_invalid: missing or invalid task_id for dispatch intent")
+    if not node_id or not TASK_RE.fullmatch(node_id) or node_id in {".", ".."}:
+        raise BoardError(4, "delivery_check_produce_call_invalid: invalid node_id for dispatch intent")
+
+    dispatch_meta = prod_call.get("dispatch_intent")
+    if not isinstance(dispatch_meta, dict):
+        raise BoardError(4, "delivery_check_produce_call_invalid: missing dispatch_intent metadata")
+    intent_id = dispatch_meta.get("intent_id")
+    intent_ref = dispatch_meta.get("intent_path")
+    if not isinstance(intent_id, str) or not intent_id.strip():
+        raise BoardError(4, "delivery_check_produce_call_invalid: missing dispatch_intent.intent_id")
+    if not isinstance(intent_ref, str) or not intent_ref.strip():
+        raise BoardError(4, "delivery_check_produce_call_invalid: missing dispatch_intent.intent_path")
+    if any(part == ".." for part in intent_ref.replace("\\", "/").split("/")):
+        raise BoardError(4, "delivery_check_produce_call_invalid: dispatch_intent.intent_path must not traverse")
+    intent_abs = _input_path(root, intent_ref)
+    canonical_intent_abs = _norm(
+        os.path.join(root, "_work", "dispatch", effective_task_id, f"{node_id}.intent.json")
+    )
+    if (
+        not _within(canonical_intent_abs, os.path.join(root, "_work", "dispatch"))
+        or intent_abs != canonical_intent_abs
+        or not os.path.isfile(intent_abs)
+    ):
+        raise BoardError(
+            4,
+            "delivery_check_produce_call_invalid: canonical dispatch intent file missing or invalid path",
+        )
+    intent = _read_json(intent_abs, "dispatch intent")
+    if not isinstance(intent, dict):
+        raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent must be object")
+    if intent.get("owner") != "gemini":
+        raise BoardError(4, "delivery_check_produce_call_unauthorized: dispatch intent owner must be gemini")
+    if intent.get("task_id") != effective_task_id or intent.get("node_id") != node_id:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: dispatch intent task_id/node_id mismatch")
+    if intent.get("attempt") != node_attempt or intent.get("verified_attempt") != node_attempt:
+        raise BoardError(4, "delivery_check_produce_call_mismatch: dispatch intent attempt/verified_attempt mismatch")
+    if intent.get("board_verified") is not True:
+        raise BoardError(4, "delivery_check_produce_call_unverified: dispatch intent board_verified must be true")
+    if intent.get("request_id") != prod_req or intent.get("intent_id") != intent_id.strip():
+        raise BoardError(4, "delivery_check_produce_call_mismatch: dispatch intent request_id/intent_id mismatch")
+    if intent.get("phase") != "recorded":
+        raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent phase must be recorded")
+    if (
+        (dispatch_meta.get("task_id") is not None and dispatch_meta.get("task_id") != effective_task_id)
+        or (dispatch_meta.get("node_id") is not None and dispatch_meta.get("node_id") != node_id)
+        or (dispatch_meta.get("attempt") is not None and dispatch_meta.get("attempt") != node_attempt)
+        or (dispatch_meta.get("verified_attempt") is not None and dispatch_meta.get("verified_attempt") != node_attempt)
+        or (dispatch_meta.get("board_verified") is not None and dispatch_meta.get("board_verified") is not True)
+    ):
+        raise BoardError(4, "delivery_check_produce_call_mismatch: dispatch_intent metadata mismatch")
+
+    rec_sha = intent.get("record_sha256")
+    if rec_sha is not None:
+        if not isinstance(rec_sha, str) or not HEX64_RE.fullmatch(rec_sha.strip()):
+            raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent invalid record_sha256")
+        if _sha256_file(prod_call_path).lower() != rec_sha.strip().lower():
+            raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent record_sha256 mismatch")
+    bind_sha = intent.get("binding_sha256")
+    if bind_sha is not None:
+        if not isinstance(bind_sha, str) or not HEX64_RE.fullmatch(bind_sha.strip()):
+            raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent invalid binding_sha256")
+        bind_sha_l = bind_sha.strip().lower()
+        if bind_sha_l != computed_sha and bind_sha_l != _sha256_file(binding_abs).lower():
+            raise BoardError(4, "delivery_check_produce_call_invalid: dispatch intent binding_sha256 mismatch")
 
     return prod_call
 
@@ -2171,8 +2263,19 @@ def _delivery_check_status(
         node_id = producer.get("id")
         attempt = producer.get("attempt")
         if isinstance(task_id, str) and isinstance(node_id, str) and isinstance(attempt, int):
-            if os.path.exists(_gate_confirm_path(root, task_id, node_id, attempt)) or os.path.exists(
-                _gate_confirm_journal_path(root, task_id, node_id, attempt)
+            if (
+                os.path.exists(_gate_confirm_path(root, task_id, node_id, attempt))
+                or os.path.exists(_gate_confirm_journal_path(root, task_id, node_id, attempt))
+                or os.path.exists(
+                    _gate_transition_journal_path(
+                        root, "delivery-check-release", task_id, node_id, attempt
+                    )
+                )
+                or os.path.exists(
+                    _gate_transition_journal_path(
+                        root, "delivery-check-abort", task_id, node_id, attempt
+                    )
+                )
             ):
                 return False, "delivery_check_confirm_incomplete"
     return True, None
@@ -3253,6 +3356,199 @@ def _is_recoverable_confirm_stale_chain(
     )
 
 
+def _is_recoverable_transition_stale_chain(
+    root: str,
+    op: str,
+    task_id: str,
+    board: dict[str, Any],
+    receipt_path: str,
+    options: dict[str, Any],
+) -> bool:
+    """Verify whether a stale receipt chain is a recoverable crash during delivery-check-release or delivery-check-abort."""
+
+    if op not in {"delivery-check-release", "delivery-check-abort"}:
+        return False
+    node_id = options.get("node")
+    if not isinstance(node_id, str) or not node_id.strip():
+        return False
+    try:
+        node = _get_node(board, node_id.strip())
+    except BoardError:
+        return False
+    if node.get("kind") not in {"work", "integrate"}:
+        return False
+    dc = node.get("delivery_check")
+    if not isinstance(dc, dict):
+        return False
+    if op == "delivery-check-release":
+        if node.get("status") != "review" or dc.get("verdict") != "pass" or not dc.get("released_at"):
+            return False
+    else:
+        if node.get("status") not in {"review", "rework"} or dc.get("verdict") != "aborted" or not dc.get("aborted_at"):
+            return False
+
+    history = board.get("history") or []
+    if not history:
+        return False
+    last_hist = history[-1]
+    if (
+        not isinstance(last_hist, dict)
+        or last_hist.get("revision") != board["revision"]
+        or last_hist.get("op") != op
+        or f"node={node['id']}" not in str(last_hist.get("detail") or "")
+    ):
+        return False
+
+    receipts = _read_receipts(receipt_path)
+    if not receipts:
+        return False
+    prior_tip = receipts[-1]
+
+    attempt = node.get("attempt")
+    if not isinstance(attempt, int) or isinstance(attempt, bool):
+        return False
+    t_journal_path = _gate_transition_journal_path(root, op, task_id, node["id"], attempt)
+    if not os.path.isfile(t_journal_path):
+        return False
+    try:
+        journal = _read_json(t_journal_path, f"{op} recovery journal")
+        bound_session, secret, _launch = _resolve_supervisor_authority(root, board, _now())
+        if not isinstance(journal, dict):
+            return False
+        _verify_proof_signature(journal, secret)
+    except BoardError:
+        return False
+
+    cli_session = options.get("supervisor_session")
+    if isinstance(cli_session, str) and cli_session.strip() and cli_session.strip() != bound_session:
+        return False
+
+    current_digest = hashlib.sha256(_board_bytes(root, board)).hexdigest()
+    prior_digest = journal.get("prior_receipt_tip")
+    tip_matches_prior = (
+        prior_tip.get("revision") == board["revision"] - 1
+        and prior_tip.get("board_digest") == prior_digest
+    )
+    tip_already_recorded = (
+        prior_tip.get("revision") == board["revision"]
+        and prior_tip.get("op") == op
+        and prior_tip.get("board_digest") == current_digest
+    )
+    if not (tip_matches_prior or tip_already_recorded):
+        return False
+
+    if not (
+        journal.get("op") == op
+        and journal.get("state") == "in_progress"
+        and journal.get("task_id") == task_id
+        and journal.get("node_id") == node["id"]
+        and journal.get("attempt") == attempt
+        and journal.get("request_id") == dc.get("request_id")
+        and journal.get("supervisor_session") == bound_session
+        and journal.get("prior_revision") == board["revision"] - 1
+        and journal.get("target_revision") == board["revision"]
+        and journal.get("target_receipt_op") == op
+        and journal.get("target_receipt_revision") == board["revision"]
+        and journal.get("intended_board_digest") == current_digest
+    ):
+        return False
+
+    op_nonce = journal.get("op_nonce")
+    if not isinstance(op_nonce, str) or not op_nonce.strip():
+        return False
+    try:
+        op_nonce_path = _nonce_file_path(root, op_nonce)
+        if not os.path.isfile(op_nonce_path):
+            return False
+        op_nonce_rec = _read_json(op_nonce_path, "nonce record")
+    except BoardError:
+        return False
+    if not (
+        isinstance(op_nonce_rec, dict)
+        and op_nonce_rec.get("state") == "in_progress"
+        and op_nonce_rec.get("op") == op
+        and op_nonce_rec.get("task_id") == task_id
+        and op_nonce_rec.get("node_id") == node["id"]
+        and op_nonce_rec.get("attempt") == attempt
+        and op_nonce_rec.get("request_id") == dc.get("request_id")
+        and op_nonce_rec.get("pending_revision") == board["revision"] - 1
+    ):
+        return False
+
+    gate_path = _gate_confirm_path(root, task_id, node["id"], attempt)
+    confirm_journal_path = _gate_confirm_journal_path(root, task_id, node["id"], attempt)
+    expect_gate = True if op == "delivery-check-release" else bool(journal.get("expect_gate"))
+    expect_confirm_journal = (
+        True if op == "delivery-check-release" else bool(journal.get("expect_confirm_journal"))
+    )
+
+    if expect_gate:
+        if not os.path.isfile(gate_path):
+            return False
+        try:
+            gate = _read_json(gate_path, "delivery confirm gate")
+        except BoardError:
+            return False
+        if not (
+            isinstance(gate, dict)
+            and gate.get("task_id") == task_id
+            and gate.get("node_id") == node["id"]
+            and gate.get("attempt") == attempt
+            and gate.get("request_id") == dc.get("request_id")
+            and gate.get("supervisor_session") == bound_session
+            and (
+                op != "delivery-check-release"
+                or journal.get("confirm_token_sha256") == gate.get("confirm_token_sha256")
+            )
+        ):
+            return False
+
+    if expect_confirm_journal:
+        if not os.path.isfile(confirm_journal_path):
+            return False
+        try:
+            c_journal = _read_json(confirm_journal_path, "delivery confirm journal")
+            if not isinstance(c_journal, dict):
+                return False
+            _verify_proof_signature(c_journal, secret)
+        except BoardError:
+            return False
+        if not (
+            c_journal.get("op") == "delivery-check-confirm"
+            and c_journal.get("state") == "in_progress"
+            and c_journal.get("task_id") == task_id
+            and c_journal.get("node_id") == node["id"]
+            and c_journal.get("attempt") == attempt
+            and c_journal.get("request_id") == dc.get("request_id")
+            and c_journal.get("supervisor_session") == bound_session
+            and c_journal.get("target_revision") == board["revision"] - 1
+            and c_journal.get("cleanup_nonce") == journal.get("cleanup_nonce")
+        ):
+            return False
+
+    cleanup_nonce = journal.get("cleanup_nonce")
+    if cleanup_nonce is not None:
+        try:
+            c_nonce_path = _nonce_file_path(root, cleanup_nonce)
+            if not os.path.isfile(c_nonce_path):
+                return False
+            c_nonce_rec = _read_json(c_nonce_path, "cleanup nonce record")
+        except BoardError:
+            return False
+        if not (
+            isinstance(c_nonce_rec, dict)
+            and c_nonce_rec.get("state") == "in_progress"
+            and c_nonce_rec.get("op") == "delivery-check-confirm"
+            and c_nonce_rec.get("task_id") == task_id
+            and c_nonce_rec.get("node_id") == node["id"]
+            and c_nonce_rec.get("attempt") == attempt
+            and c_nonce_rec.get("request_id") == dc.get("request_id")
+        ):
+            return False
+
+    return True
+
+
 def apply_op(
     op: str,
     project: str,
@@ -3338,6 +3634,14 @@ def _apply_op(
                     op == "delivery-check-confirm"
                     and chain == "stale"
                     and _is_recoverable_confirm_stale_chain(root, task, board, receipt_path, options)
+                ):
+                    pass
+                elif (
+                    op in {"delivery-check-release", "delivery-check-abort"}
+                    and chain == "stale"
+                    and _is_recoverable_transition_stale_chain(
+                        root, op, task, board, receipt_path, options
+                    )
                 ):
                     pass
                 else:
@@ -4054,7 +4358,22 @@ def _apply_op(
             if node.get("kind") not in {"work", "integrate"} or node.get("status") != "review":
                 raise BoardError(4, "delivery-check-release requires work/integrate node in review")
             dc = node.get("delivery_check")
-            if not isinstance(dc, dict) or dc.get("verdict") != "pending_release":
+            if not isinstance(dc, dict):
+                raise BoardError(
+                    4,
+                    "delivery_check_not_pending_release: node does not have a pending_release delivery_check",
+                )
+            t_journal_path = _gate_transition_journal_path(
+                root, op, task, node["id"], node["attempt"]
+            )
+            is_crash_recovery = (
+                dc.get("verdict") == "pass"
+                and bool(dc.get("released_at"))
+                and receipt_path is not None
+                and _chain_status(receipt_path, _board_bytes(root, board)) != "ok"
+                and os.path.isfile(t_journal_path)
+            )
+            if not is_crash_recovery and dc.get("verdict") != "pending_release":
                 raise BoardError(
                     4,
                     "delivery_check_not_pending_release: node does not have a pending_release delivery_check",
@@ -4080,7 +4399,7 @@ def _apply_op(
                 task_id=task,
                 node=node,
                 at=intake_at,
-                expected_revision=board["revision"],
+                expected_revision=None if is_crash_recovery else board["revision"],
                 expected_request_id=str(dc.get("request_id") or ""),
                 cli_request_id=options.get("request_id"),
             )
@@ -4122,6 +4441,7 @@ def _apply_op(
             if not isinstance(journal, dict):
                 raise BoardError(4, "delivery_confirm_journal_invalid: journal must be an object")
             _verify_proof_signature(journal, secret)
+            expected_confirm_rev = board["revision"] - 1 if is_crash_recovery else board["revision"]
             if (
                 journal.get("op") != "delivery-check-confirm"
                 or journal.get("state") != "in_progress"
@@ -4130,11 +4450,153 @@ def _apply_op(
                 or journal.get("attempt") != node["attempt"]
                 or journal.get("request_id") != request_id
                 or journal.get("supervisor_session") != bound_session
-                or journal.get("target_revision") != board["revision"]
+                or journal.get("target_revision") != expected_confirm_rev
                 or journal.get("confirm_token_sha256") != gate.get("confirm_token_sha256")
             ):
                 raise BoardError(4, "delivery_confirm_journal_mismatch: journal binding mismatch")
+
             current_board_bytes = _board_bytes(root, board)
+            if is_crash_recovery:
+                t_journal = _read_json(t_journal_path, "delivery release recovery journal")
+                if not isinstance(t_journal, dict):
+                    raise BoardError(
+                        4, "delivery_release_journal_invalid: recovery journal must be an object"
+                    )
+                _verify_proof_signature(t_journal, secret)
+                if (
+                    t_journal.get("op") != "delivery-check-release"
+                    or t_journal.get("state") != "in_progress"
+                    or t_journal.get("task_id") != task
+                    or t_journal.get("node_id") != node["id"]
+                    or t_journal.get("attempt") != node["attempt"]
+                    or t_journal.get("request_id") != request_id
+                    or t_journal.get("supervisor_session") != bound_session
+                    or t_journal.get("prior_revision") != board["revision"] - 1
+                    or t_journal.get("target_revision") != board["revision"]
+                    or t_journal.get("target_receipt_op") != "delivery-check-release"
+                    or t_journal.get("target_receipt_revision") != board["revision"]
+                    or t_journal.get("confirm_token_sha256") != gate.get("confirm_token_sha256")
+                    or t_journal.get("cleanup_nonce") != journal.get("cleanup_nonce")
+                ):
+                    raise BoardError(
+                        4, "delivery_release_journal_mismatch: recovery journal binding mismatch"
+                    )
+                current_digest = hashlib.sha256(current_board_bytes).hexdigest()
+                if current_digest != t_journal.get("intended_board_digest"):
+                    raise BoardError(
+                        4,
+                        "delivery_release_journal_mismatch: current board bytes do not match intended digest",
+                    )
+                proof_rev = proof.get("expected_revision")
+                if proof_rev not in {board["revision"], board["revision"] - 1}:
+                    raise BoardError(4, "supervisor_proof_invalid: expected_revision missing or mismatch")
+                if proof_rev == board["revision"] - 1 and proof.get("nonce") != t_journal.get("op_nonce"):
+                    raise BoardError(4, "supervisor_proof_invalid: expected_revision mismatch")
+
+                if receipt_path is not None:
+                    prior_receipts = _read_receipts(receipt_path)
+                    if not prior_receipts:
+                        raise BoardError(
+                            4,
+                            "delivery_release_journal_mismatch: receipt chain missing",
+                        )
+                    tip = prior_receipts[-1]
+                    tip_matches_prior = (
+                        tip.get("revision") == t_journal.get("prior_revision")
+                        and tip.get("board_digest") == t_journal.get("prior_receipt_tip")
+                    )
+                    tip_already_recorded = (
+                        tip.get("revision") == board["revision"]
+                        and tip.get("op") == "delivery-check-release"
+                        and tip.get("board_digest") == current_digest
+                    )
+                    if not (tip_matches_prior or tip_already_recorded):
+                        raise BoardError(
+                            4,
+                            "delivery_release_journal_mismatch: receipt tip does not match journal prior_receipt_tip",
+                        )
+
+                _assert_proof_not_expired(proof)
+                orig_nonce = t_journal.get("op_nonce")
+                if not isinstance(orig_nonce, str) or not orig_nonce.strip():
+                    raise BoardError(4, "delivery_release_journal_mismatch: missing op_nonce")
+                orig_nonce_path = _nonce_file_path(root, orig_nonce)
+                if not os.path.isfile(orig_nonce_path):
+                    raise BoardError(4, "delivery_release_journal_mismatch: op_nonce record missing")
+                orig_nonce_rec = _read_json(orig_nonce_path, "nonce record")
+                if not (
+                    isinstance(orig_nonce_rec, dict)
+                    and orig_nonce_rec.get("state") == "in_progress"
+                    and orig_nonce_rec.get("op") == "delivery-check-release"
+                    and orig_nonce_rec.get("task_id") == task
+                    and orig_nonce_rec.get("node_id") == node["id"]
+                    and orig_nonce_rec.get("attempt") == node["attempt"]
+                    and orig_nonce_rec.get("request_id") == request_id
+                    and orig_nonce_rec.get("pending_revision") == t_journal.get("prior_revision")
+                ):
+                    raise BoardError(4, "delivery_release_journal_mismatch: op_nonce record invalid")
+
+                retry_nonce_path: str | None = None
+                if proof.get("nonce") == orig_nonce:
+                    _consume_nonce(
+                        root,
+                        orig_nonce,
+                        op="delivery-check-release",
+                        task_id=task,
+                        node_id=node["id"],
+                        request_id=request_id,
+                        at=at,
+                        attempt=node["attempt"],
+                        pending_revision=t_journal.get("prior_revision"),
+                        state="in_progress",
+                        allow_in_progress_recovery=True,
+                    )
+                else:
+                    retry_nonce_path, _ = _consume_nonce(
+                        root,
+                        proof.get("nonce"),
+                        op="delivery-check-release",
+                        task_id=task,
+                        node_id=node["id"],
+                        request_id=request_id,
+                        at=at,
+                        attempt=node["attempt"],
+                        pending_revision=board["revision"],
+                        state="in_progress",
+                    )
+
+                try:
+                    if receipt_path is not None and _chain_status(receipt_path, current_board_bytes) != "ok":
+                        _append_receipt(receipt_path, at, op, board["revision"], current_board_bytes)
+                except Exception:
+                    if retry_nonce_path:
+                        _rollback_nonce(retry_nonce_path)
+                    raise
+
+                _finalize_nonce(orig_nonce_path)
+                if retry_nonce_path:
+                    _finalize_nonce(retry_nonce_path)
+                cleanup_nonce = journal.get("cleanup_nonce")
+                if cleanup_nonce:
+                    try:
+                        c_nonce_path = _nonce_file_path(root, cleanup_nonce)
+                        if os.path.isfile(c_nonce_path):
+                            _finalize_nonce(c_nonce_path)
+                    except BoardError:
+                        pass
+                _remove_gate_confirm(journal_path)
+                _remove_gate_confirm(gate_path)
+                _remove_gate_confirm(t_journal_path)
+                _append_gate_event(
+                    root,
+                    "delivery_check_released",
+                    task_id=task,
+                    node_id=node["id"],
+                    attempt=node["attempt"],
+                    request_id=request_id,
+                )
+                return board
+
             if hashlib.sha256(current_board_bytes).hexdigest() != journal.get("intended_board_digest"):
                 raise BoardError(
                     4,
@@ -4172,17 +4634,11 @@ def _apply_op(
 
             _assert_proof_not_expired(proof)
             prev_board_bytes = current_board_bytes
-            release_nonce_path, _ = _consume_nonce(
-                root,
-                proof.get("nonce"),
-                op="delivery-check-release",
-                task_id=task,
-                node_id=node["id"],
-                request_id=request_id,
-                at=at,
-                attempt=node["attempt"],
-                pending_revision=board["revision"],
-                state="in_progress",
+            prior_revision = board["revision"]
+            prior_board_digest = hashlib.sha256(prev_board_bytes).hexdigest()
+            prior_receipts = _read_receipts(receipt_path) if receipt_path is not None else None
+            prior_receipt_tip = (
+                prior_receipts[-1].get("board_digest") if prior_receipts else None
             )
 
             dc["verdict"] = "pass"
@@ -4210,6 +4666,48 @@ def _apply_op(
                 at,
                 project=root,
             )
+            intended_board_digest = hashlib.sha256(_canonical_bytes(board)).hexdigest()
+
+            release_nonce_path, _ = _consume_nonce(
+                root,
+                proof.get("nonce"),
+                op="delivery-check-release",
+                task_id=task,
+                node_id=node["id"],
+                request_id=request_id,
+                at=at,
+                attempt=node["attempt"],
+                pending_revision=prior_revision,
+                state="in_progress",
+                allow_in_progress_recovery=True,
+            )
+            t_journal_record = _sign_record(
+                {
+                    "schema": 1,
+                    "op": "delivery-check-release",
+                    "state": "in_progress",
+                    "task_id": task,
+                    "node_id": node["id"],
+                    "attempt": node["attempt"],
+                    "request_id": request_id,
+                    "supervisor_session": bound_session,
+                    "prior_revision": prior_revision,
+                    "target_revision": board["revision"],
+                    "prior_board_digest": prior_board_digest,
+                    "intended_board_digest": intended_board_digest,
+                    "prior_receipt_tip": prior_receipt_tip,
+                    "target_receipt_op": "delivery-check-release",
+                    "target_receipt_revision": board["revision"],
+                    "op_nonce": proof.get("nonce"),
+                    "cleanup_nonce": journal.get("cleanup_nonce"),
+                    "gate_path": os.path.relpath(gate_path, root),
+                    "confirm_journal_path": os.path.relpath(journal_path, root),
+                    "confirm_token_sha256": gate.get("confirm_token_sha256"),
+                    "authorized_at": at,
+                },
+                secret,
+            )
+            _write_gate_confirm(t_journal_path, t_journal_record)
 
             wrote_board = False
             rollback_ok = True
@@ -4232,6 +4730,10 @@ def _apply_op(
                     except OSError:
                         pass
                 if rollback_ok:
+                    try:
+                        _remove_gate_confirm(t_journal_path)
+                    except BoardError:
+                        pass
                     _rollback_nonce(release_nonce_path)
                 raise
 
@@ -4246,6 +4748,7 @@ def _apply_op(
                     pass
             _remove_gate_confirm(journal_path)
             _remove_gate_confirm(gate_path)
+            _remove_gate_confirm(t_journal_path)
             _append_gate_event(
                 root,
                 "delivery_check_released",
@@ -4265,10 +4768,22 @@ def _apply_op(
                 raise BoardError(
                     4, "delivery_check_not_pending: node does not have a delivery_check record"
                 )
+            t_journal_path = _gate_transition_journal_path(
+                root, op, task, node["id"], node["attempt"]
+            )
+            is_crash_recovery = (
+                dc.get("verdict") == "aborted"
+                and bool(dc.get("aborted_at"))
+                and receipt_path is not None
+                and _chain_status(receipt_path, _board_bytes(root, board)) != "ok"
+                and os.path.isfile(t_journal_path)
+            )
             is_stale_recovery = False
             stale_reason: str | None = None
             explicit_revoke_requested = False
-            if dc.get("verdict") in {"pending_confirm", "pending_release"}:
+            if is_crash_recovery:
+                pass
+            elif dc.get("verdict") in {"pending_confirm", "pending_release"}:
                 pass
             elif dc.get("verdict") == "pass":
                 dc_ok, stale_reason = _delivery_check_status(root, board, node)
@@ -4314,27 +4829,219 @@ def _apply_op(
                 task_id=task,
                 node=node,
                 at=intake_at,
-                expected_revision=board["revision"],
+                expected_revision=None if is_crash_recovery else board["revision"],
                 expected_request_id=str(dc.get("request_id") or ""),
                 cli_request_id=request_id_cli,
             )
             _assert_proof_not_expired(proof)
-            prev_board_bytes = _board_bytes(root, board)
-            abort_nonce_path, _ = _consume_nonce(
-                root,
-                proof.get("nonce"),
-                op="delivery-check-abort",
-                task_id=task,
-                node_id=node["id"],
-                request_id=request_id,
-                at=at,
-                attempt=node["attempt"],
-                pending_revision=board["revision"],
-                state="in_progress",
-            )
 
             gate_path = _gate_confirm_path(root, task, node["id"], node["attempt"])
             journal_path = _gate_confirm_journal_path(root, task, node["id"], node["attempt"])
+
+            if is_crash_recovery:
+                t_journal = _read_json(t_journal_path, "delivery abort recovery journal")
+                if not isinstance(t_journal, dict):
+                    raise BoardError(
+                        4, "delivery_abort_journal_invalid: recovery journal must be an object"
+                    )
+                _verify_proof_signature(t_journal, secret)
+                if (
+                    t_journal.get("op") != "delivery-check-abort"
+                    or t_journal.get("state") != "in_progress"
+                    or t_journal.get("task_id") != task
+                    or t_journal.get("node_id") != node["id"]
+                    or t_journal.get("attempt") != node["attempt"]
+                    or t_journal.get("request_id") != request_id
+                    or t_journal.get("supervisor_session") != bound_session
+                    or t_journal.get("prior_revision") != board["revision"] - 1
+                    or t_journal.get("target_revision") != board["revision"]
+                    or t_journal.get("target_receipt_op") != "delivery-check-abort"
+                    or t_journal.get("target_receipt_revision") != board["revision"]
+                ):
+                    raise BoardError(
+                        4, "delivery_abort_journal_mismatch: recovery journal binding mismatch"
+                    )
+                current_board_bytes = _board_bytes(root, board)
+                current_digest = hashlib.sha256(current_board_bytes).hexdigest()
+                if current_digest != t_journal.get("intended_board_digest"):
+                    raise BoardError(
+                        4,
+                        "delivery_abort_journal_mismatch: current board bytes do not match intended digest",
+                    )
+                proof_rev = proof.get("expected_revision")
+                if proof_rev not in {board["revision"], board["revision"] - 1}:
+                    raise BoardError(4, "supervisor_proof_invalid: expected_revision missing or mismatch")
+                if proof_rev == board["revision"] - 1 and proof.get("nonce") != t_journal.get("op_nonce"):
+                    raise BoardError(4, "supervisor_proof_invalid: expected_revision mismatch")
+
+                if receipt_path is not None:
+                    prior_receipts = _read_receipts(receipt_path)
+                    if not prior_receipts:
+                        raise BoardError(4, "delivery_abort_journal_mismatch: receipt chain missing")
+                    tip = prior_receipts[-1]
+                    tip_matches_prior = (
+                        tip.get("revision") == t_journal.get("prior_revision")
+                        and tip.get("board_digest") == t_journal.get("prior_receipt_tip")
+                    )
+                    tip_already_recorded = (
+                        tip.get("revision") == board["revision"]
+                        and tip.get("op") == "delivery-check-abort"
+                        and tip.get("board_digest") == current_digest
+                    )
+                    if not (tip_matches_prior or tip_already_recorded):
+                        raise BoardError(
+                            4,
+                            "delivery_abort_journal_mismatch: receipt tip does not match journal prior_receipt_tip",
+                        )
+
+                if t_journal.get("expect_gate"):
+                    if not os.path.isfile(gate_path):
+                        raise BoardError(4, "delivery_confirm_gate_missing: isolated confirm gate not found")
+                    gate = _read_json(gate_path, "delivery confirm gate")
+                    if (
+                        not isinstance(gate, dict)
+                        or gate.get("task_id") != task
+                        or gate.get("node_id") != node["id"]
+                        or gate.get("attempt") != node["attempt"]
+                        or gate.get("request_id") != request_id
+                        or gate.get("supervisor_session") != bound_session
+                    ):
+                        raise BoardError(4, "delivery_confirm_gate_mismatch: gate binding mismatch")
+
+                cleanup_nonce = t_journal.get("cleanup_nonce")
+                if t_journal.get("expect_confirm_journal"):
+                    if not os.path.isfile(journal_path):
+                        raise BoardError(4, "delivery_confirm_journal_missing: confirmation journal not found")
+                    c_journal = _read_json(journal_path, "delivery confirm journal")
+                    if not isinstance(c_journal, dict):
+                        raise BoardError(4, "delivery_confirm_journal_invalid: journal must be an object")
+                    _verify_proof_signature(c_journal, secret)
+                    if (
+                        c_journal.get("op") != "delivery-check-confirm"
+                        or c_journal.get("state") != "in_progress"
+                        or c_journal.get("task_id") != task
+                        or c_journal.get("node_id") != node["id"]
+                        or c_journal.get("attempt") != node["attempt"]
+                        or c_journal.get("request_id") != request_id
+                        or c_journal.get("supervisor_session") != bound_session
+                        or c_journal.get("cleanup_nonce") != cleanup_nonce
+                    ):
+                        raise BoardError(4, "delivery_confirm_journal_mismatch: journal binding mismatch")
+
+                orig_nonce = t_journal.get("op_nonce")
+                if not isinstance(orig_nonce, str) or not orig_nonce.strip():
+                    raise BoardError(4, "delivery_abort_journal_mismatch: missing op_nonce")
+                orig_nonce_path = _nonce_file_path(root, orig_nonce)
+                if not os.path.isfile(orig_nonce_path):
+                    raise BoardError(4, "delivery_abort_journal_mismatch: op_nonce record missing")
+                orig_nonce_rec = _read_json(orig_nonce_path, "nonce record")
+                if not (
+                    isinstance(orig_nonce_rec, dict)
+                    and orig_nonce_rec.get("state") == "in_progress"
+                    and orig_nonce_rec.get("op") == "delivery-check-abort"
+                    and orig_nonce_rec.get("task_id") == task
+                    and orig_nonce_rec.get("node_id") == node["id"]
+                    and orig_nonce_rec.get("attempt") == node["attempt"]
+                    and orig_nonce_rec.get("request_id") == request_id
+                    and orig_nonce_rec.get("pending_revision") == t_journal.get("prior_revision")
+                ):
+                    raise BoardError(4, "delivery_abort_journal_mismatch: op_nonce record invalid")
+
+                retry_nonce_path: str | None = None
+                if proof.get("nonce") == orig_nonce:
+                    _consume_nonce(
+                        root,
+                        orig_nonce,
+                        op="delivery-check-abort",
+                        task_id=task,
+                        node_id=node["id"],
+                        request_id=request_id,
+                        at=at,
+                        attempt=node["attempt"],
+                        pending_revision=t_journal.get("prior_revision"),
+                        state="in_progress",
+                        allow_in_progress_recovery=True,
+                    )
+                else:
+                    retry_nonce_path, _ = _consume_nonce(
+                        root,
+                        proof.get("nonce"),
+                        op="delivery-check-abort",
+                        task_id=task,
+                        node_id=node["id"],
+                        request_id=request_id,
+                        at=at,
+                        attempt=node["attempt"],
+                        pending_revision=board["revision"],
+                        state="in_progress",
+                    )
+
+                try:
+                    if receipt_path is not None and _chain_status(receipt_path, current_board_bytes) != "ok":
+                        _append_receipt(receipt_path, at, op, board["revision"], current_board_bytes)
+                except Exception:
+                    if retry_nonce_path:
+                        _rollback_nonce(retry_nonce_path)
+                    raise
+
+                _finalize_nonce(orig_nonce_path)
+                if retry_nonce_path:
+                    _finalize_nonce(retry_nonce_path)
+                if cleanup_nonce:
+                    try:
+                        c_nonce_path = _nonce_file_path(root, cleanup_nonce)
+                        if os.path.isfile(c_nonce_path):
+                            _finalize_nonce(c_nonce_path)
+                    except BoardError:
+                        pass
+                if os.path.exists(journal_path):
+                    _remove_gate_confirm(journal_path)
+                if os.path.exists(gate_path):
+                    _remove_gate_confirm(gate_path)
+                _remove_gate_confirm(t_journal_path)
+
+                if t_journal.get("is_stale_recovery"):
+                    _append_gate_event(
+                        root,
+                        "delivery_check_invalidated",
+                        task_id=task,
+                        node_id=node["id"],
+                        attempt=node["attempt"],
+                        request_id=dc["request_id"],
+                        reason=dc.get("abort_reason") or reason.strip(),
+                        rework=bool(t_journal.get("rework")),
+                    )
+                _append_gate_event(
+                    root,
+                    "delivery_check_aborted",
+                    task_id=task,
+                    node_id=node["id"],
+                    attempt=node["attempt"],
+                    request_id=dc["request_id"],
+                    reason=dc.get("abort_reason") or reason.strip(),
+                )
+                return board
+
+            prev_board_bytes = _board_bytes(root, board)
+            prior_revision = board["revision"]
+            prior_board_digest = hashlib.sha256(prev_board_bytes).hexdigest()
+            prior_receipts = _read_receipts(receipt_path) if receipt_path is not None else None
+            prior_receipt_tip = (
+                prior_receipts[-1].get("board_digest") if prior_receipts else None
+            )
+
+            expect_gate = os.path.isfile(gate_path)
+            expect_confirm_journal = os.path.isfile(journal_path)
+            cleanup_nonce: str | None = None
+            if expect_confirm_journal:
+                try:
+                    c_journal_data = _read_json(journal_path, "delivery confirm journal")
+                    if isinstance(c_journal_data, dict):
+                        cn_val = c_journal_data.get("cleanup_nonce")
+                        if isinstance(cn_val, str) and cn_val.strip():
+                            cleanup_nonce = cn_val.strip()
+                except BoardError:
+                    pass
 
             dc.pop("confirmed_at", None)
             dc.pop("released_at", None)
@@ -4365,6 +5072,53 @@ def _apply_op(
                 at,
                 project=root,
             )
+            intended_board_digest = hashlib.sha256(_canonical_bytes(board)).hexdigest()
+
+            abort_nonce_path, _ = _consume_nonce(
+                root,
+                proof.get("nonce"),
+                op="delivery-check-abort",
+                task_id=task,
+                node_id=node["id"],
+                request_id=request_id,
+                at=at,
+                attempt=node["attempt"],
+                pending_revision=prior_revision,
+                state="in_progress",
+                allow_in_progress_recovery=True,
+            )
+            t_journal_record = _sign_record(
+                {
+                    "schema": 1,
+                    "op": "delivery-check-abort",
+                    "state": "in_progress",
+                    "task_id": task,
+                    "node_id": node["id"],
+                    "attempt": node["attempt"],
+                    "request_id": request_id,
+                    "supervisor_session": bound_session,
+                    "prior_revision": prior_revision,
+                    "target_revision": board["revision"],
+                    "prior_board_digest": prior_board_digest,
+                    "intended_board_digest": intended_board_digest,
+                    "prior_receipt_tip": prior_receipt_tip,
+                    "target_receipt_op": "delivery-check-abort",
+                    "target_receipt_revision": board["revision"],
+                    "op_nonce": proof.get("nonce"),
+                    "cleanup_nonce": cleanup_nonce,
+                    "expect_gate": expect_gate,
+                    "expect_confirm_journal": expect_confirm_journal,
+                    "gate_path": os.path.relpath(gate_path, root) if expect_gate else None,
+                    "confirm_journal_path": os.path.relpath(journal_path, root)
+                    if expect_confirm_journal
+                    else None,
+                    "is_stale_recovery": bool(is_stale_recovery),
+                    "rework": bool(options.get("rework")),
+                    "authorized_at": at,
+                },
+                secret,
+            )
+            _write_gate_confirm(t_journal_path, t_journal_record)
 
             wrote_board = False
             rollback_ok = True
@@ -4387,24 +5141,28 @@ def _apply_op(
                     except OSError:
                         pass
                 if rollback_ok:
+                    try:
+                        _remove_gate_confirm(t_journal_path)
+                    except BoardError:
+                        pass
                     _rollback_nonce(abort_nonce_path)
-                # Gate, journal, and prior cleanup nonce were not deleted/finalized yet,
-                # so they remain preserved on write/receipt failure or failed rollback.
+                # Gate, journal, recovery journal, and prior cleanup nonce remain preserved
+                # when rollback fails so a later authenticated retry can recover.
                 raise
 
             _finalize_nonce(abort_nonce_path)
             if os.path.exists(journal_path):
-                try:
-                    journal_data = _read_json(journal_path, "delivery confirm journal")
-                    if isinstance(journal_data, dict) and journal_data.get("cleanup_nonce"):
-                        j_nonce_path = _nonce_file_path(root, journal_data.get("cleanup_nonce"))
+                if cleanup_nonce:
+                    try:
+                        j_nonce_path = _nonce_file_path(root, cleanup_nonce)
                         if os.path.isfile(j_nonce_path):
                             _finalize_nonce(j_nonce_path)
-                except BoardError:
-                    pass
+                    except BoardError:
+                        pass
                 _remove_gate_confirm(journal_path)
             if os.path.exists(gate_path):
                 _remove_gate_confirm(gate_path)
+            _remove_gate_confirm(t_journal_path)
 
             if is_stale_recovery:
                 _append_gate_event(
