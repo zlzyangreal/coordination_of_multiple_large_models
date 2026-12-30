@@ -121,13 +121,29 @@ def verify_gemini_planner_models(planner_models, resolved_model):
 
 
 def build_binding(kind, record, raw_message):
+    auth_block = record.get("authority") if isinstance(record.get("authority"), dict) else {}
+    commit = record.get("commit") or auth_block.get("head_after")
+    verified_attempt = (
+        record.get("verified_attempt")
+        if record.get("verified_attempt") is not None
+        else record.get("attempt")
+    )
+    node_id = record.get("node_id") or record.get("work_package")
+    task_id = record.get("task_id")
     binding = {
         "kind": kind,
         "request_id": record["request_id"],
-        "work_package": record.get("work_package"),
-        "attempt": record.get("attempt"),
+        "task_id": task_id,
+        "board_task": task_id,
+        "node_id": node_id,
+        "board_node": node_id,
+        "work_package": record.get("work_package") or node_id,
+        "attempt": verified_attempt,
+        "verified_attempt": verified_attempt,
         "artifact": record.get("produce_artifact") or record.get("artifact"),
         "artifact_sha256": record.get("produce_artifact_hash") or record.get("artifact_sha256"),
+        "commit": commit,
+        "head_commit": commit,
         "final_message_sha256": sha256_text(raw_message.rstrip()),
         "events_sha256": record.get("events_sha256"),
         "transcript_path": record.get("transcript_path"),
@@ -673,14 +689,26 @@ def reconcile_existing_intent(existing, runtime, client):
     phase = existing.get("phase")
     cid = existing.get("remote_session_id")
     old_nonce = existing.get("binding_nonce")
-    submitted = bool(existing.get("submitted_attempt"))
+    old_req = existing.get("request_id")
+    submitted_raw = existing.get("submitted_attempt")
 
-    if phase == "claimed" and not cid and not submitted:
+    # Positive pre-send evidence ONLY:
+    # - claimed phase with no remote_session_id and no submission marker (not True)
+    # - failed/interrupted with no remote_session_id and explicit submitted_attempt is False
+    if phase == "claimed" and not cid and submitted_raw is not True:
         return "never_sent", False
-    if phase in ("failed", "interrupted") and not cid and not submitted:
+    if phase in ("failed", "interrupted") and not cid and submitted_raw is False:
         return "never_sent", False
 
-    if (phase == "submitting" or submitted) and not cid:
+    # Missing submitted_attempt on non-claimed phases (or submitting / submitted_attempt=True)
+    # without cid is AMBIGUOUS and must reconcile against existing binding_nonce/request_id.
+    recovered_cid = False
+    if not cid:
+        if not old_nonce or not old_req:
+            raise DispatchClaimError(
+                "ambiguous_submission",
+                f"previous intent (phase={phase!r}) has no remote_session_id and lacks binding_nonce/request_id for reconciliation",
+            )
         try:
             found = ag.find_conversation_by_nonce(runtime, old_nonce, client=client)
         except ag.AntigravityError as exc:
@@ -688,15 +716,24 @@ def reconcile_existing_intent(existing, runtime, client):
         if not found.get("found"):
             raise DispatchClaimError(
                 "ambiguous_submission",
-                "previous submitting intent has no remote_session_id and no matching conversation was found",
+                f"previous intent (phase={phase!r}) has no remote_session_id and no matching conversation was found",
             )
+        tpath = found.get("transcript_path")
+        if tpath and os.path.isfile(tpath):
+            try:
+                raw_t = Path(tpath).read_text(encoding="utf-8", errors="replace")
+                if str(old_req) not in raw_t:
+                    raise DispatchClaimError(
+                        "ambiguous_submission",
+                        f"conversation matched nonce but not request_id {old_req}",
+                    )
+            except OSError:
+                pass
         cid = found["conversation_id"]
         existing["remote_session_id"] = cid
         existing["phase"] = "dispatched"
         # Fall through to inspect_conversation below, signaling caller to persist recovered cid
         recovered_cid = True
-    else:
-        recovered_cid = False
 
     if cid:
         try:
@@ -741,6 +778,7 @@ def claim_dispatch_intent(
     client,
     checkpoint_files=None,
     pre_snapshot=None,
+    expected_supersedes_intent_id=None,
 ):
     """Execute the shared atomic claim protocol for a Gemini dispatch."""
     ipath = intent_file_path(project, task_id, node_id)
@@ -749,6 +787,18 @@ def claim_dispatch_intent(
         supersedes_intent_id = None
         supersedes_request_id = None
         supersession_proof = None
+        if expected_supersedes_intent_id is not None:
+            if not os.path.isfile(ipath):
+                raise DispatchClaimError(
+                    "resume_intent_missing",
+                    f"active intent {expected_supersedes_intent_id} not found at {ipath}",
+                )
+            cur_active = read_intent_file(ipath)
+            if cur_active.get("intent_id") != expected_supersedes_intent_id:
+                raise DispatchClaimError(
+                    "intent_superseded",
+                    f"active intent {cur_active.get('intent_id')!r} != expected resume intent {expected_supersedes_intent_id!r}",
+                )
         if os.path.isfile(ipath):
             existing = read_intent_file(ipath)
             if existing.get("request_id") == request_id:
@@ -788,6 +838,7 @@ def claim_dispatch_intent(
             "supersedes_intent_id": supersedes_intent_id,
             "supersedes_request_id": supersedes_request_id,
             "supersession_proof": supersession_proof,
+            "resumed_from_intent": expected_supersedes_intent_id,
             "termination_proof": None,
             "submitted_attempt": False,
             "phase": "claimed",
@@ -1297,6 +1348,15 @@ def main():
     intent_obj = None
     dispatch_task_id = args.task_id or "_standalone"
     dispatch_node_id = args.node_id or args.work_package or request_id
+    if resume_intent_obj is not None:
+        if args.task_id and str(args.task_id) != str(resume_intent_obj.get("task_id") or ""):
+            print(f"[FAIL] --task-id {args.task_id!r} does not match resume intent task_id {resume_intent_obj.get('task_id')!r}", file=sys.stderr)
+            return 4
+        if args.node_id and str(args.node_id) != str(resume_intent_obj.get("node_id") or ""):
+            print(f"[FAIL] --node-id {args.node_id!r} does not match resume intent node_id {resume_intent_obj.get('node_id')!r}", file=sys.stderr)
+            return 4
+        dispatch_task_id = resume_intent_obj.get("task_id") or dispatch_task_id
+        dispatch_node_id = resume_intent_obj.get("node_id") or dispatch_node_id
 
     # Compute exact runner-owned bookkeeping paths so all other files under
     # _work/dispatch, _work/calls, and _work/agents/gemini remain monitored.
@@ -1320,6 +1380,10 @@ def main():
         runner_owned_abs.append(os.path.abspath(args.ledger))
     if output:
         runner_owned_abs.append(output)
+    if resume_intent_obj is not None and resume_intent_obj.get("request_id"):
+        runner_owned_abs.append(
+            intent_history_path(project, dispatch_task_id, resume_intent_obj["request_id"])
+        )
     if adopt_intent_path:
         runner_owned_abs.append(adopt_intent_path)
     if adopt_intent_lock:
@@ -1340,11 +1404,12 @@ def main():
     initial_checkpoint = collect_checkpoint_files(cwd, allowed_paths) if role == "produce" else {}
     if not is_probe and not args.poll_conversation:
         try:
+            claim_attempt = int(resume_intent_obj["attempt"]) if (resume_intent_obj and resume_intent_obj.get("attempt") is not None) else args.attempt
             intent_path, intent_lock, intent_obj = claim_dispatch_intent(
                 project,
                 dispatch_task_id,
                 dispatch_node_id,
-                attempt=args.attempt,
+                attempt=claim_attempt,
                 resolved_model=resolved_model,
                 resolved_effort=resolved_effort,
                 request_id=request_id,
@@ -1356,6 +1421,7 @@ def main():
                 client=client,
                 checkpoint_files=initial_checkpoint,
                 pre_snapshot=pre_snapshot,
+                expected_supersedes_intent_id=resume_intent_obj["intent_id"] if resume_intent_obj else None,
             )
         except DispatchClaimError as exc:
             print(f"[FAIL] dispatch claim blocked ({exc.code}): {exc.message}", file=sys.stderr)
@@ -1559,6 +1625,25 @@ def main():
             if not err:
                 err = "declared produce artifact was not created"
 
+    head_after = None
+    if role == "produce" and head_before:
+        if common:
+            head_after = common.git_output(cwd, "rev-parse", "HEAD")
+        else:
+            rc_ha, out_ha, _ = _git_run(cwd, "rev-parse", "HEAD")
+            head_after = out_ha.strip() if rc_ha == 0 else None
+
+    auth_task_id = (
+        intent_obj.get("task_id")
+        if intent_obj
+        else (resume_intent_obj.get("task_id") if resume_intent_obj else None)
+    )
+    auth_node_id = (
+        intent_obj.get("node_id")
+        if intent_obj
+        else (resume_intent_obj.get("node_id") if resume_intent_obj else None)
+    )
+    auth_request_id = (intent_obj.get("request_id") if intent_obj else None) or request_id
     verified_attempt = (
         int(intent_obj["attempt"])
         if intent_obj and intent_obj.get("attempt") is not None
@@ -1579,19 +1664,23 @@ def main():
     )
 
     record = {
-        "request_id": request_id,
+        "request_id": auth_request_id,
         "protocol_version": 2,
         "status": status,
         "ephemeral": is_probe,
         "role": role,
         "role_source": role_source,
         "task_owner": task_owner,
+        "task_id": auth_task_id,
+        "node_id": auth_node_id,
         "milestone": args.milestone,
-        "work_package": args.work_package,
+        "work_package": auth_node_id or args.work_package,
         "attempt": verified_attempt,
+        "verified_attempt": verified_attempt,
         "produce_request_id": args.produce_request_id,
         "produce_artifact": os.path.abspath(args.produce_artifact) if args.produce_artifact else None,
         "produce_artifact_hash": produced_hash,
+        "commit": head_after,
         "started_at": started_iso,
         "finished_at": finished_iso,
         "duration_s": duration,
@@ -1634,7 +1723,7 @@ def main():
         "envelope_path": os.path.abspath(args.envelope) if args.envelope else None,
         "envelope_sha256": common.sha256_file(args.envelope) if (common and args.envelope and os.path.isfile(args.envelope)) else None,
         "artifact": env_info.get("artifact") if env_info else None,
-        "artifact_sha256": env_info.get("version_hash") if env_info else None,
+        "artifact_sha256": produced_hash if role == "produce" else (env_info.get("version_hash") if env_info else None),
         "budget": budget_info,
         "schema_path": os.path.abspath(args.schema) if args.schema else None,
         "schema_valid": schema_valid,
@@ -1647,6 +1736,7 @@ def main():
         "caller_workspace": common.workspace_identity(project) if common else None,
         "authority": {
             "head_before": head_before,
+            "head_after": head_after,
             "scope_violation": scope_violation,
             "checkpoint_files": trusted_checkpoint_out,
             "allow_commit": bool(args.allow_commit),
@@ -1655,55 +1745,87 @@ def main():
         "dispatch_intent": {
             "intent_id": intent_obj.get("intent_id") if intent_obj else None,
             "intent_path": intent_path,
-            "task_id": dispatch_task_id if intent_obj else None,
-            "node_id": dispatch_node_id if intent_obj else None,
+            "task_id": auth_task_id if intent_obj else None,
+            "node_id": auth_node_id if intent_obj else None,
             "attempt": verified_attempt if intent_obj else None,
             "supersedes_intent_id": intent_obj.get("supersedes_intent_id") if intent_obj else None,
             "supersedes_request_id": intent_obj.get("supersedes_request_id") if intent_obj else None,
             "supersession_proof": intent_obj.get("supersession_proof") if intent_obj else None,
             "termination_proof": intent_obj.get("termination_proof") if intent_obj else None,
-            "resumed_from_intent": resume_intent_obj.get("intent_id") if resume_intent_obj else None,
+            "resumed_from_intent": (
+                intent_obj.get("resumed_from_intent")
+                if intent_obj and intent_obj.get("resumed_from_intent")
+                else (resume_intent_obj.get("intent_id") if resume_intent_obj else None)
+            ),
         } if (intent_obj or resume_intent_obj) else None,
         "error": err,
     }
+
+    # Verify and transition ownership of the active intent under lock BEFORE publishing
+    # any runner binding or canonical success record. If the intent update rejects the
+    # publisher, fail closed and never publish an ok record.
+    if intent_path and intent_lock and intent_obj:
+        final_phase = "recorded" if status == "ok" else ("interrupted" if status in ("timeout", "incomplete") else "failed")
+        intent_updates = {
+            "phase": final_phase,
+            "error_code": status if status != "ok" else None,
+            "blocked_reason": err if status != "ok" else None,
+        }
+        if status == "ok" and not scope_violation:
+            intent_updates["checkpoint_files"] = post_checkpoint
+            intent_updates["known_partial_files"] = post_checkpoint
+        try:
+            intent_obj = update_intent_phase(
+                intent_path,
+                intent_lock,
+                intent_updates,
+                expected_intent_id=intent_obj["intent_id"],
+                expected_request_id=auth_request_id,
+                expected_phases=("claimed", "submitting", "dispatched", "completed"),
+            )
+        except DispatchClaimError as exc:
+            status = "failed"
+            err = f"{exc.code}: {exc.message}" if not err else f"{err}; {exc.code}: {exc.message}"
+            record["status"] = "failed"
+            record["error"] = err
+            record["exit_code"] = 1
+            record["produce_artifact_hash"] = None
+            if role == "produce":
+                record["artifact_sha256"] = None
+            fail_ev = {"type": "error", "at": now_iso(), "code": exc.code, "message": exc.message, "request_id": auth_request_id}
+            with open(events_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(fail_ev, ensure_ascii=False) + "\n")
+            print(f"[FAIL] final intent ownership verification rejected publisher ({exc.code}): {exc.message}", file=sys.stderr)
+
     if role in REVIEW_ROLES and status == "ok" and result_obj is not None:
         binding = build_binding("review", record, raw_message or "")
-        binding_path = os.path.join(calls_dir, f"{request_id}.binding.json")
-        with open(binding_path, "w", encoding="utf-8") as fh:
-            json.dump(binding, fh, ensure_ascii=False, indent=2)
+        binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
+        atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
         record["runner_binding_path"] = os.path.abspath(binding_path)
         record["runner_binding_sha256"] = binding["binding_sha256"]
     elif role == "produce" and status == "ok" and not scope_violation:
         # The raw transcript is authoritative for the Gemini production binding.
         record["transcript_sha256"] = transcript_hash
         binding = build_binding("produce", record, raw_message or "")
-        binding_path = os.path.join(calls_dir, f"{request_id}.binding.json")
-        with open(binding_path, "w", encoding="utf-8") as fh:
-            json.dump(binding, fh, ensure_ascii=False, indent=2)
+        binding_path = os.path.join(calls_dir, f"{auth_request_id}.binding.json")
+        atomic_write(binding_path, json.dumps(binding, ensure_ascii=False, indent=2) + "\n")
         record["runner_binding_path"] = os.path.abspath(binding_path)
         record["runner_binding_sha256"] = binding["binding_sha256"]
 
     if not args.no_ledger:
         try:
-            note = f"role={role} {request_id} {status} gemini"
+            note = f"role={role} {auth_request_id} {status} gemini"
             with open(args.ledger, "a", encoding="utf-8") as fh:
                 fh.write(f"\n| {finished_iso} | {note} |\n")
             record["quota_ledger"] = os.path.abspath(args.ledger)
         except OSError:
             record["quota_ledger"] = None
-    if role == "produce" and head_before:
-        if common:
-            after = common.git_output(cwd, "rev-parse", "HEAD")
-        else:
-            rc_ha, out_ha, _ = _git_run(cwd, "rev-parse", "HEAD")
-            after = out_ha.strip() if rc_ha == 0 else None
-        record["authority"]["head_after"] = after
     if not is_probe:
         try:
             agent_sessions.update_session(
                 project,
                 "gemini",
-                request_id=request_id,
+                request_id=auth_request_id,
                 role=role,
                 requested_model=args.model or "auto",
                 resolved_model=resolved_model,
@@ -1721,29 +1843,7 @@ def main():
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[WARN] agent_sessions update failed: {exc}", file=sys.stderr)
-    with open(record_path, "w", encoding="utf-8") as fh:
-        json.dump(record, fh, ensure_ascii=False, indent=2)
-    if intent_path and intent_lock and intent_obj:
-        final_phase = "recorded" if status == "ok" else ("interrupted" if status in ("timeout", "incomplete") else "failed")
-        intent_updates = {
-            "phase": final_phase,
-            "error_code": status if status != "ok" else None,
-            "blocked_reason": err if status != "ok" else None,
-        }
-        if status == "ok" and not scope_violation:
-            intent_updates["checkpoint_files"] = post_checkpoint
-            intent_updates["known_partial_files"] = post_checkpoint
-        try:
-            update_intent_phase(
-                intent_path,
-                intent_lock,
-                intent_updates,
-                expected_intent_id=intent_obj["intent_id"],
-                expected_request_id=request_id,
-                expected_phases=("claimed", "submitting", "dispatched", "completed"),
-            )
-        except DispatchClaimError as exc:
-            print(f"[WARN] final intent update skipped ({exc.code}): {exc.message}", file=sys.stderr)
+    atomic_write(record_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
     if reserved and review_budget:
         review_budget.finalize(project, request_id)
     print(json.dumps(record, ensure_ascii=False))
