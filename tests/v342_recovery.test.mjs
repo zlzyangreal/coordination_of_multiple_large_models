@@ -1177,7 +1177,7 @@ wrapper_py = os.path.join(${JSON.stringify(tmp)}, "run_gpt_wrapper.py")
 with open(wrapper_py, "w", encoding="utf-8") as fh:
     fh.write(
         "import os, sys\\n"
-        "sys.path.insert(0, os.path.join(os.getcwd(), 'scripts'))\\n"
+        f"sys.path.insert(0, {os.path.join(os.getcwd(), 'scripts')!r})\\n"
         "import run_gpt\\n"
         "run_gpt.resolve_codex = lambda: sys.executable\\n"
         "run_gpt.codex_version = lambda _p: 'codex-stub 1.0'\\n"
@@ -1217,7 +1217,7 @@ proc = subprocess.run(
         "--calls-dir", calls_dir,
         "--no-ledger",
     ],
-    cwd=os.getcwd(),
+    cwd=proj,
     env=sub_env,
     capture_output=True,
     text=True,
