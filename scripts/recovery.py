@@ -27,6 +27,7 @@ import gate_common  # noqa: E402
 import orchestration  # noqa: E402
 import run_gemini  # noqa: E402
 import run_gpt  # noqa: E402
+import validate_result  # noqa: E402
 
 SCHEMA = 1
 PRODUCTION_OWNER = "gemini"
@@ -102,6 +103,38 @@ def recover_lock_path(project: str | os.PathLike[str]) -> Path:
 
 def recover_state_path(project: str | os.PathLike[str], task_id: str) -> Path:
     return dispatch_root(project) / str(task_id) / "recover_state.json"
+
+
+def _runner_pid_path(project: str | os.PathLike[str], task_id: str, node_id: str) -> Path:
+    return dispatch_root(project) / str(task_id) / f"{node_id}.runner.json"
+
+
+def _is_launched_runner_alive(
+    project: str | os.PathLike[str],
+    task_id: str,
+    node: dict[str, Any],
+    *,
+    is_pid_alive_fn: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Return True if a background runner launched by recovery for this node/attempt is still alive."""
+    rpath = _runner_pid_path(project, task_id, str(node.get("id") or ""))
+    if not rpath.is_file():
+        return False
+    try:
+        info = _read_json(rpath)
+    except Exception:  # noqa: BLE001
+        return False
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if info.get("attempt") is not None and node.get("attempt") is not None:
+        try:
+            if int(info["attempt"]) != int(node["attempt"]):
+                return False
+        except (TypeError, ValueError):
+            return False
+    alive_fn = is_pid_alive_fn or run_gpt.is_pid_alive
+    return bool(alive_fn(pid))
 
 
 def _try_reclaim_stale_lock(
@@ -1466,6 +1499,222 @@ def _reconcile_recorded_against_board(
     return "skip"
 
 
+def _load_canonical_call_record(proj: str, req_id: str | None) -> dict[str, Any] | None:
+    """Load the raw canonical runner record from _work/calls/<request_id>.json."""
+    if not req_id:
+        return None
+    call_path = os.path.join(proj, "_work", "calls", f"{req_id}.json")
+    if not os.path.isfile(call_path):
+        return None
+    return _read_json(call_path)
+
+
+def _verify_git_commit_binding(
+    proj: str,
+    commit: str,
+    base_head: str | None = None,
+) -> tuple[bool, str | None]:
+    """Verify post-call commit exists in git and descends from base_head when proj is a git repo."""
+    git_probe = subprocess.run(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if git_probe.returncode != 0:
+        return True, None
+    obj_probe = subprocess.run(
+        ["git", "cat-file", "-t", commit],
+        cwd=proj,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if obj_probe.returncode != 0 or obj_probe.stdout.strip() != "commit":
+        return False, f"post-call commit {commit!r} does not resolve to a git commit"
+    if base_head and commit.strip() != base_head.strip():
+        anc_probe = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", base_head.strip(), commit.strip()],
+            cwd=proj,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if anc_probe.returncode != 0:
+            return False, f"post-call commit {commit[:12]} is not a descendant of base_head {base_head[:12]}"
+    return True, None
+
+
+def _materialize_gpt_review_call(
+    proj: str,
+    task_id: str,
+    board: dict[str, Any],
+    node: dict[str, Any],
+    intent: dict[str, Any],
+    req_id: str,
+    attempt_num: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate finished GPT turn envelope/result and materialize canonical call & binding records."""
+    env_ref = (
+        intent.get("envelope_path")
+        or intent.get("envelope")
+        or node.get("envelope_path")
+        or node.get("envelope")
+    )
+    res_ref = (
+        intent.get("result_path")
+        or node.get("result_path")
+        or os.path.join(proj, "_work", "review", req_id, "result.json")
+    )
+    schema_ref = next(
+        (
+            cand
+            for cand in (
+                intent.get("schema_path"),
+                intent.get("schema") if isinstance(intent.get("schema"), str) else None,
+                node.get("schema_path"),
+                node.get("schema") if isinstance(node.get("schema"), str) else None,
+                validate_result.DEFAULT_SCHEMA,
+            )
+            if isinstance(cand, str) and cand.strip()
+        ),
+        validate_result.DEFAULT_SCHEMA,
+    )
+    if not env_ref or not res_ref:
+        return None, {
+            "status": "outstanding",
+            "reason": f"missing envelope_path/result_path for GPT review recovery ({req_id})",
+        }
+
+    env_abs = env_ref if os.path.isabs(str(env_ref)) else os.path.abspath(os.path.join(proj, str(env_ref)))
+    res_abs = res_ref if os.path.isabs(str(res_ref)) else os.path.abspath(os.path.join(proj, str(res_ref)))
+    schema_abs = (
+        schema_ref
+        if os.path.isabs(str(schema_ref))
+        else os.path.abspath(os.path.join(proj, str(schema_ref)))
+    )
+    if not os.path.isfile(env_abs) or not os.path.isfile(res_abs):
+        return None, {
+            "status": "outstanding",
+            "reason": f"envelope or result file missing for GPT review recovery ({req_id})",
+        }
+
+    try:
+        result_data, errors, _warnings = validate_result.validate_files(
+            res_abs, schema_path=schema_abs, envelope_path=env_abs
+        )
+        env = validate_result.load_envelope(env_abs)
+    except (OSError, ValueError, TypeError) as exc:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review validation failed for {req_id}: {exc}",
+        }
+    if errors or not isinstance(result_data, dict):
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review schema/envelope validation failed for {req_id}: {'; '.join(errors[:5])}",
+        }
+    if result_data.get("request_id") != req_id:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review result request_id {result_data.get('request_id')!r} != {req_id!r}",
+        }
+
+    nodes_by_id = {n["id"]: n for n in board.get("nodes", []) if isinstance(n, dict) and n.get("id")}
+    producer = nodes_by_id.get(node.get("reviews") or "")
+    work_package = str((producer or {}).get("id") or env.get("board_node") or node.get("id") or "")
+    prod_attempt = producer.get("attempt") if producer else attempt_num
+    produce_req_id = str(env.get("produce_request_id") or "").strip()
+    if not produce_req_id:
+        return None, {
+            "status": "blocked",
+            "code": "evidence_invalid",
+            "reason": f"GPT review envelope {env_abs} lacks produce_request_id",
+        }
+
+    model = str(intent.get("model") or (node.get("assignee") or {}).get("model") or "gpt-5.4")
+    res_sha = _sha256_file(res_abs)
+    env_sha = _sha256_file(env_abs)
+    art_sha = str(result_data.get("artifact_hash") or "").lower()
+    calls_dir = os.path.join(proj, "_work", "calls")
+    os.makedirs(calls_dir, exist_ok=True)
+    binding_path = os.path.join(calls_dir, f"{req_id}.binding.json")
+    call_path = os.path.join(calls_dir, f"{req_id}.json")
+    now_ts = _now_iso()
+
+    binding = {
+        "review_request_id": req_id,
+        "produce_request_id": produce_req_id,
+        "work_package": work_package,
+        "board_task": str(task_id),
+        "board_node": work_package,
+        "attempt": prod_attempt,
+        "schema_valid": True,
+        "artifact": env.get("artifact"),
+        "artifact_sha256": art_sha,
+        "evidence_id": env.get("evidence_id"),
+        "evidence_sha256": env.get("evidence_sha256"),
+        "envelope_sha256": env_sha,
+        "result_sha256": res_sha,
+        "final_message_sha256": hashlib.sha256(b"").hexdigest(),
+        "events_sha256": None,
+        "rollout_path": intent.get("rollout_path"),
+        "rollout_offset": intent.get("rollout_offset", 0),
+        "thread_id": intent.get("remote_session_id"),
+        "model": model,
+        "nonce": intent.get("binding_nonce"),
+        "started_at": intent.get("created_at") or now_ts,
+        "finished_at": now_ts,
+    }
+    binding["binding_sha256"] = hashlib.sha256(
+        run_gpt.canonical_json(binding).encode("utf-8")
+    ).hexdigest()
+    _atomic_write_json(binding_path, binding)
+
+    call = {
+        "request_id": req_id,
+        "protocol_version": 2,
+        "status": "ok",
+        "ephemeral": False,
+        "role": "review",
+        "task_owner": REVIEW_OWNER,
+        "lane": "codex",
+        "model": model,
+        "model_verified": True,
+        "milestone": env.get("milestone") or node.get("milestone") or intent.get("milestone"),
+        "work_package": work_package,
+        "board_task": str(task_id),
+        "board_node": work_package,
+        "attempt": prod_attempt,
+        "intent_id": intent.get("intent_id"),
+        "produce_request_id": produce_req_id,
+        "binding_nonce": intent.get("binding_nonce"),
+        "thread_id": intent.get("remote_session_id"),
+        "rollout_path": intent.get("rollout_path"),
+        "rollout_offset": intent.get("rollout_offset", 0),
+        "result_path": res_abs,
+        "result_sha256": res_sha,
+        "envelope_path": env_abs,
+        "envelope_sha256": env_sha,
+        "artifact": env.get("artifact"),
+        "artifact_sha256": art_sha,
+        "evidence_id": env.get("evidence_id"),
+        "evidence_sha256": env.get("evidence_sha256"),
+        "schema_path": schema_abs,
+        "schema_valid": True,
+        "started_at": intent.get("created_at") or now_ts,
+        "finished_at": now_ts,
+        "runner_binding_path": os.path.abspath(binding_path),
+        "runner_binding_sha256": binding["binding_sha256"],
+    }
+    _atomic_write_json(call_path, call)
+    return call, None
+
+
 def _collect_and_writeback(
     proj: str,
     task_id: str,
@@ -1497,7 +1746,18 @@ def _collect_and_writeback(
                         _atomic_write_json(ipath, cur)
         return cres
 
-    call = gate_common.find_attempt(proj, str(req_id)) if req_id else None
+    fresh_board = orchestration.load_board(proj, task_id)
+    fresh_node = next((n for n in fresh_board.get("nodes", []) if n.get("id") == nid), node)
+    rev = int(fresh_board.get("revision") or 0)
+
+    if kind in ("work", "integrate") and fresh_node.get("status") in ("review", "done"):
+        prod_req = (fresh_node.get("result") or {}).get("produce_request_id") or (fresh_node.get("result") or {}).get("child_session")
+        if prod_req == req_id or fresh_node.get("status") == "done":
+            return {"status": "collected", "recorded": True}
+    if kind == "review" and fresh_node.get("status") == "done" and (fresh_node.get("review") or {}).get("request_id") == req_id:
+        return {"status": "collected", "recorded": True}
+
+    call = _load_canonical_call_record(proj, str(req_id) if req_id else None)
     if call is None and owner == PRODUCTION_OWNER and intent.get("remote_session_id"):
         # Attempt bounded poll/collect only when required produce/review args exist.
         cmd = [
@@ -1526,31 +1786,88 @@ def _collect_and_writeback(
         proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return {"status": "outstanding", "reason": f"run_gemini poll exited {proc.returncode}"}
-        call = gate_common.find_attempt(proj, str(req_id))
+        call = _load_canonical_call_record(proj, str(req_id) if req_id else None)
+
+    if call is None and owner == REVIEW_OWNER and kind == "review" and req_id:
+        call, mat_err = _materialize_gpt_review_call(
+            proj, task_id, fresh_board, fresh_node, intent, str(req_id), attempt_num
+        )
+        if mat_err is not None:
+            return mat_err
 
     if not call:
         return {"status": "outstanding", "reason": f"call record missing for {req_id}"}
+    if req_id and call.get("request_id") and call.get("request_id") != req_id:
+        return {"status": "blocked", "code": "evidence_invalid", "reason": f"call record request_id {call.get('request_id')!r} != {req_id!r}"}
     if call.get("status") != "ok":
         return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} status is {call.get('status')!r}"}
-    if (call.get("authority") or {}).get("scope_violation"):
+    auth_block = call.get("authority") if isinstance(call.get("authority"), dict) else {}
+    if auth_block.get("scope_violation"):
         return {"status": "blocked", "code": "scope_violation", "reason": f"call {req_id} had scope_violation"}
 
-    fresh_board = orchestration.load_board(proj, task_id)
-    fresh_node = next((n for n in fresh_board.get("nodes", []) if n.get("id") == nid), node)
-    rev = int(fresh_board.get("revision") or 0)
-
     if kind in ("work", "integrate"):
-        if fresh_node.get("status") in ("review", "done"):
-            prod_req = (fresh_node.get("result") or {}).get("produce_request_id")
-            if prod_req == req_id or fresh_node.get("status") == "done":
-                return {"status": "collected", "recorded": True}
         if fresh_node.get("status") == "running" and fresh_node.get("attempt") == attempt_num:
+            call_owner = call.get("task_owner") or call.get("owner")
+            if call_owner and call_owner != PRODUCTION_OWNER:
+                return {"status": "blocked", "code": "owner_mismatch", "reason": f"call {req_id} owner is {call_owner!r}"}
+            if call.get("role") and call.get("role") != "produce":
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} role is {call.get('role')!r}"}
+
+            disp = call.get("dispatch_intent") if isinstance(call.get("dispatch_intent"), dict) else {}
+            call_intent_id = disp.get("intent_id") or call.get("intent_id")
+            if intent.get("intent_id") and call_intent_id and call_intent_id != intent.get("intent_id"):
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} intent_id mismatch"}
+            call_task = disp.get("task_id") or call.get("task_id")
+            if call_task and str(call_task) != str(task_id):
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} task_id mismatch"}
+            call_node = disp.get("node_id") or call.get("node_id")
+            if call_node and str(call_node) != nid:
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} node_id mismatch"}
+            call_attempt = (
+                call.get("verified_attempt")
+                if call.get("verified_attempt") is not None
+                else (disp.get("attempt") if disp.get("attempt") is not None else call.get("attempt"))
+            )
+            if attempt_num is not None and call_attempt is not None and int(call_attempt) != int(attempt_num):
+                return {"status": "blocked", "code": "evidence_old_attempt", "reason": f"call {req_id} attempt mismatch"}
+            if intent.get("binding_nonce") and call.get("binding_nonce") and call.get("binding_nonce") != intent.get("binding_nonce"):
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} binding_nonce mismatch"}
+            if intent.get("remote_session_id") and call.get("conversation_id") and call.get("conversation_id") != intent.get("remote_session_id"):
+                return {"status": "blocked", "code": "evidence_invalid", "reason": f"call {req_id} conversation_id mismatch"}
+
+            call_cwd = call.get("cwd")
+            if call_cwd and os.path.abspath(str(call_cwd)) != os.path.abspath(proj):
+                return {"status": "blocked", "code": "workspace_mismatch", "reason": f"call {req_id} cwd mismatch"}
+            call_ws = call.get("workspace")
+            if isinstance(call_ws, dict) and call_ws.get("root"):
+                expected_ws = (gate_common.workspace_identity(proj) or {}).get("root") or proj
+                if os.path.abspath(str(call_ws["root"])) != os.path.abspath(str(expected_ws)):
+                    return {"status": "blocked", "code": "workspace_mismatch", "reason": f"call {req_id} workspace mismatch"}
+            head_before = auth_block.get("head_before")
+            if intent.get("base_head") and head_before and str(head_before).strip() != str(intent["base_head"]).strip():
+                return {"status": "blocked", "code": "head_mismatch", "reason": f"call {req_id} head_before != intent base_head"}
+
             artifact = call.get("produce_artifact") or (
                 (_node_allowed_paths(proj, fresh_node, intent) or [None])[0]
             )
-            commit = call.get("head_after") or intent.get("base_head")
+            commit = call.get("commit") or auth_block.get("head_after")
             if not artifact or not commit:
-                return {"status": "outstanding", "reason": f"missing artifact/commit for board result writeback ({req_id})"}
+                return {"status": "blocked", "code": "evidence_missing", "reason": f"missing artifact or post-call commit/head_after for board result writeback ({req_id})"}
+
+            commit_ok, commit_err = _verify_git_commit_binding(
+                proj, str(commit), base_head=intent.get("base_head")
+            )
+            if not commit_ok:
+                return {"status": "blocked", "code": "evidence_invalid", "reason": commit_err or "invalid post-call commit"}
+
+            expected_art_hash = call.get("produce_artifact_hash")
+            if expected_art_hash:
+                art_abs = artifact if os.path.isabs(str(artifact)) else os.path.join(proj, str(artifact))
+                if not os.path.isfile(art_abs):
+                    return {"status": "blocked", "code": "evidence_missing", "reason": f"produce artifact missing: {artifact}"}
+                if _sha256_file(art_abs).lower() != str(expected_art_hash).lower():
+                    return {"status": "blocked", "code": "evidence_stale", "reason": f"produce artifact hash mismatch for {artifact}"}
+
             child_model = (fresh_node.get("assignee") or {}).get("model") or call.get("model")
             orchestration.apply_op(
                 "result",
@@ -1561,30 +1878,44 @@ def _collect_and_writeback(
                 node=nid,
                 summary=f"Recovered {req_id}",
                 artifact=artifact,
-                commit=commit,
+                commit=str(commit),
                 child_session=req_id,
                 child_model=child_model,
             )
     elif kind == "review":
         if not call.get("schema_valid"):
             return {"status": "blocked", "code": "evidence_invalid", "reason": f"review call {req_id} is not schema_valid"}
-        if fresh_node.get("status") == "done" and (fresh_node.get("review") or {}).get("request_id") == req_id:
-            return {"status": "collected", "recorded": True}
         if fresh_node.get("status") == "running":
-            env_path = call.get("envelope")
-            res_path = call.get("result_path") or call.get("output")
-            if not env_path or not res_path:
-                return {"status": "outstanding", "reason": f"missing envelope/result_path for board review writeback ({req_id})"}
-            orchestration.apply_op(
-                "review",
-                proj,
-                task_id,
-                expected_revision=rev,
-                receipts=receipts_rel,
-                node=nid,
-                envelope=env_path,
-                result=res_path,
+            env_path = (
+                call.get("envelope_path")
+                or call.get("envelope")
+                or intent.get("envelope_path")
+                or intent.get("envelope")
+                or fresh_node.get("envelope_path")
+                or fresh_node.get("envelope")
             )
+            res_path = (
+                call.get("result_path")
+                or call.get("output")
+                or intent.get("result_path")
+                or fresh_node.get("result_path")
+            )
+            if not env_path or not res_path:
+                return {"status": "outstanding", "reason": f"missing envelope_path/result_path for board review writeback ({req_id})"}
+            try:
+                orchestration.apply_op(
+                    "review",
+                    proj,
+                    task_id,
+                    expected_revision=rev,
+                    receipts=receipts_rel,
+                    node=nid,
+                    request_id=str(req_id),
+                    envelope_file=env_path,
+                    result_file=res_path,
+                )
+            except orchestration.BoardError as exc:
+                return {"status": "blocked", "code": "review_writeback_failed", "reason": str(exc)}
 
     lpath = run_gemini.intent_lock_path(proj, task_id, nid)
     ipath = run_gemini.intent_file_path(proj, task_id, nid)
@@ -1598,6 +1929,67 @@ def _collect_and_writeback(
     return {"status": "collected", "recorded": True}
 
 
+def _launch_runner_nonblocking(
+    proj: str,
+    task_id: str,
+    node: dict[str, Any],
+    owner: str,
+    cmd: list[str],
+    *,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Launch a runner subprocess without blocking recovery or holding recover.lock."""
+    nid = str(node["id"])
+    attempt_val = node.get("attempt") or 1
+    ddir = dispatch_root(proj) / str(task_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+    log_path = ddir / f"{nid}.a{attempt_val}.{owner}.runner.log"
+    popen_kwargs: dict[str, Any] = {
+        "cwd": proj,
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    with open(log_path, "ab") as log_fh:
+        popen_kwargs["stdout"] = log_fh
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    _atomic_write_json(
+        _runner_pid_path(proj, task_id, nid),
+        {
+            "pid": proc.pid,
+            "task_id": str(task_id),
+            "node_id": nid,
+            "attempt": attempt_val,
+            "owner": owner,
+            "log_path": str(log_path),
+            "started_at": _now_iso(),
+        },
+    )
+    rc = proc.poll()
+    if rc is None:
+        res: dict[str, Any] = {"in_flight": True, "pid": proc.pid, "log_path": str(log_path)}
+        if thread_id:
+            res["thread_id"] = thread_id
+        return res
+    if rc != 0:
+        tail = ""
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-240:]
+        except OSError:
+            pass
+        return {
+            "blocked": True,
+            "code": "runner_failed",
+            "reason": f"{os.path.basename(cmd[1])} exited {rc}: {tail}",
+        }
+    res = {"in_flight": False, "pid": proc.pid, "log_path": str(log_path)}
+    if thread_id:
+        res["thread_id"] = thread_id
+    return res
+
+
 def _default_dispatch_runner(
     proj: str,
     task_id: str,
@@ -1608,7 +2000,7 @@ def _default_dispatch_runner(
     *,
     is_restart: bool = False,
 ) -> dict[str, Any]:
-    """Invoke supported runner/board operations when dispatch_fn is not injected, or block cleanly."""
+    """Claim board node and launch supported runner non-blockingly, or block cleanly."""
     nid = str(node["id"])
     kind = node.get("kind")
     owner = REVIEW_OWNER if kind == "review" else PRODUCTION_OWNER
@@ -1674,18 +2066,28 @@ def _default_dispatch_runner(
         ]
         if is_restart and intent and intent.get("intent_id"):
             cmd.extend(["--resume-intent", str(intent["intent_id"])])
-        proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            return {
-                "blocked": True,
-                "code": "runner_failed",
-                "reason": f"run_gemini.py exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
-            }
-        return {"in_flight": False}
+        return _launch_runner_nonblocking(proj, task_id, node, owner, cmd)
 
     # REVIEW_OWNER (GPT)
-    env_path = node.get("envelope") or (intent or {}).get("envelope")
-    schema_path = node.get("schema") or (intent or {}).get("schema")
+    env_path = (
+        node.get("envelope_path")
+        or node.get("envelope")
+        or (intent or {}).get("envelope_path")
+        or (intent or {}).get("envelope")
+    )
+    schema_path = next(
+        (
+            cand
+            for cand in (
+                node.get("schema_path"),
+                node.get("schema") if isinstance(node.get("schema"), str) else None,
+                (intent or {}).get("schema_path"),
+                (intent or {}).get("schema") if isinstance((intent or {}).get("schema"), str) else None,
+            )
+            if isinstance(cand, str) and cand.strip()
+        ),
+        None,
+    )
     res_path = node.get("result_path") or (intent or {}).get("result_path")
     milestone = node.get("milestone") or (intent or {}).get("milestone")
     if not all([env_path, schema_path, res_path, milestone]):
@@ -1722,14 +2124,14 @@ def _default_dispatch_runner(
     ]
     if is_restart and intent and intent.get("intent_id"):
         cmd.extend(["--resume-intent", str(intent["intent_id"])])
-    proc = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        return {
-            "blocked": True,
-            "code": "runner_failed",
-            "reason": f"run_gpt.py exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
-        }
-    return {"in_flight": False, "thread_id": (intent or {}).get("remote_session_id")}
+    return _launch_runner_nonblocking(
+        proj,
+        task_id,
+        node,
+        owner,
+        cmd,
+        thread_id=(intent or {}).get("remote_session_id"),
+    )
 
 
 def _verify_durable_claim(
@@ -1851,6 +2253,16 @@ def recover_task(
                     elif rec_action == "re_dispatch":
                         cls = "re_dispatch"
                         rec = {**rec, "classification": "re_dispatch"}
+
+                if cls in ("interrupted", "never_sent") and status == "running" and _is_launched_runner_alive(proj, task_id, node):
+                    cls = "running"
+                    rec = {
+                        **rec,
+                        "classification": "running",
+                        "termination_proof": None,
+                        "code": "remote_still_active",
+                        "reason": f"launched runner process for {nid} is still alive",
+                    }
 
                 if cls in ("interrupted", "never_sent"):
                     bind_probs = _bind_intent_to_board(
