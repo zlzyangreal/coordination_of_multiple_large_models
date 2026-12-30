@@ -1262,10 +1262,35 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
     art.parent.mkdir(parents=True, exist_ok=True)
     art.write_text("x = 1\n", encoding="utf-8")
     art_sha = hashlib.sha256(art.read_bytes()).hexdigest()
+    c_r1_bind_p = proj / "_work" / "calls" / "c-r1.binding.json"
+    c_r1_bind_body = {
+        "kind": "produce",
+        "request_id": "c-r1",
+        "task_id": "t-r1",
+        "board_task": "t-r1",
+        "node_id": "w1",
+        "board_node": "w1",
+        "work_package": "w1",
+        "attempt": 1,
+        "verified_attempt": 1,
+        "artifact": "src/app.py",
+        "artifact_sha256": art_sha,
+        "commit": "2222222",
+        "head_commit": "2222222",
+        "model": "gemini-4-hydrogen-medium",
+        "lane": "gemini",
+    }
+    c_r1_bind_sha = hashlib.sha256(
+        json.dumps(c_r1_bind_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    _write_json(c_r1_bind_p, {**c_r1_bind_body, "binding_sha256": c_r1_bind_sha})
     _write_json(
         proj / "_work" / "calls" / "c-r1.json",
         {
             "request_id": "c-r1",
+            "task_id": "t-r1",
+            "board_task": "t-r1",
+            "node_id": "w1",
             "work_package": "w1",
             "attempt": 1,
             "task_owner": "gemini",
@@ -1277,6 +1302,8 @@ def test_r1_delivery_check_and_review_binding(work: Path) -> None:
             "artifact": "src/app.py",
             "artifact_sha256": art_sha,
             "commit": "2222222",
+            "runner_binding_path": os.path.abspath(str(c_r1_bind_p)),
+            "runner_binding_sha256": c_r1_bind_sha,
         },
     )
     ev_log = proj / "_work" / "evidence" / "ev-1.log"
