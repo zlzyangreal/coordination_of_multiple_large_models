@@ -100,7 +100,7 @@ function runProc(cmd, argv, { cwd, env = process.env } = {}) {
   })
 }
 
-function makeHostSubprocessAdapter({ failCleanupOnOp = null } = {}) {
+function makeHostSubprocessAdapter({ failCleanupOnOp = null, onWriteStdin = null } = {}) {
   const handles = []
   return {
     supportsStdin: true,
@@ -138,6 +138,9 @@ function makeHostSubprocessAdapter({ failCleanupOnOp = null } = {}) {
       return handle
     },
     async writeStdin(handle, buf) {
+      if (typeof onWriteStdin === 'function') {
+        await onWriteStdin(handle, buf)
+      }
       await new Promise((resolve, reject) => {
         handle.stdin.once('error', reject)
         handle.stdin.end(buf, resolve)
@@ -481,10 +484,29 @@ test('WP6-7: child_process.spawn fallback branch passes two-phase delivery-check
   }
 })
 
-test('WP6-7: subprocess.spawn host branch (controlled stdin) passes two-phase delivery-check, starts GPT review, with zero leakage', async () => {
+test('WP6-7: subprocess.spawn host branch (controlled stdin) passes three-step delivery-check, starts GPT review only after release, with zero leakage', async () => {
   const fix = await setupDeliveryCheckProject()
   try {
-    const subprocess = makeHostSubprocessAdapter()
+    let releaseChecked = false
+    const subprocess = makeHostSubprocessAdapter({
+      onWriteStdin: async (handle, buf) => {
+        if (!handle.argv.includes('delivery-check-release')) return
+        const proof = JSON.parse(buf.toString('utf8'))
+        assert.equal(proof.op, 'delivery-check-release')
+        assert.equal(proof.release_status, 'released')
+        assert.equal(proof.transport_released, true)
+        assert.equal(proof.resources_released, true)
+        assert.equal(proof.supervisor_session, fix.supervisorSession)
+        assert.equal(proof.request_id, 'req-host-stdin-1')
+        assert.equal(typeof proof.signature, 'string')
+        assert.ok(proof.signature.length > 0)
+
+        const boardBeforeRelease = await fix.readBoard()
+        const w1Before = boardBeforeRelease.nodes.find((n) => n.id === 'w1')
+        assert.equal(w1Before.delivery_check.verdict, 'pending_release')
+        releaseChecked = true
+      },
+    })
     const engine = new PythonEngine({
       ctx: { get: (name) => (name === 'subprocess' ? subprocess : undefined) },
       root: fix.tmp,
@@ -510,8 +532,18 @@ test('WP6-7: subprocess.spawn host branch (controlled stdin) passes two-phase de
     assert.equal(result.ok, true, `expected ok=true, got: ${JSON.stringify(result)}`)
     assert.equal(result.verdict, 'pass')
     assert.equal(result.cleanupOk, true)
-    assert.equal(subprocess.handles.length, 2)
+    assert.equal(subprocess.handles.length, 3)
+    assert.deepEqual(
+      subprocess.handles.map((h) => h.argv[2]),
+      ['delivery-check', 'delivery-check-confirm', 'delivery-check-release'],
+    )
+    assert.equal(releaseChecked, true)
     assertZeroLeakage(result)
+
+    const state = await fix.getState()
+    const w1 = state.task.nodes.find((n) => n.id === 'w1')
+    assert.equal(w1.delivery_check.verdict, 'pass')
+    assertZeroLeakage(state)
 
     const gptStart = await fix.canStartGptReview()
     assert.equal(gptStart.code, 0, `GPT review should start after pass: ${gptStart.stderr}`)
