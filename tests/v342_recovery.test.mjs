@@ -974,7 +974,7 @@ test('WP6-3: V342-R3-03 separate review intent key via _default_dispatch_runner 
     const out = runPy(`
 import hashlib, json, os, subprocess, sys
 sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
-import orchestration, recovery, run_gemini, run_gpt
+import facts_pack, orchestration, recovery, run_gemini, run_gpt
 
 proj = os.path.join(${JSON.stringify(tmp)}, "proj")
 fake_home = os.path.join(${JSON.stringify(tmp)}, "home")
@@ -983,6 +983,18 @@ os.makedirs(os.path.join(proj, "_work", "calls"), exist_ok=True)
 os.makedirs(os.path.join(proj, "_work", "prompts", "t_r3_03"), exist_ok=True)
 os.makedirs(os.path.join(proj, "_work", "review", "R-rev-303"), exist_ok=True)
 os.makedirs(fake_home, exist_ok=True)
+
+fp_path = os.path.join(proj, "_work", "facts_pack.md")
+with open(fp_path, "w", encoding="utf-8") as fh:
+    fh.write(
+        "# Facts pack — r3-03 test\\n\\n"
+        "## budgets\\n\\n"
+        "| key | value |\\n"
+        "|---|---|\\n"
+        "| review_calls | 2 per milestone |\\n"
+        "| review_minutes | 30 min |\\n"
+    )
+facts_pack.freeze(fp_path, version=1)
 
 art_path = os.path.join(proj, "artifact.txt")
 with open(art_path, "wb") as fh:
